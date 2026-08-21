@@ -6,6 +6,7 @@ import { mapKey } from "../src/tui/keymap.js";
 import { SlashMenu, MAX_MENU_ROWS, type SlashCommand } from "../src/tui/slash-menu.js";
 import { pickModel, type PickerModelEntry } from "../src/tui/model-picker.js";
 import { Screen } from "../src/tui/screen.js";
+import { TuiRenderer } from "../src/tui/tui-renderer.js";
 import { ESC_HOLD_TIMEOUT_MS, SgrMouseFilter } from "../src/tui/sgr-mouse.js";
 import { getMessages } from "../src/i18n.js";
 
@@ -375,6 +376,54 @@ describe("tui SlashMenu", () => {
     const win = m.window(3);
     expect(win.rows.map((c) => c.name)).toEqual(["/cmd2", "/cmd3", "/cmd4"]);
     expect(win.top).toBe(2);
+  });
+});
+
+describe("tui TuiRenderer (thinking hidden)", () => {
+  const asMsg = (payload: object) =>
+    ({ type: "model_msg", payload, origin: [], timestamp: new Date().toISOString() }) as never;
+
+  it("drops partial_thinking from the transcript and reports the thinking phase", () => {
+    const transcript = new TranscriptBuffer();
+    const renderer = new TuiRenderer(transcript, getMessages("en"));
+    renderer.handle(
+      asMsg({
+        type: "partial_thinking",
+        role: "assistant",
+        event_type: "delta",
+        thinking: "internal reasoning that must never appear",
+      }),
+    );
+    expect(renderer.isThinking()).toBe(true);
+    expect(transcript.lines().join("")).not.toContain("internal reasoning");
+    renderer.handle(
+      asMsg({
+        type: "partial_text",
+        role: "assistant",
+        event_type: "delta",
+        text: "visible answer",
+      }),
+    );
+    expect(renderer.isThinking()).toBe(false);
+    expect(transcript.lines().join("")).toContain("visible answer");
+  });
+
+  it("renders nothing at all for a thinking-only turn", () => {
+    const transcript = new TranscriptBuffer();
+    const renderer = new TuiRenderer(transcript, getMessages("en"));
+    renderer.handle(
+      asMsg({
+        type: "partial_thinking",
+        role: "assistant",
+        event_type: "delta",
+        thinking: "reason",
+      }),
+    );
+    renderer.handle(
+      asMsg({ type: "partial_thinking", role: "assistant", event_type: "stop", thinking: "" }),
+    );
+    expect(renderer.isThinking()).toBe(true); // until text or a tool call arrives
+    expect(transcript.lines().join("")).toBe("");
   });
 });
 

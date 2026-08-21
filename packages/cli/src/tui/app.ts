@@ -173,7 +173,10 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const statusLine = (): string => {
     if (state === "running") {
       const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]!;
-      return `${ACCENT}${frame}${RESET} ${t.tui.spinnerRunning(elapsedSeconds())}`;
+      const label = renderer.isThinking()
+        ? t.tui.spinnerThinking(elapsedSeconds())
+        : t.tui.spinnerRunning(elapsedSeconds());
+      return `${ACCENT}${frame}${RESET} ${label}`;
     }
     if (state === "approving") {
       return `${ACCENT}?${RESET} ${t.approvePrompt().trim()}`;
@@ -576,6 +579,7 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     transcript.printLine(dim(t.resumedBanner(session.sessionId, session.resumedHistory.length)));
     renderHistory(session.resumedHistory, transcript.writable, t, {
       collapseToolOutput: !verbose,
+      hideThinking: true,
     });
   }
   repaint();

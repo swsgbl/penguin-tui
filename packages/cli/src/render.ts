@@ -198,6 +198,12 @@ export interface RenderOptions {
    * REPL turns it on unless `--verbose`.
    */
   collapseToolOutput?: boolean;
+  /**
+   * Hide thinking (reasoning) content entirely — for surfaces that show a "thinking"
+   * status instead of the reasoning stream (the TUI). History rendering skips thinking
+   * messages when set. Default off: chat/run render thinking dimmed as before.
+   */
+  hideThinking?: boolean;
 }
 
 /**
@@ -258,7 +264,7 @@ export function renderHistory(
         out.write(`\n> ${dim("[image]", c)}\n`);
         break;
       case "thinking":
-        out.write(`${dim(p.thinking ?? "", c)}${marker}\n`);
+        if (!opts.hideThinking) out.write(`${dim(p.thinking ?? "", c)}${marker}\n`);
         break;
       case "tool_call": {
         if (p.name) toolNames.set(nameKey(msg, p.tool_call_id ?? ""), p.name);

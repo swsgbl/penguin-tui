@@ -99,6 +99,8 @@ export interface Messages {
     placeholder(): string;
     /** Status line while a task runs (follows the spinner frame; elapsed like "12s"). */
     spinnerRunning(elapsed: string): string;
+    /** Status line while the model is reasoning (thinking is hidden from the transcript). */
+    spinnerThinking(elapsed: string): string;
     /** Status line: scrolled up this many wrapped lines from the latest output. */
     statusScrolled(lines: number): string;
     /** Footer right side: the compact key reference. */
@@ -488,6 +490,7 @@ const en: Messages = {
     ],
     placeholder: () => "Type a message… (/help for commands)",
     spinnerRunning: (elapsed) => `Working… ${elapsed} (type to steer · Ctrl-C interrupts)`,
+    spinnerThinking: (elapsed) => `Thinking… ${elapsed}`,
     statusScrolled: (lines) =>
       `Scrolled ${lines} line${lines === 1 ? "" : "s"} back — PgDn returns to the latest`,
     keyHints: () => "Enter send · Shift+Enter newline · ↑↓/wheel scroll · Ctrl-P/N history · /help",
@@ -870,6 +873,7 @@ const zh: Messages = {
     ],
     placeholder: () => "输入消息……（/help 查看命令）",
     spinnerRunning: (elapsed) => `正在工作…… ${elapsed}（输入可插话引导 · Ctrl-C 中断）`,
+    spinnerThinking: (elapsed) => `正在思考…… ${elapsed}`,
     statusScrolled: (lines) => `已向上滚动 ${lines} 行——PgDn 回到最新`,
     keyHints: () => "Enter 发送 · Shift+Enter 换行 · ↑↓/滚轮 滚动 · Ctrl-P/N 历史 · /help 帮助",
     langSwitched: (lang) => `[语言] 界面语言已切换为 ${lang}`,

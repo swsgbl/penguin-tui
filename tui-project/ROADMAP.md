@@ -22,6 +22,7 @@ Requirement IDs are stable (`R#`); each row links its verification. Status legen
 | R13 | TTY refusal for piped I/O, exit code 1 | ✅ | e2e D |
 | R14 | Short-terminal safety (picker caps to available rows) | ✅ | e2e C (12-row terminal) |
 | R15 | Error resilience: keyless provider / unknown ids report without crashing | ✅ | e2e |
+| R16 | Thinking stream hidden; status-line "thinking…" phase instead | ✅ | unit (TuiRenderer filter) + e2e regression |
 
 ## Backlog
 

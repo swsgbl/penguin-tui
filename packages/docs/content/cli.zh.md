@@ -83,7 +83,7 @@ Ctrl-C 的行为依状态而定：
 | `/lang [<en\|zh>]` | 切换/设置界面语言并持久化（Windows 写用户环境变量，其他平台写 shell 启动文件） |
 | `/help` | 在对话区打印完整的命令与按键参考 |
 
-裸 `/model`、`/agent`、`/skills`、`/thinking` 打开交互式选择器（输入过滤、↑/↓ 选择、Enter 确认、Esc 取消）。`chat` 的全部命令（`/goal`、`/compact`、`/clear`、`/thinking`、`/verbose`、`/exit`）原样可用。任务运行期间打字并按 Enter 会把文本排队为当前任务的插话引导。全程不启用鼠标捕获：选择、复制、粘贴与普通终端完全一致；支持 alternate scroll 的终端里滚轮会作为 ↑/↓ 按键送达。工具审批用单键回答：`y` 批准，`n` 拒绝，Enter 批准。
+裸 `/model`、`/agent`、`/skills`、`/thinking` 打开交互式选择器（输入过滤、↑/↓ 选择、Enter 确认、Esc 取消）。`chat` 的全部命令（`/goal`、`/compact`、`/clear`、`/thinking`、`/verbose`、`/exit`）原样可用。模型的思考流不进入对话区（状态行显示「正在思考……」阶段，Trace 完整保留）。任务运行期间打字并按 Enter 会把文本排队为当前任务的插话引导。全程不启用鼠标捕获：选择、复制、粘贴与普通终端完全一致；支持 alternate scroll 的终端里滚轮会作为 ↑/↓ 按键送达。工具审批用单键回答：`y` 批准，`n` 拒绝，Enter 批准。
 
 ## 审批模式（--approve）
 

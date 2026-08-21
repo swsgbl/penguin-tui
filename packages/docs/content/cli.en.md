@@ -83,7 +83,7 @@ Full-screen terminal UI with the same conversation semantics as `penguin chat` �
 | `/lang [<en\|zh>]` | Toggle / set the interface language live; persisted (user environment on Windows, shell startup file elsewhere) |
 | `/help` | Print the full command and key reference into the transcript |
 
-A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
+A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. The model's thinking stream is hidden from the transcript (the status line shows a "thinking…" phase instead); the Trace keeps it in full. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
 
 ## Approval modes (--approve)
 

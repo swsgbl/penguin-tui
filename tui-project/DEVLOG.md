@@ -3,6 +3,13 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-08-22 — quiet thinking
+
+- Hid the model's reasoning stream from the transcript: `TuiRenderer.handle` drops
+  `partial_thinking` (display-only, Trace intact) and reports the phase so the status
+  line shows "thinking… + elapsed"; resumed history skips thinking via a new
+  `hideThinking` render option (chat/run unchanged).
+
 ## 2026-08-21 (night) — interaction depth & persistence
 
 Commits `37fe49e`, `e038027` (plus `1587aa5`, `8b5550d`, `02b450d` earlier the same day).
