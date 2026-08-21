@@ -1,0 +1,3223 @@
+diff --git a/changelog/unreleased/2026-08-20-tui.md b/changelog/unreleased/2026-08-20-tui.md
+new file mode 100644
+index 0000000..31fc6f6
+--- /dev/null
++++ b/changelog/unreleased/2026-08-20-tui.md
+@@ -0,0 +1,62 @@
++# Full-screen terminal UI (`penguin tui`)
++
++- **Date:** 2026-08-20
++- **Type:** feature
++- **Scope:** `cli`, `docs`
++
++[中文版](2026-08-20-tui.zh.md)
++
++Added `penguin tui`, a full-screen terminal interface for chatting with an Agent. It keeps
++the conversation semantics of `penguin chat` — the same slash commands, approval modes,
++Ctrl-C behavior, and Session/Trace handling — behind a persistent screen layout in the
++modern agent-CLI style instead of a line-by-line REPL.
++
++## Details
++
++- Layout: the transcript owns the screen, opened by a welcome banner (version, Agent,
++  model, workspace); below it a one-row status line — an animated spinner with elapsed
++  time while a task runs, or a scroll-back note — then a rounded accent-colored input box
++  with a dim placeholder when empty, and a dim footer (model · workspace · key hints).
++- Slash-command menu: typing `/` opens a Claude-Code-style popup listing every command
++  with its argument synopsis and localized description. It filters as you type, ↑/↓ move
++  the highlight (wrapping), Tab completes the highlighted name into the input box for
++  argument-taking commands, and Enter runs a complete command name directly, and a bare `/lang` toggles between the
++  two languages. Escape closes the menu until the next keystroke. The popup never outgrows the
++  terminal: it caps its height to the rows left above the input chrome.
++- Model switching: a bare `/model` opens an interactive picker (type to filter, ↑/↓ to
++  select, Enter to confirm; the default marked `*`, the current session's model marked),
++  and `/model <n|provider/id|id>` switches directly; the choice is also persisted as
++  the Project's default model, so the next launch starts on it. Models bind
++  at Session creation, so switching starts a new Session — the transcript stays and the
++  old Session remains resumable (the `/clear` flow); a provider without credentials
++  reports the error and keeps the current Session.
++- Agents and Skills, aligned with the Web composer's commands: a bare `/agent`, `/skills` or
++  `/thinking` opens the same kind of picker; `/agent [<id>]` hands the conversation over — the new Session's first message is
++  core's `[handoff_from]` origin block, and `/model` switches carry core's
++  `[model_switch_from]` block, so Traces render consistently across the TUI and the Web
++  app. `/skills [<name>…|off]` lists the Agent's installed Skills (74 in the default
++  library) and toggles a selection that wraps every prompt in core's `[use_skills]`
++  block until deselected — the same marker the Web composer sends.
++- Transcript rendering reuses the CLI's `StreamRenderer` unchanged: a `TuiRenderer`
++  subclass writes the same styled stream into a transcript buffer, so streaming text,
++  tool call/output pairing, collapsing, approval lines, and `[stats]` behave exactly as in
++  `chat`. The buffer is ANSI-aware and wraps on East-Asian wide-character boundaries.
++- Input: Enter sends, Shift+Enter or Ctrl+J inserts a newline, Up/Down scroll the transcript (the
++  mouse wheel arrives as these keys) and move the cursor only inside a multi-line
++  buffer; input history lives on Ctrl-P/Ctrl-N, Ctrl-A/E jump to the line start/end,
++  Ctrl-W/U/K delete a word / to line start / to line end, bracketed paste inserts a whole
++  pasted block. PageUp/PageDown scroll the transcript. Mouse tracking is deliberately
++  never enabled — that would hand every drag to the app and break the terminal's native
++  selection, copy and paste — so the wheel instead arrives as ↑/↓ keys through the
++  terminal's alternate-scroll mode, and a bare Escape is reported directly (60 ms)
++  instead of waiting out readline's 500 ms escape timeout. While a task runs the input
++  box stays editable: typing and pressing Enter queues the text as steering for the
++  current Task, exactly like typing into `chat` mid-run.
++- Internationalization: the TUI ships its own `tui` message section in both catalogs
++  (en/zh, resolved from `PENGUIN_LANG` like the rest of the CLI), and `/lang <en|zh>`
++  switches the interface language live mid-session — banner, menu, hints, and all
++  subsequent output — and persists the choice — to the user environment via `setx` on Windows, to the
++  shell startup file elsewhere (the same write `penguin config lang` performs) — so
++  new terminals follow.
++- `penguin tui` requires a TTY and refuses piped input/output with a pointer to
++  `penguin chat` / `penguin run`.
+diff --git a/changelog/unreleased/2026-08-20-tui.zh.md b/changelog/unreleased/2026-08-20-tui.zh.md
+new file mode 100644
+index 0000000..43f69ac
+--- /dev/null
++++ b/changelog/unreleased/2026-08-20-tui.zh.md
+@@ -0,0 +1,20 @@
++# 全屏终端界面（`penguin tui`）
++
++- **Date:** 2026-08-20
++- **Type:** feature
++- **Scope:** `cli`, `docs`
++
++[English](2026-08-20-tui.md)
++
++新增 `penguin tui`：与 Agent 对话的全屏终端界面，采用现代 agent CLI 的视觉风格。它完整保留 `penguin chat` 的对话语义——相同的斜杠命令、审批模式、Ctrl-C 行为以及 Session/Trace 处理——只是把逐行 REPL 换成了常驻屏幕布局。
++
++## 细节
++
++- 布局：对话区占据整屏，以欢迎横幅（版本、Agent、模型、工作区）开场；其下是一行状态栏——任务运行时显示旋转动画加实时耗时，回滚浏览时显示回滚行数——再往下是圆角高亮色输入框（空置时显示暗色占位提示），底部为暗色页脚（模型 · 工作区 · 按键提示）。
++- 斜杠命令菜单：输入 `/` 弹出 Claude Code 风格的候选菜单，列出每条命令的参数摘要与本地化描述；随输入实时过滤，↑/↓ 移动高亮（可回绕），Tab 把高亮命令补全进输入框供带参命令使用，Enter 对完整命令名直接执行，裸 `/lang` 直接在两种语言间切换。Escape 关闭菜单直至下一次击键。菜单高度受终端约束，不会越过输入区占满屏幕。
++- 模型切换：裸 `/model` 打开交互式选择器（输入过滤、↑/↓ 选择、Enter 确认；默认模型标 `*`、当前会话模型单独标注），`/model <序号|provider/id|id>` 直接切换。切换同时**写入项目默认模型**，下次启动直接沿用；模型在 Session 创建时绑定，因此切换会开启新 Session——转录区保留、原 Session 仍可恢复（同 `/clear` 流程）；所选分组缺少凭据时报错并保留当前 Session。
++- Agent 与技能，对齐 Web 输入框的命令：裸 `/agent`、`/skills`、`/thinking` 打开同款选择器；`/agent [<id>]` 移交对话——新 Session 的首条消息是 core 的 `[handoff_from]` 来源块；`/model` 切换同样携带 core 的 `[model_switch_from]` 块，Trace 在 TUI 与 Web 端渲染一致。`/skills [<名称>…|off]` 列出当前 Agent 的已安装技能（默认库 74 个）并切换选择，选中的技能会把之后的每条提示包裹进 core 的 `[use_skills]` 块，直到取消——与 Web 输入框发送的 marker 相同。
++- 对话渲染完整复用 CLI 的 `StreamRenderer`：`TuiRenderer` 子类把同一条带样式的输出流写入转录缓冲区，因此流式文本、工具调用/输出配对、折叠、审批行与 `[统计信息]` 的行为与 `chat` 完全一致。缓冲区可感知 ANSI 转义，并按东亚宽字符边界折行。
++- 输入：Enter 发送，Shift+Enter 或 Ctrl+J 换行；↑/↓ 滚动对话区（鼠标滚轮即这两个键），仅多行输入时移动光标；历史输入改用 Ctrl-P/Ctrl-N；Ctrl-A/E 跳到行首/行尾；Ctrl-W/U/K 删除前一个词 / 删至行首 / 删至行尾；括号粘贴模式整块插入粘贴内容。PageUp/PageDown 滚动对话区。刻意不启用鼠标捕获——那会把拖选交给应用、破坏终端原生的选择/复制/粘贴——滚轮经终端 alternate-scroll 模式翻译为 ↑/↓ 按键；裸 Escape 直接上报（60 毫秒），不必等待 readline 自身 500 毫秒的转义超时。任务运行期间输入框保持可编辑：打字后按 Enter 即把文本排队为当前任务的插话引导，与在 `chat` 中运行中途输入的行为一致。
++- 国际化：TUI 在 en/zh 两套文案目录中自带 `tui` 文案段（与 CLI 其余部分一样按 `PENGUIN_LANG` 解析），`/lang <en|zh>` 可在会话中即时切换界面语言——横幅、菜单、提示与后续全部输出随之切换，并持久化——Windows 上经 `setx` 写用户环境变量，其他平台写 shell 启动文件（与 `penguin config lang` 同一写法），新开终端自动沿用。
++- `penguin tui` 需要 TTY；遇到管道输入/输出会拒绝并提示改用 `penguin chat` / `penguin run`。
+diff --git a/packages/cli/src/commands/tui.ts b/packages/cli/src/commands/tui.ts
+new file mode 100644
+index 0000000..adae820
+--- /dev/null
++++ b/packages/cli/src/commands/tui.ts
+@@ -0,0 +1,42 @@
++/**
++ * `penguin tui` — full-screen terminal UI.
++ *
++ *   penguin tui [--model-id <id> --provider <group>] [--project-id <id>] [--agent-id <id>]
++ *               [--workspace <path>] [--approve <allow-all|deny-all|read-only|always-ask>]
++ *               [--thinking <low|medium|high|xhigh|max>] [--verbose] [--resume [sessionId]]
++ *
++ * Same conversation semantics as `penguin chat` (same slash commands, same approval and
++ * Ctrl-C behavior) behind a full-screen layout: a scrollable transcript viewport
++ * (PageUp/PageDown), a multiline input box (Enter sends, Shift+Enter/Ctrl+J inserts a
++ * newline, Up/Down browse history at the buffer edges), a status bar, and live language
++ * switching with `/lang <en|zh>`. Requires a TTY; non-interactive use stays with
++ * `penguin run` / `penguin chat`.
++ */
++import type { Command } from "commander";
++import type { Messages } from "../i18n.js";
++import { runTui } from "../tui/app.js";
++
++export function registerTuiCommand(program: Command, t: Messages): void {
++  program
++    .command("tui")
++    .description(t.tui.desc)
++    .option("--model-id <id>", t.common.modelId)
++    .option("--provider <group>", t.common.provider)
++    .option("--project-id <id>", t.common.projectId)
++    .option("--agent-id <id>", t.common.agentId)
++    .option("--workspace <path>", t.common.workspace)
++    .option("--approve <mode>", t.common.approve)
++    .option("--thinking <level>", t.common.thinking)
++    .option("--verbose", t.chat.verbose)
++    .option("--resume [sessionId]", t.chat.resume)
++    .action(async (opts) => {
++      // Same pairing rule as chat: a model reference is an explicit (provider, model_id)
++      // pair; giving neither uses the Project's default model.
++      if (opts.resume === undefined && Boolean(opts.modelId) !== Boolean(opts.provider)) {
++        process.stderr.write(`${t.error(t.modelRefIncomplete())}\n`);
++        process.exitCode = 1;
++        return;
++      }
++      await runTui(opts, t);
++    });
++}
+diff --git a/packages/cli/src/i18n.ts b/packages/cli/src/i18n.ts
+index d8733aa..c3f9388 100644
+--- a/packages/cli/src/i18n.ts
++++ b/packages/cli/src/i18n.ts
+@@ -88,6 +88,80 @@ export interface Messages {
+     /** chat's --verbose: start with full tool output (collapsing off). */
+     verbose: string;
+   };
++  /** `penguin tui`: full-screen terminal UI — command help plus every TUI-owned string. */
++  tui: {
++    desc: string;
++    /** Refusal when stdin/stdout is not a TTY (the TUI needs a real terminal). */
++    requiresTty(): string;
++    /** Welcome banner printed into the transcript at startup (accent/dim styling is added by the TUI). */
++    banner(version: string, agentId: string, model: string, workspace: string): string[];
++    /** Dim placeholder inside an empty input box. */
++    placeholder(): string;
++    /** Status line while a task runs (follows the spinner frame; elapsed like "12s"). */
++    spinnerRunning(elapsed: string): string;
++    /** Status line: scrolled up this many wrapped lines from the latest output. */
++    statusScrolled(lines: number): string;
++    /** Footer right side: the compact key reference. */
++    keyHints(): string;
++    /** Confirmation after `/lang` switches the interface language in-session. */
++    langSwitched(lang: string): string;
++    /** `/lang` persistence succeeded: the shell startup file was written. */
++    langPersisted(rcPath: string): string;
++    /** `/lang` persistence failed: the switch is session-only. */
++    langPersistFailed(): string;
++    /** Descriptor of where /lang persisted on Windows (the setx user environment). */
++    langPersistWhereEnv(): string;
++    /** `/model` with no argument: usage line. */
++    modelUsage(): string;
++    /** Header above the `/model` list, naming the current session's model. */
++    modelListHeader(current: string): string;
++    /** Marker appended to the row of the current session's model in the `/model` list. */
++    modelCurrent(): string;
++    /** Marker for the Project's default model in the `/model` picker rows. */
++    modelDefault(): string;
++    /** Placeholder shown while an interactive picker (/model, /agent, /skills, /thinking) is open. */
++    pickerHint(): string;
++    /** `/model <n|id>`: switched — a new Session was started with this model. */
++    modelSwitched(ref: string): string;
++    /** `/model`: the switch was also persisted as the Project's default model. */
++    modelSavedDefault(): string;
++    /** `/model`: persisting the new default model failed (message follows). */
++    modelDefaultSaveFailed(message: string): string;
++    /** `/model <n|id>`: the picked model is already this session's model. */
++    modelSame(ref: string): string;
++    /** `/model <n|id>`: no configured model matches the argument. */
++    modelNotFound(input: string): string;
++    /** `/model <id>`: the argument matches more than one configured model. */
++    modelAmbiguous(input: string): string;
++    /** `/agent` with no argument: usage line. */
++    agentUsage(): string;
++    /** Header above the `/agent` list, naming the current Agent. */
++    agentListHeader(current: string): string;
++    /** `/agent <id>`: the picked Agent is already the current one. */
++    agentSame(id: string): string;
++    /** `/agent <id>`: no Agent with that id exists in the Project. */
++    agentNotFound(input: string): string;
++    /** `/agent <id>`: the conversation was handed to this Agent (new Session). */
++    agentHanded(id: string): string;
++    /** `/skills` with no argument: usage line. */
++    skillsUsage(): string;
++    /** Header above the `/skills` list. */
++    skillsListHeader(): string;
++    /** `/skills` when the Agent has no Skills installed. */
++    skillsNone(): string;
++    /** `/skills <name>`: this Skill is now selected (attached to every message). */
++    skillsSelected(name: string): string;
++    /** `/skills <name>`: this Skill was deselected. */
++    skillsDeselected(name: string): string;
++    /** `/skills off`: the selection was cleared. */
++    skillsCleared(): string;
++    /** `/skills <name>`: no installed Skill with that name. */
++    skillNotFound(name: string): string;
++    /** `/help` output: the full command and key reference, one entry per line. */
++    helpLines(): string[];
++    /** Candidates for the "/" autocomplete popup (name, argument synopsis, one-line description). */
++    slashCommands(): { name: string; argHint: string; description: string }[];
++  };
+   serve: {
+     serverDesc: string;
+     webDesc: string;
+@@ -156,7 +230,7 @@ export interface Messages {
+   // —— Runtime output ——
+   /** Startup banner: product + subcommand + CLI version on the first line, then Agent / Workspace / Model each on its own line. */
+   header(
+-    kind: "chat" | "run",
++    kind: "chat" | "run" | "tui",
+     version: string,
+     agentId: string,
+     workspace: string,
+@@ -304,7 +378,7 @@ export interface Messages {
+ }
+ 
+ function headerEn(
+-  kind: "chat" | "run",
++  kind: "chat" | "run" | "tui",
+   version: string,
+   agentId: string,
+   workspace: string,
+@@ -319,7 +393,7 @@ function headerEn(
+ }
+ 
+ function headerZh(
+-  kind: "chat" | "run",
++  kind: "chat" | "run" | "tui",
+   version: string,
+   agentId: string,
+   workspace: string,
+@@ -402,6 +476,112 @@ const en: Messages = {
+     verbose:
+       "Show full tool output (by default long tool outputs are collapsed to their first and last lines; /verbose toggles it mid-chat)",
+   },
++  tui: {
++    desc: "Open the full-screen terminal UI (scrollable transcript, multiline input, /lang switches the language live)",
++    requiresTty: () =>
++      "penguin tui needs an interactive terminal (TTY). Use `penguin chat` or `penguin run` for piped input/output.",
++    banner: (version, agentId, model, workspace) => [
++      `✻ Welcome to PenguinHarness tui v${version}`,
++      `  Agent: ${agentId} · Model: ${model}`,
++      `  Workspace: ${workspace}`,
++      `  /help for commands · /lang zh 切换中文 · /exit to quit`,
++    ],
++    placeholder: () => "Type a message… (/help for commands)",
++    spinnerRunning: (elapsed) => `Working… ${elapsed} (type to steer · Ctrl-C interrupts)`,
++    statusScrolled: (lines) =>
++      `Scrolled ${lines} line${lines === 1 ? "" : "s"} back — PgDn returns to the latest`,
++    keyHints: () => "Enter send · Shift+Enter newline · ↑↓/wheel scroll · Ctrl-P/N history · /help",
++    langSwitched: (lang) => `[lang] interface language: ${lang}`,
++    langPersisted: (rcPath) => `[lang] saved to ${rcPath} — new terminals will use it`,
++    langPersistFailed: () => "[lang] could not write the shell startup file — this session only",
++    langPersistWhereEnv: () => "user environment variable PENGUIN_LANG (setx)",
++    modelUsage: () =>
++      "/model [<n|id>] — list configured models; switch by list number or model id (switching starts a new session; this one stays resumable)",
++    modelListHeader: (current) => `Configured models (this session: ${current}):`,
++    modelCurrent: () => "(current)",
++    modelDefault: () => "default",
++    pickerHint: () => "Type to filter · ↑/↓ select · Enter confirm · Esc cancel",
++    modelSwitched: (ref) =>
++      `[model] switched to ${ref} — new session (the previous one stays resumable)`,
++    modelSavedDefault: () => "[model] saved as the Project's default — new sessions start on it",
++    modelDefaultSaveFailed: (message) => `[model] could not save the default: ${message}`,
++    modelSame: (ref) => `[model] ${ref} is already this session's model`,
++    modelNotFound: (input) => `[model] no configured model matches "${input}" — /model lists them`,
++    modelAmbiguous: (input) =>
++      `[model] "${input}" matches more than one model — pick a list number instead`,
++    agentUsage: () =>
++      "/agent [<id>] — list the Project's Agents / hand the conversation to one (starts a new session; this one stays resumable)",
++    agentListHeader: (current) => `Agents (current: ${current}):`,
++    agentSame: (id) => `[agent] ${id} is already the current Agent`,
++    agentNotFound: (input) => `[agent] no Agent "${input}" in this Project — /agent lists them`,
++    agentHanded: (id) =>
++      `[agent] conversation handed to ${id} — new session (the previous one stays resumable); your next message opens it with the origin noted`,
++    skillsUsage: () =>
++      "/skills [<name>… | off] — list installed Skills / toggle selection; selected Skills attach to every message until deselected",
++    skillsListHeader: () => "Installed skills (selected ones attach to your messages):",
++    skillsNone: () => "[skills] no Skills installed on this Agent",
++    skillsSelected: (name) => `[skills] ${name} selected — attaches to your messages`,
++    skillsDeselected: (name) => `[skills] ${name} deselected`,
++    skillsCleared: () => "[skills] selection cleared",
++    skillNotFound: (name) => `[skills] no installed Skill "${name}" — /skills lists them`,
++    helpLines: () => [
++      "Commands:",
++      "  /goal[:<budget>] <objective>  run a goal to completion (optional token budget)",
++      "  /compact                      compact the context now",
++      "  /clear                        start a fresh session (the old one stays resumable)",
++      "  /thinking [<level>]           show or set the thinking level (low|medium|high|xhigh|max)",
++      "  /model [<n|id>]               list configured models / switch (new session)",
++      "  /agent [<id>]                 list Agents / hand the conversation over (new session)",
++      "  /skills [<name>…|off]         list / toggle Skills attached to your messages",
++      "  /verbose                      toggle full tool output",
++      "  /lang [<en|zh>]               toggle / set the interface language (this session)",
++      "  /help                         this reference",
++      "  /exit, /quit                  exit",
++      "Keys:",
++      "  Enter                         send · Shift+Enter / Ctrl+J insert a newline",
++      "  /                             open the command menu (↑/↓ select · Tab accept · Esc close)",
++      "  Bare /model /agent /skills /thinking open a picker — same keys; Enter picks",
++      "  Up / Down                     scroll the transcript (the mouse wheel arrives as these keys);",
++      "  Ctrl-P / Ctrl-N               browse input history",
++      "  PageUp / PageDown             scroll the transcript by a page",
++      "  Mouse wheel                   same as Up/Down (terminal alternate scroll)",
++      "  Mouse selection               native — drag to select, copy and paste work as usual",
++      "  Ctrl-A / Ctrl-E               jump to line start / end",
++      "  Ctrl-W / Ctrl-U / Ctrl-K      kill word / to line start / to line end",
++      "  Paste (Ctrl+V / Shift+Ins)    paste clipboard text as-is",
++      "  Ctrl-C                        clear input · interrupt a run · deny an approval · exit",
++    ],
++    slashCommands: () => [
++      {
++        name: "/goal",
++        argHint: "[:<budget>] <objective>",
++        description: "run a goal to completion",
++      },
++      { name: "/compact", argHint: "", description: "compact the context now" },
++      {
++        name: "/clear",
++        argHint: "",
++        description: "start a fresh session (old one stays resumable)",
++      },
++      { name: "/thinking", argHint: "[<level>]", description: "show or set the thinking level" },
++      { name: "/model", argHint: "[<n|id>]", description: "list configured models / switch model" },
++      {
++        name: "/agent",
++        argHint: "[<id>]",
++        description: "list Agents / hand the conversation to one",
++      },
++      {
++        name: "/skills",
++        argHint: "[<name>…|off]",
++        description: "list / toggle Skills attached to your messages",
++      },
++      { name: "/verbose", argHint: "", description: "toggle full tool output" },
++      { name: "/lang", argHint: "[<en|zh>]", description: "toggle / set the interface language" },
++      { name: "/help", argHint: "", description: "command and key reference" },
++      { name: "/exit", argHint: "", description: "exit the TUI" },
++      { name: "/quit", argHint: "", description: "exit the TUI" },
++    ],
++  },
+   serve: {
+     serverDesc:
+       "Start the Web service (HTTP API and the built-in frontend, same process); subcommand reset-admin-password resets a forgotten admin password",
+@@ -678,6 +858,97 @@ const zh: Messages = {
+       "恢复既有 Session 继续对话（缺省恢复当前 Agent 最近一次）；Workspace 与模型沿用原 Session",
+     verbose: "显示完整工具输出（缺省折叠过长的工具输出、只保留首尾数行；/verbose 可随时切换）",
+   },
++  tui: {
++    desc: "打开全屏终端界面（可滚动对话区、多行输入框、/lang 即时切换界面语言）",
++    requiresTty: () =>
++      "penguin tui 需要交互式终端（TTY）。管道输入/输出等非交互场景请使用 `penguin chat` 或 `penguin run`。",
++    banner: (version, agentId, model, workspace) => [
++      `✻ 欢迎使用 PenguinHarness tui v${version}`,
++      `  Agent：${agentId} · 模型：${model}`,
++      `  Workspace：${workspace}`,
++      `  /help 查看命令 · /lang en switch to English · /exit 退出`,
++    ],
++    placeholder: () => "输入消息……（/help 查看命令）",
++    spinnerRunning: (elapsed) => `正在工作…… ${elapsed}（输入可插话引导 · Ctrl-C 中断）`,
++    statusScrolled: (lines) => `已向上滚动 ${lines} 行——PgDn 回到最新`,
++    keyHints: () => "Enter 发送 · Shift+Enter 换行 · ↑↓/滚轮 滚动 · Ctrl-P/N 历史 · /help 帮助",
++    langSwitched: (lang) => `[语言] 界面语言已切换为 ${lang}`,
++    langPersisted: (rcPath) => `[语言] 已写入 ${rcPath}——新开终端将沿用此语言`,
++    langPersistFailed: () => "[语言] 无法写入 shell 启动文件——仅本次会话生效",
++    langPersistWhereEnv: () => "用户环境变量 PENGUIN_LANG（setx）",
++    modelUsage: () =>
++      "/model [<序号|模型id>]——列出已配置模型；按序号或 id 切换（切换会开启新会话，原会话仍可恢复）",
++    modelListHeader: (current) => `已配置的模型（当前会话：${current}）：`,
++    modelCurrent: () => "(当前)",
++    modelDefault: () => "(默认)",
++    pickerHint: () => "输入过滤 · ↑/↓ 选择 · Enter 确认 · Esc 取消",
++    modelSwitched: (ref) => `[模型] 已切换为 ${ref}——新会话（原会话仍可恢复）`,
++    modelSavedDefault: () => "[模型] 已保存为项目默认——新会话将默认使用",
++    modelDefaultSaveFailed: (message) => `[模型] 无法保存默认设置：${message}`,
++    modelSame: (ref) => `[模型] ${ref} 已是当前会话的模型`,
++    modelNotFound: (input) => `[模型] 没有匹配 "${input}" 的已配置模型——/model 查看列表`,
++    modelAmbiguous: (input) => `[模型] "${input}" 匹配到多个模型——请改用列表序号选择`,
++    agentUsage: () =>
++      "/agent [<id>]——列出项目的 Agent / 把对话移交给某个 Agent（开启新会话；原会话仍可恢复）",
++    agentListHeader: (current) => `Agent 列表（当前：${current}）：`,
++    agentSame: (id) => `[Agent] ${id} 已是当前 Agent`,
++    agentNotFound: (input) => `[Agent] 项目中没有 "${input}"——/agent 查看列表`,
++    agentHanded: (id) =>
++      `[Agent] 对话已移交给 ${id}——新会话（原会话仍可恢复）；你的下一条消息会带着来源信息在新会话中发出`,
++    skillsUsage: () =>
++      "/skills [<名称>… | off]——列出已安装技能 / 切换选择；选中的技能会附加到之后的每条消息，直到取消",
++    skillsListHeader: () => "已安装技能（选中的会附加到你的消息）：",
++    skillsNone: () => "[技能] 当前 Agent 没有已安装技能",
++    skillsSelected: (name) => `[技能] 已选择 ${name}——将附加到你的消息`,
++    skillsDeselected: (name) => `[技能] 已取消 ${name}`,
++    skillsCleared: () => "[技能] 已清空选择",
++    skillNotFound: (name) => `[技能] 没有已安装的 "${name}"——/skills 查看列表`,
++    helpLines: () => [
++      "命令：",
++      "  /goal[:<预算>] <目标>   以目标模式运行至完成（可选 token 预算）",
++      "  /compact                立即压缩上下文",
++      "  /clear                  开启全新会话（原会话保留、可恢复）",
++      "  /thinking [<等级>]      查看或设置思考等级（low|medium|high|xhigh|max）",
++      "  /model [<序号|id>]      列出已配置模型 / 切换模型（开启新会话）",
++      "  /agent [<id>]          列出 Agent / 移交对话（开启新会话）",
++      "  /skills [<名称>…|off]  查看 / 选择附加到消息的技能",
++      "  /verbose                切换完整工具输出",
++      "  /lang [<en|zh>]           切换/设置界面语言（本次会话）",
++      "  /help                   本帮助",
++      "  /exit、/quit            退出",
++      "按键：",
++      "  Enter                   发送 · Shift+Enter / Ctrl+J 换行",
++      "  /                       打开命令菜单（↑/↓ 选择 · Tab 补全 · Esc 关闭）",
++      "  裸 /model /agent /skills /thinking 打开选择器——同样按键，Enter 确认",
++      "  ↑ / ↓                   滚动对话区（鼠标滚轮即这两个键）；多行输入时移动光标",
++      "  Ctrl-P / Ctrl-N         浏览历史输入",
++      "  PageUp / PageDown       整页滚动对话区",
++      "  鼠标滚轮                等同 ↑/↓（终端 alternate scroll 翻译）",
++      "  鼠标选择                原生——拖选、复制、粘贴均按终端默认方式工作",
++      "  Ctrl-A / Ctrl-E         跳到行首 / 行尾",
++      "  Ctrl-W / Ctrl-U / Ctrl-K 删除前一个词 / 删至行首 / 删至行尾",
++      "  粘贴（Ctrl+V / Shift+Ins）  原样插入剪贴板文本",
++      "  Ctrl-C                  清空输入 · 中断运行 · 拒绝审批 · 退出",
++    ],
++    slashCommands: () => [
++      { name: "/goal", argHint: "[:<预算>] <目标>", description: "以目标模式运行至完成" },
++      { name: "/compact", argHint: "", description: "立即压缩上下文" },
++      { name: "/clear", argHint: "", description: "开启全新会话（原会话可恢复）" },
++      { name: "/thinking", argHint: "[<等级>]", description: "查看或设置思考等级" },
++      { name: "/model", argHint: "[<序号|id>]", description: "列出或切换模型" },
++      {
++        name: "/agent",
++        argHint: "[<id>]",
++        description: "列出 Agent / 移交对话",
++      },
++      { name: "/skills", argHint: "[<名称>…|off]", description: "查看 / 选择附加到消息的技能" },
++      { name: "/verbose", argHint: "", description: "切换完整工具输出" },
++      { name: "/lang", argHint: "[<en|zh>]", description: "切换/设置界面语言" },
++      { name: "/help", argHint: "", description: "命令与按键参考" },
++      { name: "/exit", argHint: "", description: "退出 TUI" },
++      { name: "/quit", argHint: "", description: "退出 TUI" },
++    ],
++  },
+   serve: {
+     serverDesc:
+       "启动 Web 服务（HTTP API 与内置前端，同一进程）；子命令 reset-admin-password 重置忘记的管理员密码",
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index af21b79..cb819ad 100644
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -11,6 +11,7 @@ import { VERSION } from "@prismshadow/penguin-core";
+ import { registerConfigCommand } from "./commands/config.js";
+ import { registerRunCommand } from "./commands/run.js";
+ import { registerChatCommand } from "./commands/chat.js";
++import { registerTuiCommand } from "./commands/tui.js";
+ import { registerServeCommands } from "./commands/serve.js";
+ import { registerUpdateCommand } from "./commands/update.js";
+ import { defaultMessages } from "./i18n.js";
+@@ -32,6 +33,7 @@ export async function cli(argv: string[]): Promise<number> {
+   registerConfigCommand(program, t);
+   registerRunCommand(program, t);
+   registerChatCommand(program, t);
++  registerTuiCommand(program, t);
+   registerServeCommands(program, t);
+   registerUpdateCommand(program, t);
+ 
+diff --git a/packages/cli/src/tui/app.ts b/packages/cli/src/tui/app.ts
+new file mode 100644
+index 0000000..1e62f90
+--- /dev/null
++++ b/packages/cli/src/tui/app.ts
+@@ -0,0 +1,1039 @@
++/**
++ * TUI application: wires the screen, transcript, editor and keymap to a Penguin Session.
++ *
++ * The conversation logic mirrors `penguin chat` (commands/chat.ts) — same slash commands,
++ * the same Ctrl-C state machine (decideSigint), the same runTask consumption loop — with
++ * the readline REPL replaced by a full-screen layout in the modern agent-CLI style: a
++ * scrollable transcript, an animated status line (spinner + elapsed time while a task
++ * runs), and a rounded accent-colored input box with a placeholder and a dim footer.
++ *
++ * Extra commands over chat: `/lang <en|zh>` switches the interface language live (the
++ * process env var is updated and the renderer is rebuilt with the new message set;
++ * `penguin config lang` persists the choice across terminals), and `/help` prints the
++ * localized command/key reference into the transcript.
++ */
++import { emitKeypressEvents } from "node:readline";
++import { readdir } from "node:fs/promises";
++import { homedir } from "node:os";
++import { exec } from "node:child_process";
++import { promisify } from "node:util";
++import {
++  agentsDir,
++  createAgent,
++  listInstalledSkills,
++  setDefaultModel,
++  userText,
++  VERSION,
++} from "@prismshadow/penguin-core";
++import {
++  buildHandoffMessage,
++  buildModelSwitchMessage,
++  buildSkillsMessage,
++} from "@prismshadow/penguin-core/markers";
++import type {
++  ApprovalDecision,
++  DefaultChatThinkingLevel,
++  OmniMessage,
++  Session,
++  ToolCallPayload,
++} from "@prismshadow/penguin-core";
++import { dim, renderHistory } from "../render.js";
++import { runTask } from "../task-loop.js";
++import { parseGoalCommand } from "../goal-command.js";
++import {
++  configuredThinkingLevel,
++  parseThinkingCommand,
++  resolveThinkingLevel,
++} from "../thinking-command.js";
++import { parseApprovalAnswer, resolveApprovalMode } from "../approval.js";
++import { applyLanguageToRc } from "../lang-config.js";
++import { PasteFilter } from "../input.js";
++import { decideSigint, type ChatState } from "../commands/chat.js";
++import { getMessages, resolveLanguage } from "../i18n.js";
++import type { Language, Messages } from "../i18n.js";
++import { TranscriptBuffer } from "./transcript.js";
++import { InputEditor } from "./editor.js";
++import { mapKey } from "./keymap.js";
++import { pickModel } from "./model-picker.js";
++import { MAX_MENU_ROWS, SlashMenu, type SlashCommand } from "./slash-menu.js";
++import { SgrMouseFilter } from "./sgr-mouse.js";
++import { ACCENT, DIM, MAX_INPUT_ROWS, RESET, Screen, SPINNER_FRAMES } from "./screen.js";
++import { TuiRenderer } from "./tui-renderer.js";
++import { displayWidth } from "./width.js";
++
++export interface TuiOptions {
++  modelId?: string;
++  provider?: string;
++  projectId?: string;
++  agentId?: string;
++  workspace?: string;
++  approve?: string;
++  thinking?: string;
++  verbose?: boolean;
++  resume?: string | boolean;
++}
++
++/** Run the full-screen TUI; resolves when the user exits. */
++export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
++  const out = process.stdout;
++  if (!process.stdin.isTTY || !out.isTTY) {
++    process.stderr.write(`${t0.error(t0.tui.requiresTty())}\n`);
++    process.exitCode = 1;
++    return;
++  }
++
++  const mode = resolveApprovalMode(opts.approve, t0);
++  const flagThinking = resolveThinkingLevel(opts.thinking, t0);
++  let verbose = opts.verbose === true;
++  let t = t0;
++  let currentLang: Language = resolveLanguage();
++
++  let agent = await createAgent({
++    ...(opts.agentId ? { agentId: opts.agentId } : {}),
++    ...(opts.projectId ? { projectId: opts.projectId } : {}),
++  });
++
++  let session: Session;
++  if (opts.resume !== undefined) {
++    if (opts.workspace || opts.modelId || opts.provider) {
++      process.stderr.write(`${t.error(t.resumeNoOverride())}\n`);
++      process.exitCode = 1;
++      return;
++    }
++    const sessionId = typeof opts.resume === "string" ? opts.resume : await agent.latestSessionId();
++    if (!sessionId) {
++      process.stderr.write(`${t.error(t.resumeNoSession())}\n`);
++      process.exitCode = 1;
++      return;
++    }
++    session = await agent.resumeSession({ sessionId });
++  } else {
++    session = await agent.createSession({
++      workspaceDir: opts.workspace ?? process.cwd(),
++      ...(opts.modelId ? { modelId: opts.modelId } : {}),
++      ...(opts.provider ? { provider: opts.provider } : {}),
++      ...(flagThinking ? { thinkingLevel: flagThinking } : {}),
++    });
++  }
++
++  let thinkingOverride: DefaultChatThinkingLevel | undefined =
++    opts.resume !== undefined ? flagThinking : undefined;
++  const sessionThinkingDefault = (): string =>
++    opts.resume === undefined && flagThinking ? flagThinking : configuredThinkingLevel(agent);
++
++  // --- UI state ---
++  const screen = new Screen(out);
++  const transcript = new TranscriptBuffer();
++  const editor = new InputEditor();
++  const menu = new SlashMenu();
++  let commands: SlashCommand[] = t.tui.slashCommands();
++  let renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
++  let state: ChatState = "idle";
++  let scrollBack = 0; // wrapped lines above the bottom edge; 0 = pinned to latest
++  let taskAbort: AbortController | null = null;
++  let taskStartedAt = 0;
++  let spinnerTimer: NodeJS.Timeout | null = null;
++  let spinnerTick = 0;
++  let pendingApproval: ((decision: ApprovalDecision) => void) | null = null;
++  let queuedPrompt: string | null = null;
++  let resumable = opts.resume !== undefined;
++  let closed = false;
++  /**
++   * Origin block (core marker) staged for the next prompt after an `/agent` handoff or a
++   * `/model` switch: the marker must be the new conversation's first message, so it rides
++   * along with the user's next text (the Web composer stages the same blocks at send time).
++   */
++  let stagedOrigin: string | null = null;
++  /** Skills selected with `/skills`; every prompt is wrapped in a [use_skills] block while set. */
++  const selectedSkills = new Set<string>();
++  /**
++   * Open interactive picker (bare /model, /agent, /skills, /thinking): the slash-menu
++   * popup lists the candidates, the editor buffer is the filter; ↑/↓ move the
++   * highlight, Enter picks, Esc cancels (see the keypress handler). Declared here —
++   * repaint reads it before the opener closures below are defined.
++   */
++  let picker: { items: SlashCommand[]; onPick: (name: string) => void } | null = null;
++
++  const inputContentRows = (): number =>
++    Math.min(Math.max(1, editor.lines().length), MAX_INPUT_ROWS);
++
++  /** Visible input window: the editor rows around the cursor, capped at MAX_INPUT_ROWS. */
++  const inputWindow = (): { lines: string[]; top: number } => {
++    const rows = editor.lines();
++    const cursorRow = editor.cursor().row;
++    const cap = MAX_INPUT_ROWS;
++    let top = Math.min(Math.max(0, cursorRow - cap + 1), Math.max(0, rows.length - cap));
++    if (cursorRow < top) top = cursorRow;
++    return { lines: rows.slice(top, top + cap) as string[], top };
++  };
++
++  const elapsedSeconds = (): string =>
++    `${Math.max(0, Math.round((Date.now() - taskStartedAt) / 1000))}s`;
++
++  const statusLine = (): string => {
++    if (state === "running") {
++      const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]!;
++      return `${ACCENT}${frame}${RESET} ${t.tui.spinnerRunning(elapsedSeconds())}`;
++    }
++    if (state === "approving") {
++      return `${ACCENT}?${RESET} ${t.approvePrompt().trim()}`;
++    }
++    if (state === "confirming-exit") {
++      return `${ACCENT}?${RESET} ${t.confirmExit().trim()}`;
++    }
++    if (scrollBack > 0) return `${DIM}${t.tui.statusScrolled(scrollBack)}${RESET}`;
++    return "";
++  };
++
++  const footer = (): string => `${session.modelId} · ${session.workspaceDir} · ${t.tui.keyHints()}`;
++
++  /** Slash-menu rows for the painter: aligned "name args  description", highlight relative to the window. */
++  /** Rows the popup may take: never more than the screen has room for above the chrome. */
++  const menuCapRows = (): number =>
++    Math.max(1, Math.min(MAX_MENU_ROWS, screen.rows - inputContentRows() - 5));
++
++  const menuModel = (): { rows: string[]; selected: number } => {
++    if (!menu.isOpen()) return { rows: [], selected: 0 };
++    const win = menu.window(menuCapRows());
++    const label = (c: SlashCommand): string => `${c.name}${c.argHint ? ` ${c.argHint}` : ""}`;
++    const labelWidth = Math.max(...win.rows.map((c) => displayWidth(label(c))));
++    return {
++      rows: win.rows.map((c) => {
++        const l = label(c);
++        return `${l}${" ".repeat(Math.max(0, labelWidth - displayWidth(l)))}  ${c.description}`;
++      }),
++      selected: menu.selected() - win.top,
++    };
++  };
++  const menuRows = (): number => (menu.isOpen() ? menu.window(menuCapRows()).rows.length : 0);
++
++  const repaint = (): void => {
++    if (closed) return;
++    if (picker !== null) menu.update(editor.value(), picker.items, "substring");
++    else menu.update(editor.value(), commands);
++    const width = screen.columns;
++    const vpRows = screen.viewportRows(inputContentRows(), menuRows());
++    const total = transcript.wrappedLength(width);
++    scrollBack = Math.max(0, Math.min(scrollBack, Math.max(0, total - vpRows)));
++    const all = transcript.wrapped(width);
++    const end = total - scrollBack;
++    const viewport = all.slice(Math.max(0, end - vpRows), end);
++    while (viewport.length < vpRows) viewport.unshift("");
++    const win = inputWindow();
++    const cursor = editor.cursor();
++    const cursorLine = editor.lines()[cursor.row] ?? "";
++    screen.paint({
++      statusLine: statusLine(),
++      viewport,
++      inputLines: win.lines,
++      inputCursor: {
++        row: cursor.row - win.top,
++        col: displayWidth(cursorLine.slice(0, cursor.col)),
++      },
++      placeholder:
++        picker !== null
++          ? t.tui.pickerHint()
++          : editor.isEmpty() && (state === "idle" || state === "running")
++            ? t.tui.placeholder()
++            : "",
++      footer: footer(),
++      menu: menuModel(),
++      focused: true,
++    });
++  };
++
++  // Coalesce bursts of streamed output into one paint per tick.
++  let paintScheduled = false;
++  const schedulePaint = (): void => {
++    if (paintScheduled) return;
++    paintScheduled = true;
++    setImmediate(() => {
++      paintScheduled = false;
++      repaint();
++    });
++  };
++  transcript.onChange(schedulePaint);
++
++  const startSpinner = (): void => {
++    taskStartedAt = Date.now();
++    spinnerTick = 0;
++    spinnerTimer = setInterval(() => {
++      spinnerTick++;
++      schedulePaint();
++    }, 120);
++    spinnerTimer.unref?.();
++  };
++  const stopSpinner = (): void => {
++    if (spinnerTimer) {
++      clearInterval(spinnerTimer);
++      spinnerTimer = null;
++    }
++  };
++
++  // --- Terminal setup ---
++  screen.enter();
++  process.stdin.setRawMode(true);
++  // SgrMouseFilter scrubs stray SGR mouse sequences before readline and reports a bare
++  // ESC directly (readline would hold it for its own 500 ms escape timeout otherwise).
++  const sgrMouse = new SgrMouseFilter();
++  const pasteFilter = new PasteFilter();
++  process.stdin.pipe(sgrMouse).pipe(pasteFilter);
++  emitKeypressEvents(pasteFilter);
++
++  const cleanup = (): void => {
++    stopSpinner();
++    try {
++      process.stdin.setRawMode(false);
++    } catch {
++      /* ignore */
++    }
++    try {
++      process.stdin.unpipe(sgrMouse);
++    } catch {
++      /* ignore */
++    }
++    try {
++      sgrMouse.unpipe(pasteFilter);
++    } catch {
++      /* ignore */
++    }
++    try {
++      process.stdin.pause();
++    } catch {
++      /* ignore */
++    }
++    screen.exit();
++  };
++
++  const onResize = (): void => schedulePaint();
++  out.on("resize", onResize);
++
++  // --- Input dispatch ---
++  const submit = (text: string): void => {
++    editor.commitHistory(text);
++    editor.clear();
++    pendingSubmit?.(text);
++  };
++  let pendingSubmit: ((text: string) => void) | null = null;
++
++  /** Put the highlighted slash command into the editor (Tab, or Enter on a partial name). */
++  const acceptMenu = (): void => {
++    const text = menu.acceptText();
++    if (text === null) return;
++    editor.clear();
++    editor.insertText(text);
++    menu.update(editor.value(), commands);
++  };
++
++  /**
++   * Escape: decline the exit confirmation, or close the slash menu until the buffer
++   * changes. Reached both as a keypress and as the mouse filter's bare-ESC event.
++   */
++  const handleEscape = (): void => {
++    if (closed) return;
++    if (state === "confirming-exit") {
++      state = "idle";
++    } else if (picker !== null) {
++      closePicker();
++    } else if (state === "idle" && menu.isOpen()) {
++      menu.dismiss(editor.value());
++    }
++    schedulePaint();
++  };
++  sgrMouse.on("escape", handleEscape);
++
++  pasteFilter.on("paste", (text: string) => {
++    if (state !== "idle" && state !== "running") return;
++    editor.insertText(text);
++    schedulePaint();
++  });
++
++  pasteFilter.on("keypress", (str: string | undefined, key: unknown) => {
++    const action = mapKey(str, (key ?? {}) as Parameters<typeof mapKey>[1]);
++
++    // Approval Q&A is answered with single keys, not an edited line.
++    if (state === "approving" && pendingApproval) {
++      if (action.type === "ctrlC" || (action.type === "text" && /^(n|no)$/i.test(action.text))) {
++        const resolve = pendingApproval;
++        pendingApproval = null;
++        state = "running";
++        resolve("deny");
++      } else if (
++        action.type === "submit" ||
++        (action.type === "text" && /^(y|yes)$/i.test(action.text))
++      ) {
++        const resolve = pendingApproval;
++        pendingApproval = null;
++        state = "running";
++        resolve("allow");
++      }
++      schedulePaint();
++      return;
++    }
++
++    if (state === "confirming-exit") {
++      if (action.type === "text" && /^(y|yes)$/i.test(action.text)) {
++        closed = true;
++      } else {
++        state = "idle";
++      }
++      schedulePaint();
++      if (closed) finish();
++      return;
++    }
++
++    if (action.type === "escape") {
++      handleEscape();
++      return;
++    }
++
++    // Interactive picker (bare /model, /agent, /skills, /thinking): the popup lists the
++    // candidates, the editor buffer is the filter — Up/Down highlight, Enter picks,
++    // Esc cancels; every other key just edits the filter.
++    if (state === "idle" && picker !== null) {
++      menu.update(editor.value(), picker.items, "substring");
++      if (action.type === "up" || action.type === "down") {
++        if (action.type === "up") menu.moveUp();
++        else menu.moveDown();
++        schedulePaint();
++        return;
++      }
++      if (action.type === "submit" || action.type === "tab") {
++        const current = menu.current();
++        const text = editor.value().trim();
++        const run = picker.onPick;
++        closePicker();
++        if (current) {
++          run(current.name);
++        } else if (text.startsWith("/") && text.length > 1) {
++          // Nothing matched the filter but the text looks like a command — e.g. a
++          // second Enter raced the picker open and later keystrokes landed in its
++          // filter. Re-submit it instead of silently dropping it.
++          submit(text);
++        }
++        schedulePaint();
++        return;
++      }
++    }
++
++    // Slash-command menu: refresh the filter on every keystroke; while open it owns
++    // Up/Down (move the highlight), Tab (complete) and Enter (complete a partial name;
++    // a complete command name submits).
++    if (state === "idle" && picker === null) {
++      menu.update(editor.value(), commands);
++      if (menu.isOpen()) {
++        if (action.type === "up" || action.type === "down") {
++          if (action.type === "up") menu.moveUp();
++          else menu.moveDown();
++          schedulePaint();
++          return;
++        }
++        if (action.type === "tab") {
++          acceptMenu();
++          schedulePaint();
++          return;
++        }
++        if (action.type === "submit" && !menu.isCompleteCommand(editor.value().trim())) {
++          acceptMenu();
++          schedulePaint();
++          return;
++        }
++      }
++    }
++
++    switch (action.type) {
++      case "ctrlC": {
++        const sigint = decideSigint(state, !editor.isEmpty());
++        if (sigint === "abort") {
++          if (taskAbort && !taskAbort.signal.aborted) {
++            transcript.printLine(dim(t.taskInterrupted()));
++            taskAbort.abort();
++          }
++        } else if (sigint === "clear") {
++          editor.clear();
++        } else if (sigint === "confirm-exit") {
++          state = "confirming-exit";
++        } else if (sigint === "exit") {
++          closed = true;
++          finish();
++          return;
++        }
++        break;
++      }
++      case "submit": {
++        if (state !== "idle") {
++          // A line submitted mid-run becomes steering for the running Task (same as chat).
++          const text = editor.value().trim();
++          if (text.length > 0) {
++            editor.commitHistory(text);
++            editor.clear();
++            if (session.steer([userText(text)])) {
++              transcript.printLine(dim(t.steerQueued(text)));
++            } else {
++              queuedPrompt = text;
++            }
++          }
++          break;
++        }
++        const text = editor.value();
++        if (text.trim().length > 0) submit(text);
++        else editor.clear();
++        break;
++      }
++      case "newline":
++        editor.insertNewline();
++        break;
++      case "text":
++        // Also while a task runs: the buffer is the steering draft, sent by Enter
++        // (same as typing into the chat REPL mid-run).
++        editor.insertText(action.text);
++        break;
++      case "backspace":
++        editor.backspace();
++        break;
++      case "delete":
++        editor.deleteForward();
++        break;
++      case "deleteToStart":
++        editor.deleteToLineStart();
++        break;
++      case "deleteToEnd":
++        editor.deleteToLineEnd();
++        break;
++      case "deleteWord":
++        editor.deleteWordBackward();
++        break;
++      case "left":
++        editor.moveLeft();
++        break;
++      case "right":
++        editor.moveRight();
++        break;
++      // Up/Down scroll the transcript — that is also what the mouse wheel drives (the
++      // terminal's alternate-scroll translation sends ↑/↓), and the wheel must never
++      // touch the input box. Inside a multi-line buffer the keys move the cursor instead
++      // (clearly editing); input history lives on Ctrl-P / Ctrl-N.
++      case "up":
++        if (editor.lines().length > 1 && editor.cursor().row > 0) editor.moveUp();
++        else scrollBack += 3;
++        break;
++      case "down":
++        if (editor.lines().length > 1 && editor.cursor().row < editor.lines().length - 1) {
++          editor.moveDown();
++        } else {
++          scrollBack = Math.max(0, scrollBack - 3);
++        }
++        break;
++      case "historyPrev":
++        editor.historyPrev();
++        break;
++      case "historyNext":
++        editor.historyNext();
++        break;
++      case "home":
++        editor.moveHome();
++        break;
++      case "end":
++        editor.moveEnd();
++        break;
++      case "pageUp":
++        scrollBack += Math.max(1, screen.viewportRows(inputContentRows(), menuRows()) - 1);
++        break;
++      case "pageDown":
++        scrollBack = Math.max(
++          0,
++          scrollBack - Math.max(1, screen.viewportRows(inputContentRows(), menuRows()) - 1),
++        );
++        break;
++      case "ignored":
++        break;
++    }
++    schedulePaint();
++  });
++
++  // --- Teardown ---
++  let resolveDone: () => void = () => {};
++  const done = new Promise<void>((resolve) => {
++    resolveDone = resolve;
++  });
++  const finish = (): void => {
++    out.off("resize", onResize);
++    cleanup();
++    session.dispose();
++    resolveDone();
++  };
++
++  // --- Welcome banner + resumed history ---
++  for (const line of t.tui.banner(
++    VERSION,
++    agent.state.agentId,
++    session.modelId,
++    session.workspaceDir,
++  )) {
++    transcript.printLine(line);
++  }
++  if (session.resumedHistory) {
++    transcript.printLine(dim(t.resumedBanner(session.sessionId, session.resumedHistory.length)));
++    renderHistory(session.resumedHistory, transcript.writable, t, {
++      collapseToolOutput: !verbose,
++    });
++  }
++  repaint();
++
++  // The copy-pastable resume command for one Session (same shape as chat's exit hint).
++  const resumeCommand = (sessionId: string): string =>
++    `penguin chat --resume ${sessionId}` +
++    (opts.projectId ? ` --project-id ${opts.projectId}` : "") +
++    (opts.agentId ? ` --agent-id ${opts.agentId}` : "");
++
++  const interactivePrompt = (_tc: OmniMessage<ToolCallPayload>): Promise<ApprovalDecision> =>
++    new Promise((resolve) => {
++      state = "approving";
++      pendingApproval = (decision) => {
++        state = "running";
++        resolve(decision);
++      };
++      schedulePaint();
++    });
++
++  /** Switch the interface language live; persistence trails asynchronously. */
++  const switchLanguage = (lang: Language): void => {
++    process.env.PENGUIN_LANG = lang;
++    currentLang = lang;
++    t = getMessages(lang);
++    commands = t.tui.slashCommands();
++    renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
++    transcript.printLine(dim(t.tui.langSwitched(lang)));
++    // Persist for future terminals, without ever blocking the switch: on Windows the
++    // shell startup file is a bash-ism no PowerShell ever reads — setx writes the user
++    // environment instead (it can stall for many seconds inside a penguin process, so
++    // the outcome line trails the switch rather than gating it). Elsewhere the startup
++    // file gets the same write `penguin config lang` performs (minus its shell restart).
++    void (async () => {
++      try {
++        if (process.platform === "win32") {
++          await promisify(exec)(`setx PENGUIN_LANG ${lang}`, {
++            windowsHide: true,
++            timeout: 10_000,
++          });
++          transcript.printLine(dim(t.tui.langPersisted(t.tui.langPersistWhereEnv())));
++        } else {
++          const { rcPath } = await applyLanguageToRc(lang, {
++            shell: process.env.SHELL,
++            home: homedir(),
++          });
++          transcript.printLine(dim(t.tui.langPersisted(rcPath)));
++        }
++      } catch {
++        transcript.printLine(dim(t.tui.langPersistFailed()));
++      }
++    })();
++  };
++
++  const openPicker = (items: SlashCommand[], onPick: (name: string) => void): void => {
++    picker = { items, onPick };
++    editor.clear();
++    schedulePaint();
++  };
++  const closePicker = (): void => {
++    picker = null;
++    editor.clear();
++    menu.update("", []);
++  };
++
++  const openModelPicker = (): void => {
++    const cfg = agent.projectConfig;
++    const items: SlashCommand[] = cfg.models.map((entry) => {
++      const isDefault =
++        cfg.default_model?.provider === entry.provider &&
++        cfg.default_model?.model_id === entry.model_id;
++      const isCurrent = entry.provider === session.provider && entry.model_id === session.modelId;
++      const marks = [
++        isDefault ? `* ${t.tui.modelDefault()}` : "",
++        isCurrent ? t.tui.modelCurrent() : "",
++      ]
++        .filter(Boolean)
++        .join(" · ");
++      return { name: `${entry.provider}/${entry.model_id}`, argHint: "", description: marks };
++    });
++    openPicker(items, (name) => void switchModel(name));
++  };
++
++  const switchModel = async (ref: string): Promise<void> => {
++    const pick = pickModel(agent.projectConfig.models, ref);
++    if (!pick.ok) {
++      transcript.printLine(
++        t.error(pick.reason === "ambiguous" ? t.tui.modelAmbiguous(ref) : t.tui.modelNotFound(ref)),
++      );
++      return;
++    }
++    if (pick.entry.provider === session.provider && pick.entry.model_id === session.modelId) {
++      transcript.printLine(dim(t.tui.modelSame(`${pick.entry.provider}/${pick.entry.model_id}`)));
++      return;
++    }
++    // Models bind at Session creation, so switching starts a new Session (the /clear
++    // flow); the transcript stays, the old Session stays resumable.
++    try {
++      stagedOrigin = buildModelSwitchMessage({
++        sessionId: session.sessionId,
++        workspace: session.workspaceDir,
++        prevModelId: session.modelId,
++        prevProvider: session.provider,
++      });
++      const next = await agent.createSession({
++        workspaceDir: session.workspaceDir,
++        modelId: pick.entry.model_id,
++        provider: pick.entry.provider,
++        ...(flagThinking ? { thinkingLevel: flagThinking } : {}),
++      });
++      if (resumable) {
++        transcript.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
++      }
++      session.dispose();
++      session = next;
++      renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
++      resumable = false;
++      transcript.printLine(t.tui.modelSwitched(`${pick.entry.provider}/${pick.entry.model_id}`));
++      // Persist the choice as the Project's default: a CLI "switch model" that resets on
++      // the next launch is a trap (the Web app keeps per-conversation forks instead).
++      try {
++        await setDefaultModel(agent.state.root, agent.state.projectId, {
++          provider: pick.entry.provider,
++          model_id: pick.entry.model_id,
++        });
++        transcript.printLine(dim(t.tui.modelSavedDefault()));
++      } catch (err) {
++        transcript.printLine(
++          dim(t.tui.modelDefaultSaveFailed(err instanceof Error ? err.message : String(err))),
++        );
++      }
++    } catch (err) {
++      // e.g. the picked provider has no API key — keep the current Session.
++      transcript.printLine(t.error(err instanceof Error ? err.message : String(err)));
++    }
++  };
++
++  const openAgentPicker = (): void => {
++    void (async () => {
++      const dir = agentsDir(agent.state.root, agent.state.projectId);
++      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
++      const items: SlashCommand[] = entries
++        .filter((e) => e.isDirectory())
++        .map((e) => e.name)
++        .sort()
++        .map((id) => ({
++          name: id,
++          argHint: "",
++          description: id === agent.state.agentId ? t.tui.modelCurrent() : "",
++        }));
++      openPicker(items, (id) => void handoffTo(id));
++    })();
++  };
++
++  const handoffTo = async (id: string): Promise<void> => {
++    if (id === agent.state.agentId) {
++      transcript.printLine(dim(t.tui.agentSame(id)));
++      return;
++    }
++    // Handoff (the Web composer's /agent): a new Session under the target Agent,
++    // whose first message is a [handoff_from] origin block naming this one.
++    try {
++      const origin = buildHandoffMessage({
++        agentId: agent.state.agentId,
++        sessionId: session.sessionId,
++        workspace: session.workspaceDir,
++      });
++      const nextAgent = await createAgent({
++        agentId: id,
++        projectId: agent.state.projectId,
++      });
++      const next = await nextAgent.createSession({
++        workspaceDir: session.workspaceDir,
++      });
++      if (resumable) {
++        transcript.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
++      }
++      session.dispose();
++      session = next;
++      agent = nextAgent;
++      renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
++      resumable = false;
++      selectedSkills.clear();
++      stagedOrigin = origin;
++      transcript.printLine(t.tui.agentHanded(id));
++    } catch (err) {
++      transcript.printLine(t.error(err instanceof Error ? err.message : String(err)));
++    }
++  };
++
++  const openSkillsPicker = (): void => {
++    void listInstalledSkills(agent.state.root, agent.state.projectId, agent.state.agentId).then(
++      (installed) => {
++        if (installed.length === 0) {
++          transcript.printLine(dim(t.tui.skillsNone()));
++          return;
++        }
++        const items: SlashCommand[] = installed.map((skill) => {
++          const desc =
++            currentLang === "zh"
++              ? (skill.shortDescriptionZh ?? skill.shortDescription ?? skill.description)
++              : (skill.shortDescription ?? skill.description);
++          return {
++            name: skill.name,
++            argHint: "",
++            description: `${selectedSkills.has(skill.name) ? "* " : ""}${desc}`,
++          };
++        });
++        openPicker(items, (name) => {
++          // Toggle and reopen, so one visit can pick several skills; Esc closes.
++          if (selectedSkills.has(name)) {
++            selectedSkills.delete(name);
++            transcript.printLine(dim(t.tui.skillsDeselected(name)));
++          } else {
++            selectedSkills.add(name);
++            transcript.printLine(t.tui.skillsSelected(name));
++          }
++          openSkillsPicker();
++        });
++      },
++    );
++  };
++
++  const openThinkingPicker = (): void => {
++    const current = thinkingOverride ?? sessionThinkingDefault();
++    const items: SlashCommand[] = (["low", "medium", "high", "xhigh", "max"] as const).map(
++      (level) => ({
++        name: level,
++        argHint: "",
++        description: level === current ? t.tui.modelCurrent() : "",
++      }),
++    );
++    openPicker(items, (level) => {
++      thinkingOverride = level as DefaultChatThinkingLevel;
++      transcript.printLine(t.thinkingSet(level));
++    });
++  };
++
++  // --- Main loop (mirrors chat.ts) ---
++  const askPrompt = (): Promise<string | null> =>
++    new Promise((resolve) => {
++      if (closed) {
++        resolve(null);
++        return;
++      }
++      if (queuedPrompt !== null) {
++        const line = queuedPrompt;
++        queuedPrompt = null;
++        state = "idle";
++        resolve(line);
++        return;
++      }
++      state = "idle";
++      pendingSubmit = (text) => {
++        pendingSubmit = null;
++        resolve(text);
++      };
++      schedulePaint();
++    });
++
++  void (async () => {
++    try {
++      for (;;) {
++        const line = await askPrompt();
++        if (line === null) break;
++        const text = line.trim();
++        if (text === "/exit" || text === "/quit") break;
++        if (text.length === 0) continue;
++
++        if (text === "/help") {
++          for (const helpLine of t.tui.helpLines()) transcript.printLine(helpLine);
++          continue;
++        }
++        if (text === "/lang" || text.startsWith("/lang ")) {
++          const value = text.slice("/lang".length).trim();
++          if (value === "") {
++            // No argument toggles — with exactly two languages, that is what a bare
++            // "/lang" + Enter means to the person typing it.
++            switchLanguage(currentLang === "en" ? "zh" : "en");
++          } else if (value === "en" || value === "zh") {
++            switchLanguage(value);
++          } else {
++            transcript.printLine(t.error(t.langInvalid(value)));
++          }
++          continue;
++        }
++        if (text === "/model") {
++          openModelPicker();
++          continue;
++        }
++        if (text.startsWith("/model ")) {
++          await switchModel(text.slice("/model".length).trim());
++          continue;
++        }
++        if (text === "/agent") {
++          openAgentPicker();
++          continue;
++        }
++        if (text.startsWith("/agent ")) {
++          const arg = text.slice("/agent".length).trim();
++          const dir = agentsDir(agent.state.root, agent.state.projectId);
++          const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
++          const ids = entries.filter((e) => e.isDirectory()).map((e) => e.name);
++          if (!ids.includes(arg)) {
++            transcript.printLine(t.error(t.tui.agentNotFound(arg)));
++          } else {
++            await handoffTo(arg);
++          }
++          continue;
++        }
++        if (text === "/skills") {
++          openSkillsPicker();
++          continue;
++        }
++        if (text.startsWith("/skills ")) {
++          const args = text.slice("/skills".length).trim().split(/\s+/).filter(Boolean);
++          if (args[0] === "off") {
++            selectedSkills.clear();
++            transcript.printLine(dim(t.tui.skillsCleared()));
++          } else {
++            const installed = await listInstalledSkills(
++              agent.state.root,
++              agent.state.projectId,
++              agent.state.agentId,
++            );
++            for (const name of args) {
++              if (!installed.some((skill) => skill.name === name)) {
++                transcript.printLine(t.error(t.tui.skillNotFound(name)));
++              } else if (selectedSkills.has(name)) {
++                selectedSkills.delete(name);
++                transcript.printLine(dim(t.tui.skillsDeselected(name)));
++              } else {
++                selectedSkills.add(name);
++                transcript.printLine(t.tui.skillsSelected(name));
++              }
++            }
++          }
++          continue;
++        }
++        if (text === "/thinking") {
++          openThinkingPicker();
++          continue;
++        }
++        if (text.startsWith("/thinking ")) {
++          const parsed = parseThinkingCommand(text);
++          if (!parsed.ok) {
++            transcript.printLine(t.error(t.thinkingInvalid(parsed.value)));
++          } else if (parsed.level === null) {
++            const sessionDefault = sessionThinkingDefault();
++            transcript.printLine(
++              thinkingOverride
++                ? t.thinkingCurrentOverride(thinkingOverride, sessionDefault)
++                : t.thinkingCurrentDefault(sessionDefault),
++            );
++          } else {
++            thinkingOverride = parsed.level;
++            transcript.printLine(t.thinkingSet(parsed.level));
++          }
++          continue;
++        }
++        if (text === "/verbose") {
++          verbose = !verbose;
++          renderer.setCollapseToolOutput(!verbose);
++          transcript.printLine(verbose ? t.verboseOn() : t.verboseOff());
++          continue;
++        }
++
++        state = "running";
++        taskAbort = new AbortController();
++        startSpinner();
++        schedulePaint();
++        try {
++          if (text === "/compact") {
++            const startedAt = Date.now();
++            let sawMessage = false;
++            try {
++              for await (const msg of session.compact({ signal: taskAbort.signal })) {
++                sawMessage = true;
++                resumable = true;
++                renderer.handle(msg);
++              }
++            } finally {
++              renderer.endCompact(Date.now() - startedAt);
++            }
++            if (!sawMessage) transcript.printLine(t.compactNothing());
++          } else if (text === "/clear") {
++            const next = await agent.createSession({
++              workspaceDir: session.workspaceDir,
++              modelId: session.modelId,
++              provider: session.provider,
++              ...(flagThinking ? { thinkingLevel: flagThinking } : {}),
++            });
++            if (resumable)
++              transcript.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
++            session.dispose();
++            session = next;
++            renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
++            resumable = false;
++            transcript.printLine(t.clearDone());
++          } else if (text === "/goal" || text.startsWith("/goal:") || text.startsWith("/goal ")) {
++            const parsed = parseGoalCommand(text);
++            if (!parsed.ok) {
++              transcript.printLine(
++                t.error(
++                  parsed.reason === "budget" ? t.goalBudgetInvalid(parsed.value) : t.goalUsage(),
++                ),
++              );
++            } else {
++              resumable = true;
++              await runTask(session, [userText(parsed.objective)], {
++                mode,
++                signal: taskAbort.signal,
++                ...(thinkingOverride ? { thinkingLevel: thinkingOverride } : {}),
++                renderer,
++                interactivePrompt,
++                t,
++                goal: { budget: parsed.budget, out: transcript.writable },
++              });
++            }
++          } else {
++            // Echo the submitted prompt into the transcript (history renders it as `> text`).
++            transcript.printLine(`\n${ACCENT}>${RESET} ${text}`);
++            resumable = true;
++            // A staged origin block (handoff / model switch) leads the conversation; selected
++            // Skills wrap the text in a [use_skills] block (same marker blocks the Web sends).
++            const body =
++              selectedSkills.size > 0 ? buildSkillsMessage([...selectedSkills], text) : text;
++            const input =
++              stagedOrigin !== null ? [userText(stagedOrigin), userText(body)] : [userText(body)];
++            stagedOrigin = null;
++            await runTask(session, input, {
++              mode,
++              signal: taskAbort.signal,
++              ...(thinkingOverride ? { thinkingLevel: thinkingOverride } : {}),
++              renderer,
++              interactivePrompt,
++              t,
++            });
++          }
++        } catch (err) {
++          transcript.printLine(t.error(err instanceof Error ? err.message : String(err)));
++        } finally {
++          stopSpinner();
++          taskAbort = null;
++          state = "idle";
++          scrollBack = 0;
++          schedulePaint();
++        }
++      }
++    } finally {
++      closed = true;
++      finish();
++      // After leaving the alternate screen, the resume hint goes to the normal scrollback.
++      if (resumable) {
++        out.write(`${dim(t.resumeHint(resumeCommand(session.sessionId)))}\n`);
++      }
++    }
++  })();
++
++  await done;
++}
+diff --git a/packages/cli/src/tui/editor.ts b/packages/cli/src/tui/editor.ts
+new file mode 100644
+index 0000000..399afcb
+--- /dev/null
++++ b/packages/cli/src/tui/editor.ts
+@@ -0,0 +1,188 @@
++/**
++ * TUI input editor: a small multiline line-buffer with cursor movement and history.
++ *
++ * Pure state machine — no terminal I/O — so it is fully unit-testable. The screen painter
++ * renders `lines()` inside the input box and places the cursor at `cursor`; keypresses
++ * arrive from keymap.ts as editing actions. Text is kept as JS strings indexed by UTF-16
++ * code units (same indexing readline uses); surrogate pairs stay intact because edits only
++ * ever happen at user-typed boundaries.
++ */
++export interface EditorCursor {
++  row: number;
++  col: number;
++}
++
++export class InputEditor {
++  private buf: string[] = [""];
++  private cur: EditorCursor = { row: 0, col: 0 };
++  /** Submitted messages, oldest first; `histPos === history.length` means "editing a new line". */
++  private history: string[] = [];
++  private histPos = 0;
++  /** The in-progress draft, stashed when the user browses history and restored on return. */
++  private draft = "";
++
++  lines(): readonly string[] {
++    return this.buf;
++  }
++
++  cursor(): EditorCursor {
++    return { ...this.cur };
++  }
++
++  isEmpty(): boolean {
++    return this.buf.length === 1 && this.buf[0] === "";
++  }
++
++  /** The whole buffer as one message (lines joined by \n). */
++  value(): string {
++    return this.buf.join("\n");
++  }
++
++  clear(): void {
++    this.buf = [""];
++    this.cur = { row: 0, col: 0 };
++    this.histPos = this.history.length;
++    this.draft = "";
++  }
++
++  /** Insert printable text at the cursor (may contain newlines, e.g. a bracketed paste). */
++  insertText(text: string): void {
++    const normalized = text.replace(/\r\n?/g, "\n");
++    const parts = normalized.split("\n");
++    const line = this.buf[this.cur.row]!;
++    const before = line.slice(0, this.cur.col);
++    const after = line.slice(this.cur.col);
++    if (parts.length === 1) {
++      this.buf[this.cur.row] = before + parts[0] + after;
++      this.cur.col += parts[0]!.length;
++      return;
++    }
++    const inserted: string[] = [before + parts[0]!, ...parts.slice(1, -1), parts.at(-1)! + after];
++    this.buf.splice(this.cur.row, 1, ...inserted);
++    this.cur = { row: this.cur.row + parts.length - 1, col: parts.at(-1)!.length };
++  }
++
++  /** Enter with the newline modifier: split the line at the cursor (never submits). */
++  insertNewline(): void {
++    this.insertText("\n");
++  }
++
++  backspace(): void {
++    if (this.cur.col > 0) {
++      const line = this.buf[this.cur.row]!;
++      this.buf[this.cur.row] = line.slice(0, this.cur.col - 1) + line.slice(this.cur.col);
++      this.cur.col--;
++    } else if (this.cur.row > 0) {
++      const line = this.buf[this.cur.row]!;
++      const prev = this.buf[this.cur.row - 1]!;
++      this.buf.splice(this.cur.row - 1, 2, prev + line);
++      this.cur = { row: this.cur.row - 1, col: prev.length };
++    }
++  }
++
++  deleteForward(): void {
++    const line = this.buf[this.cur.row]!;
++    if (this.cur.col < line.length) {
++      this.buf[this.cur.row] = line.slice(0, this.cur.col) + line.slice(this.cur.col + 1);
++    } else if (this.cur.row < this.buf.length - 1) {
++      const next = this.buf[this.cur.row + 1]!;
++      this.buf.splice(this.cur.row, 2, line + next);
++    }
++  }
++
++  moveLeft(): void {
++    if (this.cur.col > 0) this.cur.col--;
++    else if (this.cur.row > 0) {
++      this.cur.row--;
++      this.cur.col = this.buf[this.cur.row]!.length;
++    }
++  }
++
++  moveRight(): void {
++    const line = this.buf[this.cur.row]!;
++    if (this.cur.col < line.length) this.cur.col++;
++    else if (this.cur.row < this.buf.length - 1) {
++      this.cur.row++;
++      this.cur.col = 0;
++    }
++  }
++
++  moveUp(): void {
++    if (this.cur.row > 0) {
++      this.cur.row--;
++      this.cur.col = Math.min(this.cur.col, this.buf[this.cur.row]!.length);
++    }
++  }
++
++  moveDown(): void {
++    if (this.cur.row < this.buf.length - 1) {
++      this.cur.row++;
++      this.cur.col = Math.min(this.cur.col, this.buf[this.cur.row]!.length);
++    }
++  }
++
++  moveHome(): void {
++    this.cur.col = 0;
++  }
++
++  moveEnd(): void {
++    this.cur.col = this.buf[this.cur.row]!.length;
++  }
++
++  /** Ctrl+U: delete from the cursor back to the start of the current line. */
++  deleteToLineStart(): void {
++    const line = this.buf[this.cur.row]!;
++    if (this.cur.col === 0) return;
++    this.buf[this.cur.row] = line.slice(this.cur.col);
++    this.cur.col = 0;
++  }
++
++  /** Ctrl+K: delete from the cursor to the end of the current line. */
++  deleteToLineEnd(): void {
++    const line = this.buf[this.cur.row]!;
++    this.buf[this.cur.row] = line.slice(0, this.cur.col);
++  }
++
++  /** Ctrl+W: delete the word immediately before the cursor. */
++  deleteWordBackward(): void {
++    const line = this.buf[this.cur.row]!;
++    if (this.cur.col === 0) return;
++    const head = line.slice(0, this.cur.col);
++    // Strip trailing separators (space / punctuation / symbols), then the word itself.
++    const stripped = head.replace(/[\s\p{P}\p{S}]+$/u, "");
++    const m = stripped.match(/(^|[^\s\p{P}\p{S}])[^\s\p{P}\p{S}]*$/u);
++    const start = m ? (m.index ?? 0) : 0;
++    this.buf[this.cur.row] = line.slice(0, start) + line.slice(this.cur.col);
++    this.cur.col = start;
++  }
++
++  /** Previous history entry (Up on the first line); returns false when none. */
++  historyPrev(): boolean {
++    if (this.histPos === 0) return false;
++    if (this.histPos === this.history.length) this.draft = this.value();
++    this.histPos--;
++    this.setBuffer(this.history[this.histPos]!);
++    return true;
++  }
++
++  /** Next history entry (Down on the last line); restores the draft past the newest entry. */
++  historyNext(): boolean {
++    if (this.histPos >= this.history.length) return false;
++    this.histPos++;
++    this.setBuffer(this.histPos === this.history.length ? this.draft : this.history[this.histPos]!);
++    return true;
++  }
++
++  /** Record a submitted message in history (empty messages are not recorded). */
++  commitHistory(message: string): void {
++    if (message.trim() === "") return;
++    this.history.push(message);
++    this.histPos = this.history.length;
++    this.draft = "";
++  }
++
++  private setBuffer(text: string): void {
++    this.buf = text.split("\n");
++    this.cur = { row: this.buf.length - 1, col: this.buf.at(-1)!.length };
++  }
++}
+diff --git a/packages/cli/src/tui/keymap.ts b/packages/cli/src/tui/keymap.ts
+new file mode 100644
+index 0000000..61902ae
+--- /dev/null
++++ b/packages/cli/src/tui/keymap.ts
+@@ -0,0 +1,94 @@
++/**
++ * TUI keymap: translates readline keypress events into editing/application actions.
++ *
++ * Pure mapping, unit-testable. The app wires `readline.emitKeypressEvents` on the raw-mode
++ * input stream (after the PasteFilter, so bracketed pastes arrive as one "paste" event
++ * instead of hundreds of keypresses) and dispatches the actions returned here.
++ *
++ * Submit vs newline: Enter submits; a newline is inserted with Shift+Enter where the
++ * terminal reports it (most report Shift+Enter as `\x1b\r` or `\n`), and with Ctrl+J
++ * (`\n`) everywhere. Up/Down scroll the transcript (the mouse wheel arrives as these
++ * keys through alternate scroll) and move the cursor inside a multi-line buffer;
++ * Ctrl-P/Ctrl-N browse input history; PageUp/PageDown scroll the transcript by a page.
++ */
++export interface KeyLike {
++  name?: string;
++  ctrl?: boolean;
++  meta?: boolean;
++  shift?: boolean;
++  sequence?: string;
++}
++
++export type KeyAction =
++  | { type: "text"; text: string }
++  | { type: "submit" }
++  | { type: "newline" }
++  | { type: "backspace" }
++  | { type: "delete" }
++  | { type: "left" }
++  | { type: "right" }
++  | { type: "up" }
++  | { type: "down" }
++  | { type: "home" }
++  | { type: "end" }
++  | { type: "pageUp" }
++  | { type: "pageDown" }
++  | { type: "historyPrev" }
++  | { type: "historyNext" }
++  | { type: "tab" }
++  | { type: "escape" }
++  | { type: "ctrlC" }
++  | { type: "deleteToStart" }
++  | { type: "deleteToEnd" }
++  | { type: "deleteWord" }
++  | { type: "ignored" };
++
++/** Map one keypress event to an action. `str` is the decoded character (may be undefined). */
++export function mapKey(str: string | undefined, key: KeyLike): KeyAction {
++  const name = key.name ?? "";
++  if (key.ctrl && name === "c") return { type: "ctrlC" };
++  // Readline-style editing chords: A/E = start/end of line, U/K = delete to start/end,
++  // W = delete the word before the cursor (all single-cursor keys, menu-independent).
++  if (key.ctrl && name === "a") return { type: "home" };
++  if (key.ctrl && name === "e") return { type: "end" };
++  if (key.ctrl && name === "u") return { type: "deleteToStart" };
++  if (key.ctrl && name === "k") return { type: "deleteToEnd" };
++  if (key.ctrl && name === "w") return { type: "deleteWord" };
++  if (name === "return" || name === "enter") {
++    // Shift+Enter arrives as meta+return on several terminals (ESC CR), or with shift set.
++    if (key.meta || key.shift) return { type: "newline" };
++    // Node labels a literal LF (Ctrl+J, "\n") as "enter" too — tell them apart by the
++    // character itself, or Ctrl+J would submit instead of inserting a newline.
++    if (str === "\n") return { type: "newline" };
++    return { type: "submit" };
++  }
++  if (name === "linefeed" || str === "\n") return { type: "newline" };
++  if (name === "backspace" || str === "\x7f" || str === "\b") return { type: "backspace" };
++  if (name === "delete") return { type: "delete" };
++  if (name === "left") return { type: "left" };
++  if (name === "right") return { type: "right" };
++  if (name === "up") return { type: "up" };
++  if (name === "down") return { type: "down" };
++  if (name === "home") return { type: "home" };
++  if (name === "end") return { type: "end" };
++  if (name === "pageup") return { type: "pageUp" };
++  if (name === "pagedown") return { type: "pageDown" };
++  // Escape dismisses the slash-command menu (the app ignores it when no menu is open).
++  if (name === "escape") return { type: "escape" };
++  // Ctrl-P / Ctrl-N browse input history (readline convention) — Up/Down belong to the
++  // transcript because the mouse wheel arrives as those keys.
++  if (key.ctrl && name === "p") return { type: "historyPrev" };
++  if (key.ctrl && name === "n") return { type: "historyNext" };
++  if (key.ctrl && (name === "d" || name === "z")) return { type: "ignored" };
++  // Tab accepts the highlighted slash-command candidate (never a literal \t, which would
++  // break the input box's column math).
++  if (str === "\t" && !key.ctrl && !key.meta) return { type: "tab" };
++  // Printable text: no ctrl/meta modifier, and a non-empty string.
++  if (str && !key.ctrl && !key.meta) {
++    // C0 controls other than the ones handled above have no business in the buffer.
++    // eslint-disable-next-line no-control-regex
++    if (/^[\x00-\x1f]+$/.test(str)) return { type: "ignored" };
++    return { type: "text", text: str };
++  }
++  return { type: "ignored" };
++}
+diff --git a/packages/cli/src/tui/model-picker.ts b/packages/cli/src/tui/model-picker.ts
+new file mode 100644
+index 0000000..4ad3d78
+--- /dev/null
++++ b/packages/cli/src/tui/model-picker.ts
+@@ -0,0 +1,52 @@
++/**
++ * TUI `/model` argument resolution: pick one configured model by 1-based list number,
++ * `provider/id` pair, or a model-id fragment. Pure logic — no terminal I/O — so it is
++ * fully unit-testable.
++ */
++
++/** The model fields `/model` needs (a structural subset of core's ModelEntry). */
++export interface PickerModelEntry {
++  provider: string;
++  model_id: string;
++}
++
++export type ModelPick =
++  { ok: true; entry: PickerModelEntry } | { ok: false; reason: "none" | "ambiguous" };
++
++/**
++ * Resolve a `/model` argument, most specific first:
++ *
++ * 1. a number picks the list position the user saw (`/model 2`);
++ * 2. `provider/id` narrows to that provider, id as a substring (`/model zhipu/glm`);
++ * 3. a bare exact model_id (`/model glm-5.2`) — gateways resell the same upstream id
++ *    under several providers, so an exact id is only unambiguous within one provider;
++ * 4. a bare fragment (`/model glm`) as a substring over all ids.
++ *
++ * Anything matching zero entries reports "none"; two or more report "ambiguous".
++ */
++export function pickModel(entries: readonly PickerModelEntry[], arg: string): ModelPick {
++  if (/^\d+$/.test(arg)) {
++    const entry = entries[Number(arg) - 1];
++    return entry ? { ok: true, entry } : { ok: false, reason: "none" };
++  }
++  const slash = arg.indexOf("/");
++  if (slash > 0 && slash < arg.length - 1) {
++    const provider = arg.slice(0, slash).toLowerCase();
++    const needle = arg.slice(slash + 1).toLowerCase();
++    return uniqueOrReport(
++      entries.filter(
++        (e) => e.provider.toLowerCase() === provider && e.model_id.toLowerCase().includes(needle),
++      ),
++    );
++  }
++  const lower = arg.toLowerCase();
++  const exact = entries.filter((e) => e.model_id.toLowerCase() === lower);
++  if (exact.length > 0) return uniqueOrReport(exact);
++  return uniqueOrReport(entries.filter((e) => e.model_id.toLowerCase().includes(lower)));
++}
++
++function uniqueOrReport(hits: readonly PickerModelEntry[]): ModelPick {
++  if (hits.length === 0) return { ok: false, reason: "none" };
++  if (hits.length > 1) return { ok: false, reason: "ambiguous" };
++  return { ok: true, entry: hits[0]! };
++}
+diff --git a/packages/cli/src/tui/screen.ts b/packages/cli/src/tui/screen.ts
+new file mode 100644
+index 0000000..4629ffa
+--- /dev/null
++++ b/packages/cli/src/tui/screen.ts
+@@ -0,0 +1,165 @@
++/**
++ * TUI screen: owns the terminal (alternate buffer, raw output) and paints the layout.
++ *
++ * Visual style follows the modern agent-CLI convention (Claude Code et al.): no permanent
++ * chrome on top — the transcript viewport owns the screen; below it a one-row status
++ * line (an animated spinner with elapsed time while a task runs, a scroll-back note when
++ * scrolled up), then a rounded, accent-colored input box (╭─╮ │ ╰─╯) with a dim
++ * placeholder when empty, and a dim footer line (model · workspace · key hints).
++ *
++ * Painting is a full repaint with absolute cursor addressing — at terminal sizes this is
++ * a few KB per frame and avoids every partial-line edge case; the app throttles repaints
++ * to one per tick and drives the spinner with a timer. Transcript content comes from
++ * StreamRenderer and carries only SGR color sequences (never cursor addressing), so
++ * writing it into absolute-positioned rows is safe.
++ */
++import { clipToWidth, displayWidth } from "./width.js";
++
++/** Input content height cap (rows); the editor scrolls inside the box beyond this. */
++export const MAX_INPUT_ROWS = 6;
++
++const DIM = "\x1b[2m";
++const RESET = "\x1b[0m";
++const REVERSE = "\x1b[7m";
++const CLEAR_LINE = "\x1b[K";
++/** Coral accent (Claude Code's signature hue), 256-color foreground. */
++const ACCENT = "\x1b[38;5;209m";
++
++export { ACCENT, DIM, RESET };
++
++/** Braille spinner frames (10-step cycle). */
++export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
++
++export interface ScreenModel {
++  /** Status line content ("" when idle and pinned to the bottom). Styled already. */
++  statusLine: string;
++  /** Wrapped transcript rows visible in the viewport (exactly viewportRows entries). */
++  viewport: string[];
++  /** Editor lines visible in the input box window. */
++  inputLines: string[];
++  /** Cursor position within the visible input window (row/col in display columns). */
++  inputCursor: { row: number; col: number };
++  /** Placeholder shown dimmed when the buffer is empty ("" = no placeholder). */
++  placeholder: string;
++  /** Footer line under the box (model · workspace · hints), dimmed by the painter. */
++  footer: string;
++  /**
++   * Slash-command popup above the input box: plain-text rows (already aligned) and the
++   * highlighted index within them; the painter clips, pads and reverse-videos the bar.
++   * Empty rows = no popup.
++   */
++  menu: { rows: string[]; selected: number };
++  /** Whether the input box shows the cursor (typing is possible). */
++  focused: boolean;
++}
++
++export class Screen {
++  private readonly out: NodeJS.WritableStream;
++  private active = false;
++
++  constructor(out: NodeJS.WritableStream) {
++    this.out = out;
++  }
++
++  get columns(): number {
++    return (this.out as { columns?: number }).columns ?? 80;
++  }
++
++  get rows(): number {
++    return (this.out as { rows?: number }).rows ?? 24;
++  }
++
++  /**
++   * Fixed chrome below the transcript: 1 status row + slash-menu rows + (input rows +
++   * 2 border rows) + 1 footer row. The viewport gets everything above it.
++   */
++  viewportRows(inputContentRows: number, menuRows = 0): number {
++    return Math.max(1, this.rows - inputContentRows - menuRows - 4);
++  }
++
++  enter(): void {
++    if (this.active) return;
++    this.active = true;
++    // Alternate screen + clear, hide cursor, enable bracketed paste. Mouse tracking is
++    // deliberately NOT enabled: with it on, the terminal hands every drag and click to
++    // the app and native text selection / clipboard paste stop working (they need a
++    // Shift modifier most users do not know about). Alternate scroll mode (?1007h)
++    // instead lets the terminal translate the mouse wheel into ↑/↓ keys.
++    this.out.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1007h");
++  }
++
++  exit(): void {
++    if (!this.active) return;
++    this.active = false;
++    this.out.write("\x1b[?1007l\x1b[?2004l\x1b[?25h\x1b[?1049l");
++  }
++
++  /** Repaint the whole layout and park the cursor in the input box. */
++  paint(model: ScreenModel): void {
++    const width = this.columns;
++    const inner = Math.max(4, width - 4); // box interior: "│ " + content + " │"
++    const chunks: string[] = [];
++    let row = 1;
++
++    // Transcript viewport.
++    for (const line of model.viewport) {
++      chunks.push(`\x1b[${row};1H${clipToWidth(line, width)}${CLEAR_LINE}`);
++      row++;
++    }
++
++    // Status line (spinner / scroll note / blank).
++    chunks.push(`\x1b[${row};1H${clipToWidth(model.statusLine, width)}${CLEAR_LINE}`);
++    row++;
++
++    // Slash-command popup: the highlighted row is a full-width reverse-video bar.
++    for (let i = 0; i < model.menu.rows.length; i++) {
++      const text = clipToWidth(model.menu.rows[i] ?? "", width - 1);
++      const line =
++        i === model.menu.selected
++          ? `${REVERSE} ${text}${padTo(` ${text}`, width - 1)}${RESET}`
++          : ` ${DIM}${text}${RESET}`;
++      chunks.push(`\x1b[${row};1H${line}${CLEAR_LINE}`);
++      row++;
++    }
++
++    // Input box. The border shares the interface's dim text color — a bright accent
++    // here reads as shouting next to the neutral transcript and footer.
++    const border = DIM;
++    const contentRows = Math.max(1, model.inputLines.length);
++    chunks.push(`\x1b[${row};1H${border}╭${"─".repeat(width - 2)}╮${RESET}${CLEAR_LINE}`);
++    row++;
++    for (let i = 0; i < contentRows; i++) {
++      const content =
++        model.placeholder !== "" && i === 0
++          ? `${DIM}${model.placeholder}${RESET}`
++          : (model.inputLines[i] ?? "");
++      chunks.push(
++        `\x1b[${row};1H${border}│${RESET} ${clipToWidth(content, inner)}${padTo(content, inner)} ${border}│${RESET}${CLEAR_LINE}`,
++      );
++      row++;
++    }
++    chunks.push(`\x1b[${row};1H${border}╰${"─".repeat(width - 2)}╯${RESET}${CLEAR_LINE}`);
++    row++;
++
++    // Footer.
++    chunks.push(`\x1b[${row};1H${DIM}${clipToWidth(model.footer, width)}${RESET}${CLEAR_LINE}`);
++
++    // Cursor: inside the box (row of the box's first content line + cursor row).
++    if (model.focused) {
++      const firstContentRow = row - contentRows - 1; // after top border
++      const cursorRow = firstContentRow + model.inputCursor.row;
++      const cursorCol = 3 + model.inputCursor.col;
++      chunks.push(`\x1b[${cursorRow};${cursorCol}H\x1b[?25h`);
++    } else {
++      chunks.push("\x1b[?25l");
++    }
++
++    this.out.write(chunks.join(""));
++  }
++}
++
++/** Right-pads a (possibly styled) string to `width` display columns with spaces. */
++function padTo(s: string, width: number): string {
++  const missing = width - displayWidth(s);
++  return missing > 0 ? " ".repeat(missing) : "";
++}
+diff --git a/packages/cli/src/tui/sgr-mouse.ts b/packages/cli/src/tui/sgr-mouse.ts
+new file mode 100644
+index 0000000..e171269
+--- /dev/null
++++ b/packages/cli/src/tui/sgr-mouse.ts
+@@ -0,0 +1,120 @@
++/**
++ * TUI input guard between stdin and readline (next to PasteFilter). The TUI does not
++ * enable mouse tracking (that would hand every drag to the app and break native text
++ * selection), but this filter still scrubs any SGR mouse sequences a terminal leaks
++ * through, so readline never sees their fragmentary keypresses. Wheel rows (button 64 =
++ * up, 65 = down) would be re-emitted as a typed `wheel` event; clicks are dropped.
++ *
++ * A lone ESC is held briefly (ESC_HOLD_TIMEOUT_MS) in case `[<…` arrives in the next chunk;
++ * if nothing follows, it is reported as an `escape` event instead of being forwarded —
++ * readline would buffer a forwarded lone ESC for its own 500 ms escape timeout before
++ * reporting it as the Escape key, which would make closing the slash menu feel sluggish.
++ * Sequences are matched with regular expressions on the decoded string, so a sequence split
++ * across raw chunks is reassembled in `hold` before a verdict.
++ */
++import { Transform, type TransformCallback } from "node:stream";
++import { StringDecoder } from "node:string_decoder";
++
++/** How long to hold a bare ESC before flushing it as the Escape key (ms). */
++export const ESC_HOLD_TIMEOUT_MS = 60;
++
++export interface WheelEvent {
++  /** +1 = wheel up (scroll back), -1 = wheel down (scroll forward). */
++  direction: 1 | -1;
++  /** Report column (1-based; 0 when the terminal omitted it). */
++  column: number;
++  /** Report row (1-based; 0 when the terminal omitted it). */
++  row: number;
++}
++
++/** SGR button codes that mean "wheel" (press events only; wheels have no release). */
++const WHEEL_UP = 64;
++const WHEEL_DOWN = 65;
++
++/** A full SGR mouse sequence: `\x1b[<button;col;row` + M (press) or m (release). */
++const SGR_RE = /^\x1b\[<([0-9]+)(?:;([0-9]+))?(?:;([0-9]+))?[Mm]/;
++/** A tail that might still grow into an SGR sequence (hold across chunk boundaries). */
++const SGR_PREFIX_RE = /^\x1b(?:\[(?:<[0-9;]*)?)?$/;
++
++export class SgrMouseFilter extends Transform {
++  private decoder = new StringDecoder("utf8");
++  private hold = "";
++  private escTimer: NodeJS.Timeout | null = null;
++
++  private clearEscTimer(): void {
++    if (this.escTimer) {
++      clearTimeout(this.escTimer);
++      this.escTimer = null;
++    }
++  }
++
++  override _transform(chunk: Buffer | string, _enc: BufferEncoding, cb: TransformCallback): void {
++    this.clearEscTimer();
++    let data = this.hold + (typeof chunk === "string" ? chunk : this.decoder.write(chunk));
++    this.hold = "";
++    let out = "";
++    let i = 0;
++
++    for (;;) {
++      const esc = data.indexOf("\x1b", i);
++      if (esc === -1) {
++        out += data.slice(i);
++        break;
++      }
++      out += data.slice(i, esc);
++      const rest = data.slice(esc);
++      const full = SGR_RE.exec(rest);
++      if (full) {
++        const button = Number(full[1]);
++        if (button === WHEEL_UP || button === WHEEL_DOWN) {
++          this.emit("wheel", {
++            direction: button === WHEEL_UP ? 1 : -1,
++            column: full[2] === undefined ? 0 : Number(full[2]),
++            row: full[3] === undefined ? 0 : Number(full[3]),
++          });
++        }
++        i = esc + full[0].length;
++        continue;
++      }
++      if (SGR_PREFIX_RE.test(rest)) {
++        // Possibly a sequence split across chunks — hold until more arrives.
++        this.hold = rest;
++        if (rest === "\x1b") {
++          // A bare ESC: it is either the Escape key or the start of an SGR sequence. Give
++          // the next chunk a moment to arrive; otherwise report it as the Escape key.
++          this.escTimer = setTimeout(() => {
++            this.escTimer = null;
++            if (this.hold === "\x1b") {
++              this.hold = "";
++              this.emit("escape");
++            }
++          }, ESC_HOLD_TIMEOUT_MS);
++          this.escTimer.unref?.();
++        }
++        break;
++      }
++      // Ordinary escape sequence (arrows, Alt chords, F-keys...): pass the whole tail through.
++      out += rest;
++      break;
++    }
++
++    if (out) this.push(out);
++    cb();
++  }
++
++  override _final(cb: (error?: Error | null) => void): void {
++    // A held partial that never completed is ordinary input after all — flush it.
++    this.clearEscTimer();
++    if (this.hold) {
++      const held = this.hold;
++      this.hold = "";
++      this.push(held);
++    }
++    cb();
++  }
++
++  override _destroy(err: Error | null, cb: (error?: Error | null) => void): void {
++    this.clearEscTimer();
++    cb(err);
++  }
++}
+diff --git a/packages/cli/src/tui/slash-menu.ts b/packages/cli/src/tui/slash-menu.ts
+new file mode 100644
+index 0000000..2880602
+--- /dev/null
++++ b/packages/cli/src/tui/slash-menu.ts
+@@ -0,0 +1,155 @@
++/**
++ * TUI slash-command menu: the Claude Code-style "/" autocomplete.
++ *
++ * Pure state machine — no terminal I/O — so it is fully unit-testable. The app feeds it
++ * the current editor buffer on every repaint (`update`); the menu opens while the buffer
++ * is a single line that starts with "/" and is still inside the command token (no space
++ * yet), filters candidates by prefix, and closes again once the user types a space (the
++ * argument zone), a newline, or dismisses it with Escape. Up/Down move the highlight
++ * (wrapping around), Tab accepts the highlighted candidate into the editor, and Enter
++ * accepts the highlight instead of submitting while the typed text is not yet a complete
++ * command name.
++ */
++
++/** One slash command as offered by the menu (descriptions come from i18n). */
++export interface SlashCommand {
++  /** Command name including the leading slash, e.g. "/goal". */
++  name: string;
++  /** Argument synopsis shown after the name ("" for flag-style commands). */
++  argHint: string;
++  /** One-line localized description. */
++  description: string;
++}
++
++/** Most rows the popup occupies at once; longer lists scroll around the highlight. */
++export const MAX_MENU_ROWS = 8;
++
++export class SlashMenu {
++  private items: SlashCommand[] = [];
++  private sel = 0;
++  private open = false;
++  /** Set by Escape; cleared as soon as the buffer changes, so the menu stays hidden
++   *  for the text it was dismissed on but reappears on the next keystroke. */
++  private dismissedOn: string | null = null;
++
++  isOpen(): boolean {
++    return this.open;
++  }
++
++  /** The filtered candidates, in display order. */
++  list(): readonly SlashCommand[] {
++    return this.items;
++  }
++
++  /** Index of the highlighted candidate within `list()`. */
++  selected(): number {
++    return this.sel;
++  }
++
++  /** The highlighted candidate (null while closed). */
++  current(): SlashCommand | null {
++    return this.open ? (this.items[this.sel] ?? null) : null;
++  }
++
++  /**
++   * Re-evaluate against the current editor buffer. Called on every repaint; preserves
++   * the highlight while the filter is unchanged and clamps it when the list shrinks.
++   *
++   * `match` selects the mode: "prefix" is the slash-command menu (the buffer must be one
++   * "/"-token, candidates match by prefix); "substring" is the generic picker opened by
++   * bare /model, /agent, /skills and /thinking — the buffer is free filter text and
++   * candidates match anywhere in their name.
++   */
++  update(
++    buffer: string,
++    commands: readonly SlashCommand[],
++    match: "prefix" | "substring" = "prefix",
++  ): void {
++    if (this.dismissedOn !== null && buffer !== this.dismissedOn) this.dismissedOn = null;
++    const token = match === "substring" ? pickerToken(buffer) : slashToken(buffer);
++    if (token === null || this.dismissedOn !== null) {
++      this.open = false;
++      this.items = [];
++      this.sel = 0;
++      return;
++    }
++    const needle = token.toLowerCase();
++    const next = commands.filter((c) =>
++      match === "substring"
++        ? c.name.toLowerCase().includes(needle)
++        : c.name.toLowerCase().startsWith(needle),
++    );
++    // An exact, complete command name still shows its one row (the description is
++    // useful), but only while it is the sole candidate — typing "/hel" shows several.
++    this.items = next;
++    this.sel = Math.min(this.sel, Math.max(0, next.length - 1));
++    this.open = next.length > 0;
++  }
++
++  /** Hide the menu until the buffer changes (Escape). */
++  dismiss(buffer: string): void {
++    this.dismissedOn = buffer;
++    this.open = false;
++  }
++
++  /** Highlight the previous candidate, wrapping from the first to the last. */
++  moveUp(): void {
++    if (this.items.length > 0) this.sel = (this.sel - 1 + this.items.length) % this.items.length;
++  }
++
++  /** Highlight the next candidate, wrapping from the last to the first. */
++  moveDown(): void {
++    if (this.items.length > 0) this.sel = (this.sel + 1) % this.items.length;
++  }
++
++  /**
++   * The buffer text to put into the editor when the highlight is accepted: the command
++   * name, plus a trailing space when the command takes arguments ("/goal ").
++   */
++  acceptText(): string | null {
++    const cmd = this.current();
++    if (!cmd) return null;
++    return cmd.argHint === "" ? cmd.name : `${cmd.name} `;
++  }
++
++  /**
++   * True when the buffer is exactly one complete command name — Enter then submits it
++   * instead of accepting the highlight. A bare argument-taking command ("/lang",
++   * "/thinking") submits too: its handler prints a usage hint for the missing argument,
++   * which beats silently expanding the name and swallowing the first Enter.
++   */
++  isCompleteCommand(buffer: string): boolean {
++    const token = slashToken(buffer);
++    if (token === null) return false;
++    return this.items.some((c) => c.name === token);
++  }
++
++  /**
++   * Visible window over the candidate list, capped at `cap` rows (the caller lowers it
++   * below MAX_MENU_ROWS when the terminal is short) and scrolled so the highlight stays
++   * inside — same pattern as the input box window in app.ts.
++   */
++  window(cap: number = MAX_MENU_ROWS): { rows: SlashCommand[]; top: number } {
++    let top = Math.min(Math.max(0, this.sel - cap + 1), Math.max(0, this.items.length - cap));
++    if (this.sel < top) top = this.sel;
++    return { rows: this.items.slice(top, top + cap), top };
++  }
++}
++
++/**
++ * The command token being typed, or null when the menu must stay closed: buffer not
++ * starting with "/", multi-line, or already past the first space (argument zone).
++ */
++function slashToken(buffer: string): string | null {
++  if (!buffer.startsWith("/") || buffer.includes("\n")) return null;
++  const firstLine = buffer;
++  const space = firstLine.indexOf(" ");
++  if (space !== -1) return null;
++  return firstLine;
++}
++
++/** The free-text filter of a picker: any single-line buffer, trimmed (null = closed). */
++function pickerToken(buffer: string): string | null {
++  if (buffer.includes("\n")) return null;
++  return buffer.trim();
++}
+diff --git a/packages/cli/src/tui/transcript.ts b/packages/cli/src/tui/transcript.ts
+new file mode 100644
+index 0000000..cbd0b56
+--- /dev/null
++++ b/packages/cli/src/tui/transcript.ts
+@@ -0,0 +1,91 @@
++/**
++ * TUI transcript: the scrollback buffer behind the conversation viewport.
++ *
++ * A TuiRenderer (StreamRenderer subclass) writes its styled byte stream into `writable`;
++ * this buffer splits that stream into logical lines. The last line is "open" while a
++ * streaming segment is in progress (text arrives token by token without a trailing
++ * newline) and is rewritten in place — the viewport always renders the current content of
++ * the open line, so streaming appears live. Wrapping to the terminal width happens lazily
++ * in `wrapped()` and is cached per width.
++ */
++import { Writable } from "node:stream";
++import { wrapLine } from "./width.js";
++
++export class TranscriptBuffer {
++  /** Closed logical lines (newline-terminated), oldest first. */
++  private closed: string[] = [];
++  /** The line currently being streamed into ("" when the stream sits at a line start). */
++  private open = "";
++  /** Wrap cache: keyed by width, invalidated on every write. */
++  private wrapCache: { width: number; lines: string[] } | null = null;
++  /** Subscribers notified after each write (the app repaints, throttled). */
++  private readonly listeners = new Set<() => void>();
++
++  /**
++   * The stream the renderer writes to. `isTTY` is forced true so StreamRenderer's palette
++   * resolves to ANSI colors — the transcript stores styled text and the viewport repaints
++   * it verbatim; color is wanted regardless of the outer redirect state.
++   */
++  readonly writable: NodeJS.WritableStream;
++
++  constructor() {
++    this.writable = Object.assign(
++      new Writable({
++        write: (chunk: Buffer | string, _enc, cb) => {
++          this.accept(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
++          cb();
++        },
++      }),
++      { isTTY: true },
++    ) as NodeJS.WritableStream;
++  }
++
++  /** Append one output chunk; `\n` closes the current line. Carriage returns are dropped. */
++  private accept(data: string): void {
++    const parts = data.replace(/\r/g, "").split("\n");
++    this.open += parts[0];
++    for (let i = 1; i < parts.length; i++) {
++      this.closed.push(this.open);
++      this.open = parts[i]!;
++    }
++    this.wrapCache = null;
++    for (const fn of this.listeners) fn();
++  }
++
++  /** Convenience for the host: append one already-complete line (hints, errors, banners). */
++  printLine(line: string): void {
++    this.accept(`${line}\n`);
++  }
++
++  onChange(fn: () => void): void {
++    this.listeners.add(fn);
++  }
++
++  /** All logical lines, including the open one when it has content. */
++  lines(): string[] {
++    return this.open === "" ? this.closed : [...this.closed, this.open];
++  }
++
++  /** Every logical line wrapped to `width` display columns (cached per width). */
++  wrapped(width: number): string[] {
++    if (this.wrapCache && this.wrapCache.width === width) return this.wrapCache.lines;
++    const out: string[] = [];
++    for (const line of this.lines()) {
++      for (const fragment of wrapLine(line, width)) out.push(fragment);
++    }
++    this.wrapCache = { width, lines: out };
++    return out;
++  }
++
++  /** Number of wrapped lines at `width` (viewport math). */
++  wrappedLength(width: number): number {
++    return this.wrapped(width).length;
++  }
++
++  clear(): void {
++    this.closed = [];
++    this.open = "";
++    this.wrapCache = null;
++    for (const fn of this.listeners) fn();
++  }
++}
+diff --git a/packages/cli/src/tui/tui-renderer.ts b/packages/cli/src/tui/tui-renderer.ts
+new file mode 100644
+index 0000000..309e152
+--- /dev/null
++++ b/packages/cli/src/tui/tui-renderer.ts
+@@ -0,0 +1,27 @@
++/**
++ * TUI renderer: a StreamRenderer whose output stream is the transcript buffer.
++ *
++ * All protocol handling — streaming segments, the screen lock, call/output pairing,
++ * approval de-duplication, collapsing, stats — is inherited unchanged; the TUI only
++ * provides a different sink. Two small adaptations:
++ *
++ * - `setInputHold` is a no-op: the REPL uses it to keep streamed output from scribbling
++ *   over a half-typed readline line; the TUI's input box is a separate screen region, so
++ *   streaming and typing never share a row.
++ * - `endTask`'s stats line and every other write land in the transcript, which notifies
++ *   the app to repaint.
++ */
++import { StreamRenderer, type RenderOptions } from "../render.js";
++import type { Messages } from "../i18n.js";
++import type { TranscriptBuffer } from "./transcript.js";
++
++export class TuiRenderer extends StreamRenderer {
++  constructor(transcript: TranscriptBuffer, t: Messages, opts: RenderOptions = {}) {
++    super(transcript.writable, t, { collapseToolOutput: opts.collapseToolOutput ?? true });
++  }
++
++  /** See the file header: no typing hold in the TUI. */
++  override setInputHold(_hold: boolean): void {
++    // Intentionally empty.
++  }
++}
+diff --git a/packages/cli/src/tui/width.ts b/packages/cli/src/tui/width.ts
+new file mode 100644
+index 0000000..099f690
+--- /dev/null
++++ b/packages/cli/src/tui/width.ts
+@@ -0,0 +1,164 @@
++/**
++ * ANSI-aware display-width helpers for the TUI.
++ *
++ * The transcript stores styled lines (StreamRenderer output carries ANSI color escapes);
++ * laying them out in a fixed-width viewport needs width math that ignores escape sequences
++ * and counts East-Asian wide characters as two columns (the zh i18n catalog is full of
++ * them). No third-party dependency: a compact wcwidth covering the ranges the CLI actually
++ * prints (CJK ideographs, kana, Hangul, fullwidth forms, common emoji) plus zero-width
++ * combining marks.
++ */
++
++const ESC = "";
++const RESET = "[0m";
++
++/** Matches one ANSI escape sequence: a CSI sequence, or an OSC terminated by BEL or ST. */
++const ANSI_PATTERN = /\[[0-9;?]*[ -/]*[@-~]|\][^]*(?:|\\)/g;
++
++/** Removes every ANSI escape sequence from `s`. */
++export function stripAnsi(s: string): string {
++  ANSI_PATTERN.lastIndex = 0;
++  return s.replace(ANSI_PATTERN, "");
++}
++
++/** Display column width of one code point: 0 for combining/control, 2 for wide, else 1. */
++export function codePointWidth(cp: number): number {
++  if (cp === 0) return 0;
++  // C0/C1 controls and DEL occupy no cell in our output (StreamRenderer never emits them raw).
++  if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
++  // Combining marks and zero-width characters.
++  if (
++    (cp >= 0x0300 && cp <= 0x036f) ||
++    (cp >= 0x0483 && cp <= 0x0489) ||
++    (cp >= 0x0591 && cp <= 0x05bd) ||
++    (cp >= 0x0610 && cp <= 0x061a) ||
++    (cp >= 0x064b && cp <= 0x065f) ||
++    (cp >= 0x20d0 && cp <= 0x20f0) ||
++    (cp >= 0xfe00 && cp <= 0xfe0f) ||
++    (cp >= 0xfe20 && cp <= 0xfe2f) ||
++    cp === 0x200b ||
++    cp === 0x200d ||
++    cp === 0xfeff
++  ) {
++    return 0;
++  }
++  // Wide / fullwidth ranges (wcwidth "W" and "F").
++  if (
++    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo
++    (cp >= 0x2e80 && cp <= 0x303e) || // CJK Radicals .. CJK Symbols
++    (cp >= 0x3041 && cp <= 0x33ff) || // Hiragana .. CJK Compatibility
++    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Ext A
++    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified
++    (cp >= 0xa000 && cp <= 0xa4cf) || // Yi
++    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul Syllables
++    (cp >= 0xf900 && cp <= 0xfaff) || // CJK Compatibility Ideographs
++    (cp >= 0xfe30 && cp <= 0xfe6f) || // CJK Compatibility / Small Forms
++    (cp >= 0xff00 && cp <= 0xff60) || // Fullwidth Forms
++    (cp >= 0xffe0 && cp <= 0xffe6) || // Fullwidth signs
++    (cp >= 0x1f300 && cp <= 0x1f64f) || // Emoji
++    (cp >= 0x1f900 && cp <= 0x1f9ff) || // Supplemental Symbols and Pictographs
++    (cp >= 0x20000 && cp <= 0x3fffd) // CJK Ext B and beyond
++  ) {
++    return 2;
++  }
++  return 1;
++}
++
++/** Display column width of a string, ignoring ANSI escapes; surrogate pairs count once. */
++export function displayWidth(s: string): number {
++  let w = 0;
++  for (const ch of stripAnsi(s)) {
++    w += codePointWidth(ch.codePointAt(0)!);
++  }
++  return w;
++}
++
++/**
++ * One display cell: a visible character plus the ANSI sequences that immediately precede it
++ * (attaching them keeps colors glued to the text they style when a line is clipped or
++ * wrapped). Zero-width entries carry pure escape sequences (e.g. a trailing RESET).
++ */
++interface Cell {
++  text: string;
++  width: number;
++}
++
++/** Splits a styled string into display cells; escape sequences are never torn apart. */
++function toCells(s: string): Cell[] {
++  const cells: Cell[] = [];
++  let pendingAnsi = "";
++  let i = 0;
++  while (i < s.length) {
++    if (s[i] === ESC) {
++      ANSI_PATTERN.lastIndex = i;
++      const m = ANSI_PATTERN.exec(s);
++      if (m && m.index === i) {
++        pendingAnsi += m[0];
++        i += m[0].length;
++        continue;
++      }
++    }
++    const cp = s.codePointAt(i)!;
++    const ch = String.fromCodePoint(cp);
++    cells.push({ text: pendingAnsi + ch, width: codePointWidth(cp) });
++    pendingAnsi = "";
++    i += ch.length;
++  }
++  // Trailing escapes (e.g. a final RESET) become a zero-width tail cell so they survive slicing.
++  if (pendingAnsi) cells.push({ text: pendingAnsi, width: 0 });
++  return cells;
++}
++
++/** The last SGR sequence in `text` ("" when a RESET closed the style); "" for no SGR at all. */
++function trailingSgr(text: string): string {
++  let style = "";
++  ANSI_PATTERN.lastIndex = 0;
++  let m: RegExpExecArray | null;
++  while ((m = ANSI_PATTERN.exec(text)) !== null) {
++    if (m[0].startsWith(`${ESC}[`)) {
++      style = m[0] === RESET || m[0] === `${ESC}[m` ? "" : m[0];
++    }
++  }
++  return style;
++}
++
++/**
++ * Takes the widest prefix of `s` fitting `width` columns, keeping ANSI sequences intact.
++ * Appends a RESET when the cut leaves a style open, so the fragment never leaks color into
++ * whatever is drawn after it.
++ */
++export function clipToWidth(s: string, width: number): string {
++  if (width <= 0) return "";
++  let used = 0;
++  let out = "";
++  for (const cell of toCells(s)) {
++    if (cell.width > 0 && used + cell.width > width) break;
++    out += cell.text;
++    used += cell.width;
++  }
++  return trailingSgr(out) !== "" ? out + RESET : out;
++}
++
++/**
++ * Hard-wraps one styled logical line to `width` columns (at least one entry; `""` wraps to
++ * `[""]`). A fragment cut inside a styled span is closed with RESET and the next fragment
++ * reopens the same style, so colors survive wrapping without bleeding across rows.
++ */
++export function wrapLine(s: string, width: number): string[] {
++  if (width <= 0 || s === "") return [""];
++  const lines: string[] = [];
++  let cur = "";
++  let used = 0;
++  for (const cell of toCells(s)) {
++    if (cell.width > 0 && used + cell.width > width) {
++      const style = trailingSgr(cur);
++      lines.push(style !== "" ? cur + RESET : cur);
++      cur = style;
++      used = 0;
++    }
++    cur += cell.text;
++    used += cell.width;
++  }
++  lines.push(trailingSgr(cur) !== "" ? cur + RESET : cur);
++  return lines;
++}
+diff --git a/packages/cli/test/tui.test.ts b/packages/cli/test/tui.test.ts
+new file mode 100644
+index 0000000..17d5bd4
+--- /dev/null
++++ b/packages/cli/test/tui.test.ts
+@@ -0,0 +1,511 @@
++import { describe, expect, it } from "vitest";
++import { clipToWidth, displayWidth, stripAnsi, wrapLine } from "../src/tui/width.js";
++import { TranscriptBuffer } from "../src/tui/transcript.js";
++import { InputEditor } from "../src/tui/editor.js";
++import { mapKey } from "../src/tui/keymap.js";
++import { SlashMenu, MAX_MENU_ROWS, type SlashCommand } from "../src/tui/slash-menu.js";
++import { pickModel, type PickerModelEntry } from "../src/tui/model-picker.js";
++import { Screen } from "../src/tui/screen.js";
++import { ESC_HOLD_TIMEOUT_MS, SgrMouseFilter } from "../src/tui/sgr-mouse.js";
++import { getMessages } from "../src/i18n.js";
++
++const DIM = "\x1b[2m";
++const RESET = "\x1b[0m";
++
++describe("tui width (ANSI-aware)", () => {
++  it("stripAnsi removes CSI sequences", () => {
++    expect(stripAnsi(`${DIM}hello${RESET}`)).toBe("hello");
++  });
++  it("displayWidth counts ASCII as 1 and CJK as 2, ignoring escapes", () => {
++    expect(displayWidth("abc")).toBe(3);
++    expect(displayWidth("模型")).toBe(4);
++    expect(displayWidth(`${DIM}模型ab${RESET}`)).toBe(6);
++    expect(displayWidth("a中b")).toBe(4);
++  });
++  it("clipToWidth keeps escapes intact and closes an open style", () => {
++    const clipped = clipToWidth(`${DIM}abcdef${RESET}`, 3);
++    expect(stripAnsi(clipped)).toBe("abc");
++    expect(clipped.endsWith(RESET)).toBe(true);
++  });
++  it("clipToWidth never tears a wide character", () => {
++    expect(stripAnsi(clipToWidth("模型", 3))).toBe("模");
++    expect(stripAnsi(clipToWidth("模型", 4))).toBe("模型");
++  });
++  it("wrapLine hard-wraps to width and preserves style across fragments", () => {
++    const fragments = wrapLine(`${DIM}abcdefgh${RESET}`, 3);
++    expect(fragments.map(stripAnsi)).toEqual(["abc", "def", "gh"]);
++    // A fragment cut inside the dim span is closed; the next one reopens it.
++    expect(fragments[0]!.endsWith(RESET)).toBe(true);
++    expect(fragments[1]!.startsWith(DIM)).toBe(true);
++  });
++  it("wrapLine wraps CJK on cell boundaries", () => {
++    expect(wrapLine("模型测试", 4).map(stripAnsi)).toEqual(["模型", "测试"]);
++    expect(wrapLine("ab模型", 4).map(stripAnsi)).toEqual(["ab模", "型"]);
++  });
++  it("wrapLine edge cases", () => {
++    expect(wrapLine("", 10)).toEqual([""]);
++    expect(wrapLine("abc", 0)).toEqual([""]);
++  });
++});
++
++describe("tui TranscriptBuffer", () => {
++  it("splits chunks into lines and keeps the open line", async () => {
++    const buf = new TranscriptBuffer();
++    buf.writable.write("hello");
++    expect(buf.lines()).toEqual(["hello"]);
++    buf.writable.write(" world\nnext\n");
++    expect(buf.lines()).toEqual(["hello world", "next"]);
++    buf.writable.write("partial");
++    expect(buf.lines()).toEqual(["hello world", "next", "partial"]);
++  });
++  it("wraps to the viewport width and caches per width", () => {
++    const buf = new TranscriptBuffer();
++    buf.printLine("abcdef");
++    expect(buf.wrapped(3)).toEqual(["abc", "def"]);
++    expect(buf.wrapped(6)).toEqual(["abcdef"]);
++    expect(buf.wrappedLength(3)).toBe(2);
++  });
++  it("notifies listeners on write and on clear", () => {
++    const buf = new TranscriptBuffer();
++    let n = 0;
++    buf.onChange(() => n++);
++    buf.printLine("x");
++    buf.clear();
++    expect(n).toBe(2);
++    expect(buf.lines()).toEqual([]);
++  });
++});
++
++describe("tui InputEditor", () => {
++  it("inserts text and newlines at the cursor", () => {
++    const ed = new InputEditor();
++    ed.insertText("hello");
++    ed.insertNewline();
++    ed.insertText("world");
++    expect(ed.lines()).toEqual(["hello", "world"]);
++    expect(ed.value()).toBe("hello\nworld");
++    expect(ed.cursor()).toEqual({ row: 1, col: 5 });
++  });
++  it("backspace merges lines at column 0", () => {
++    const ed = new InputEditor();
++    ed.insertText("ab\ncd");
++    ed.moveHome();
++    ed.backspace();
++    expect(ed.lines()).toEqual(["abcd"]);
++    expect(ed.cursor()).toEqual({ row: 0, col: 2 });
++  });
++  it("inserts a paste (multi-line) in the middle of a line", () => {
++    const ed = new InputEditor();
++    ed.insertText("startend");
++    ed.moveLeft();
++    ed.moveLeft();
++    ed.moveLeft();
++    ed.insertText("X\nY");
++    expect(ed.value()).toBe("startX\nYend");
++  });
++  it("browses history and restores the draft", () => {
++    const ed = new InputEditor();
++    ed.commitHistory("first");
++    ed.commitHistory("second");
++    ed.insertText("draft");
++    expect(ed.historyPrev()).toBe(true);
++    expect(ed.value()).toBe("second");
++    expect(ed.historyPrev()).toBe(true);
++    expect(ed.value()).toBe("first");
++    expect(ed.historyPrev()).toBe(false);
++    expect(ed.historyNext()).toBe(true);
++    expect(ed.historyNext()).toBe(true);
++    expect(ed.value()).toBe("draft");
++  });
++  it("does not record blank history entries", () => {
++    const ed = new InputEditor();
++    ed.commitHistory("   ");
++    expect(ed.historyPrev()).toBe(false);
++  });
++  it("deletes to the line start / end and kills the previous word", () => {
++    const ed = new InputEditor();
++    ed.insertText("abc def ghi");
++    ed.moveLeft();
++    ed.moveLeft();
++    ed.moveLeft(); // cursor between "ghi"
++    ed.deleteToLineStart();
++    expect(ed.value()).toBe("ghi");
++    expect(ed.cursor().col).toBe(0);
++    ed.insertText("X");
++    expect(ed.value()).toBe("Xghi");
++
++    const ed2 = new InputEditor();
++    ed2.insertText("abc def");
++    ed2.moveLeft();
++    ed2.moveLeft();
++    ed2.deleteToLineEnd();
++    expect(ed2.value()).toBe("abc d");
++    expect(ed2.cursor().col).toBe(5);
++
++    const ed3 = new InputEditor();
++    ed3.insertText("one two three");
++    // cursor sits right after the last word: Ctrl-W kills it (shell semantics).
++    ed3.deleteWordBackward();
++    expect(ed3.value()).toBe("one two ");
++    ed3.deleteWordBackward();
++    expect(ed3.value()).toBe("one ");
++    ed3.deleteWordBackward();
++    expect(ed3.value()).toBe("");
++    expect(ed3.deleteWordBackward()).toBeUndefined();
++  });
++});
++
++describe("tui keymap", () => {
++  it("Enter submits; Shift/Meta+Enter and Ctrl+J insert a newline", () => {
++    expect(mapKey("\r", { name: "return" }).type).toBe("submit");
++    expect(mapKey("\r", { name: "return", shift: true }).type).toBe("newline");
++    expect(mapKey("\r", { name: "return", meta: true }).type).toBe("newline");
++    // Node reports a literal LF (Ctrl+J) as name "enter" — the real event shape.
++    expect(mapKey("\n", { name: "enter" }).type).toBe("newline");
++    expect(mapKey("\n", { name: "linefeed" }).type).toBe("newline");
++  });
++  it("Ctrl-C is its own action, never text", () => {
++    expect(mapKey("\x03", { name: "c", ctrl: true }).type).toBe("ctrlC");
++  });
++  it("navigation and editing keys", () => {
++    expect(mapKey(undefined, { name: "up" }).type).toBe("up");
++    expect(mapKey(undefined, { name: "pagedown" }).type).toBe("pageDown");
++    expect(mapKey("\x7f", { name: "backspace" }).type).toBe("backspace");
++    expect(mapKey(undefined, { name: "delete" }).type).toBe("delete");
++    expect(mapKey(undefined, { name: "home" }).type).toBe("home");
++  });
++  it("printable text passes through; tab is a completion action; bare controls are ignored", () => {
++    expect(mapKey("a", {})).toEqual({ type: "text", text: "a" });
++    expect(mapKey("中", {})).toEqual({ type: "text", text: "中" });
++    expect(mapKey("\t", { name: "tab" })).toEqual({ type: "tab" });
++    expect(mapKey(undefined, { name: "escape" }).type).toBe("escape");
++    expect(mapKey("\x1a", { name: "z", ctrl: true }).type).toBe("ignored");
++  });
++  it("Ctrl-A/E jump, Ctrl-U/K delete to line edges, Ctrl-W kills a word", () => {
++    expect(mapKey("\x01", { name: "a", ctrl: true }).type).toBe("home");
++    expect(mapKey("\x05", { name: "e", ctrl: true }).type).toBe("end");
++    expect(mapKey("\x15", { name: "u", ctrl: true }).type).toBe("deleteToStart");
++    expect(mapKey("\x0b", { name: "k", ctrl: true }).type).toBe("deleteToEnd");
++    expect(mapKey("\x17", { name: "w", ctrl: true }).type).toBe("deleteWord");
++  });
++  it("Ctrl-P/N browse history — Up/Down belong to the transcript (wheel)", () => {
++    expect(mapKey("\x10", { name: "p", ctrl: true })).toEqual({ type: "historyPrev" });
++    expect(mapKey("\x0e", { name: "n", ctrl: true })).toEqual({ type: "historyNext" });
++  });
++});
++
++describe("tui i18n strings (en/zh parity)", () => {
++  it("both languages provide every TUI string", () => {
++    for (const lang of ["en", "zh"] as const) {
++      const t = getMessages(lang);
++      expect(t.tui.desc.length).toBeGreaterThan(0);
++      expect(t.tui.requiresTty()).toContain("TTY");
++      const banner = t.tui.banner("1.0.0", "ag", "m", "/ws");
++      expect(banner.join("\n")).toContain("1.0.0");
++      expect(banner.join("\n")).toContain("ag");
++      expect(banner.join("\n")).toContain("m");
++      expect(banner.join("\n")).toContain("/ws");
++      expect(t.tui.placeholder().length).toBeGreaterThan(0);
++      expect(t.tui.spinnerRunning("3s")).toContain("3s");
++      expect(t.tui.statusScrolled(3)).toContain("3");
++      expect(t.tui.keyHints()).toContain("/help");
++      expect(t.tui.langSwitched(lang)).toContain(lang);
++      expect(t.tui.helpLines().length).toBeGreaterThan(5);
++    }
++  });
++  it("help lines teach the TUI-only commands in both languages", () => {
++    const en = getMessages("en").tui.helpLines().join("\n");
++    const zh = getMessages("zh").tui.helpLines().join("\n");
++    for (const text of [en, zh]) {
++      expect(text).toContain("/lang");
++      expect(text).toContain("PageUp");
++      expect(text).toContain("/goal");
++    }
++    expect(zh).toContain("命令");
++    expect(en).toContain("Commands");
++  });
++});
++
++describe("tui SlashMenu", () => {
++  const cmds: SlashCommand[] = [
++    { name: "/goal", argHint: "[:<budget>] <objective>", description: "run a goal to completion" },
++    { name: "/compact", argHint: "", description: "compact the context now" },
++    { name: "/clear", argHint: "", description: "start a fresh session" },
++    { name: "/thinking", argHint: "[<level>]", description: "show or set the thinking level" },
++    { name: "/lang", argHint: "<en|zh>", description: "switch the interface language" },
++    { name: "/help", argHint: "", description: "command and key reference" },
++    { name: "/exit", argHint: "", description: "exit the TUI" },
++  ];
++
++  it("opens on a bare slash listing every command", () => {
++    const m = new SlashMenu();
++    m.update("/", cmds);
++    expect(m.isOpen()).toBe(true);
++    expect(m.list()).toHaveLength(cmds.length);
++    expect(m.selected()).toBe(0);
++  });
++
++  it("stays closed on empty or ordinary input", () => {
++    const m = new SlashMenu();
++    m.update("", cmds);
++    expect(m.isOpen()).toBe(false);
++    m.update("hello", cmds);
++    expect(m.isOpen()).toBe(false);
++  });
++
++  it("filters by the typed prefix", () => {
++    const m = new SlashMenu();
++    m.update("/g", cmds);
++    expect(m.list().map((c) => c.name)).toEqual(["/goal"]);
++    m.update("/c", cmds);
++    expect(m.list().map((c) => c.name)).toEqual(["/compact", "/clear"]);
++  });
++
++  it("closes on a space (argument zone) or a newline", () => {
++    const m = new SlashMenu();
++    m.update("/goal ", cmds);
++    expect(m.isOpen()).toBe(false);
++    m.update("/goal\nextra", cmds);
++    expect(m.isOpen()).toBe(false);
++  });
++
++  it("an exact command name submits on Enter, argument-taking or not", () => {
++    const m = new SlashMenu();
++    m.update("/goal", cmds);
++    expect(m.isOpen()).toBe(true);
++    expect(m.list().map((c) => c.name)).toEqual(["/goal"]);
++    // A complete name submits even when the command takes arguments — its handler
++    // prints a usage hint for the missing argument instead of erroring on "".
++    expect(m.isCompleteCommand("/goal")).toBe(true);
++    m.update("/lang", cmds);
++    expect(m.isCompleteCommand("/lang")).toBe(true);
++    expect(m.isCompleteCommand("/go")).toBe(false);
++    expect(m.isCompleteCommand("hello")).toBe(false);
++    m.update("/exit", cmds);
++    expect(m.isCompleteCommand("/exit")).toBe(true);
++    expect(m.isOpen()).toBe(true);
++  });
++
++  it("moves the highlight with wrap-around", () => {
++    const m = new SlashMenu();
++    m.update("/", cmds);
++    m.moveDown();
++    expect(m.selected()).toBe(1);
++    m.moveUp();
++    expect(m.selected()).toBe(0);
++    m.moveUp();
++    expect(m.selected()).toBe(cmds.length - 1);
++    m.moveDown();
++    expect(m.selected()).toBe(0);
++  });
++
++  it("clamps the highlight when the filter shrinks the list", () => {
++    const m = new SlashMenu();
++    m.update("/", cmds);
++    m.moveDown();
++    m.moveDown();
++    m.moveDown();
++    expect(m.selected()).toBe(3);
++    m.update("/c", cmds);
++    expect(m.selected()).toBe(1);
++  });
++
++  it("acceptText appends a trailing space for argument-taking commands", () => {
++    const m = new SlashMenu();
++    m.update("/go", cmds);
++    expect(m.acceptText()).toBe("/goal ");
++    m.update("/ex", cmds);
++    expect(m.acceptText()).toBe("/exit");
++  });
++
++  it("dismisses on Escape and reopens on the next keystroke", () => {
++    const m = new SlashMenu();
++    m.update("/", cmds);
++    expect(m.isOpen()).toBe(true);
++    m.dismiss("/");
++    expect(m.isOpen()).toBe(false);
++    m.update("/", cmds);
++    expect(m.isOpen()).toBe(false);
++    m.update("/c", cmds);
++    expect(m.isOpen()).toBe(true);
++  });
++
++  it("substring matching powers the pickers (free-text filter, no slash)", () => {
++    const items: SlashCommand[] = [
++      { name: "zhipu/glm-5.2", argHint: "", description: "" },
++      { name: "deepseek/deepseek-v4-flash", argHint: "", description: "" },
++      { name: "zhipu/glm-5.1", argHint: "", description: "" },
++    ];
++    const m = new SlashMenu();
++    m.update("glm", items, "substring");
++    expect(m.list().map((c) => c.name)).toEqual(["zhipu/glm-5.2", "zhipu/glm-5.1"]);
++    m.update("flash", items, "substring");
++    expect(m.list().map((c) => c.name)).toEqual(["deepseek/deepseek-v4-flash"]);
++    m.update("", items, "substring");
++    expect(m.list()).toHaveLength(3);
++    m.update("xx", items, "substring");
++    expect(m.isOpen()).toBe(false);
++  });
++
++  it("windows the candidate list so the highlight stays visible", () => {
++    const many: SlashCommand[] = Array.from({ length: 12 }, (_, i) => ({
++      name: `/cmd${i}`,
++      argHint: "",
++      description: `command ${i}`,
++    }));
++    const m = new SlashMenu();
++    m.update("/", many);
++    expect(m.window().rows).toHaveLength(MAX_MENU_ROWS);
++    for (let i = 0; i < 11; i++) m.moveDown(); // selected = 11 (last)
++    const win = m.window();
++    expect(win.rows).toHaveLength(MAX_MENU_ROWS);
++    expect(win.rows[win.rows.length - 1]).toBe(many[11]);
++    expect(win.rows[0]).toBe(many[4]);
++  });
++
++  it("caps the window below MAX_MENU_ROWS for short terminals", () => {
++    const many: SlashCommand[] = Array.from({ length: 12 }, (_, i) => ({
++      name: `/cmd${i}`,
++      argHint: "",
++      description: `command ${i}`,
++    }));
++    const m = new SlashMenu();
++    m.update("/", many);
++    for (let i = 0; i < 4; i++) m.moveDown(); // selected = 4
++    const win = m.window(3);
++    expect(win.rows.map((c) => c.name)).toEqual(["/cmd2", "/cmd3", "/cmd4"]);
++    expect(win.top).toBe(2);
++  });
++});
++
++describe("tui pickModel (/model argument)", () => {
++  const entries: PickerModelEntry[] = [
++    { provider: "deepseek", model_id: "deepseek-v4-flash" },
++    { provider: "openrouter", model_id: "deepseek-v4-flash" },
++    { provider: "zhipu", model_id: "glm-5.2" },
++    { provider: "zhipu", model_id: "glm-5.1" },
++  ];
++
++  it("picks by 1-based list number", () => {
++    expect(pickModel(entries, "1")).toEqual({ ok: true, entry: entries[0] });
++    expect(pickModel(entries, "4")).toEqual({ ok: true, entry: entries[3] });
++    expect(pickModel(entries, "9")).toEqual({ ok: false, reason: "none" });
++  });
++  it("picks by provider/id, disambiguating resold ids", () => {
++    expect(pickModel(entries, "openrouter/deepseek-v4-flash")).toEqual({
++      ok: true,
++      entry: entries[1],
++    });
++    expect(pickModel(entries, "zhipu/glm-5.2")).toEqual({ ok: true, entry: entries[2] });
++  });
++  it("an exact bare id still needs one provider; fragments must be unique", () => {
++    expect(pickModel(entries, "deepseek-v4-flash")).toEqual({ ok: false, reason: "ambiguous" });
++    expect(pickModel(entries, "GLM-5.2")).toEqual({ ok: true, entry: entries[2] });
++    expect(pickModel(entries, "glm")).toEqual({ ok: false, reason: "ambiguous" });
++    expect(pickModel(entries, "gpt-9")).toEqual({ ok: false, reason: "none" });
++  });
++});
++
++describe("tui Screen", () => {
++  it("enables alternate scroll and never captures the mouse", () => {
++    const chunks: string[] = [];
++    const out = { write: (s: string) => void chunks.push(s) };
++    const screen = new Screen(out as unknown as NodeJS.WritableStream);
++    screen.enter();
++    const enterOut = chunks.join("");
++    expect(enterOut).toContain("\x1b[?1007h");
++    expect(enterOut).not.toContain("\x1b[?1000h");
++    expect(enterOut).not.toContain("\x1b[?1006h");
++    screen.exit();
++    const exitOut = chunks.join("");
++    expect(exitOut).toContain("\x1b[?1007l");
++    expect(exitOut).not.toContain("\x1b[?1000l");
++  });
++});
++
++describe("tui SgrMouseFilter", () => {
++  /** Feed `input` (optionally split into `chunks`) through a fresh filter; collect output + wheel events. */
++  function pump(
++    input: string,
++    chunks: number[] = [input.length],
++  ): Promise<{ out: string; wheels: number[] }> {
++    const f = new SgrMouseFilter();
++    const out: string[] = [];
++    const wheels: number[] = [];
++    f.on("data", (d: Buffer | string) => out.push(d.toString()));
++    f.on("wheel", (e: { direction: number }) => wheels.push(e.direction));
++    let offset = 0;
++    for (const len of chunks) {
++      f.write(input.slice(offset, offset + len));
++      offset += len;
++    }
++    return new Promise((resolve, reject) => {
++      f.on("error", reject);
++      f.on("end", () => resolve({ out: out.join(""), wheels }));
++      f.end();
++    });
++  }
++
++  it("passes plain text through untouched", async () => {
++    const { out, wheels } = await pump("hello world");
++    expect(out).toBe("hello world");
++    expect(wheels).toEqual([]);
++  });
++
++  it("translates wheel-up to a +1 wheel event and drops the sequence", async () => {
++    const { out, wheels } = await pump("a\x1b[<64;5;10Mb");
++    expect(out).toBe("ab");
++    expect(wheels).toEqual([1]);
++  });
++
++  it("translates wheel-down to a -1 wheel event", async () => {
++    const { out, wheels } = await pump("\x1b[<65;5;10M");
++    expect(out).toBe("");
++    expect(wheels).toEqual([-1]);
++  });
++
++  it("drops mouse clicks (button 0/1/2)", async () => {
++    const { out, wheels } = await pump("\x1b[<0;5;10M\x1b[<1;5;10M\x1b[<2;5;10M");
++    expect(out).toBe("");
++    expect(wheels).toEqual([]);
++  });
++
++  it("passes ordinary escape sequences through whole", async () => {
++    const { out, wheels } = await pump("\x1b[A\x1b[200~pasted\x1b[201~");
++    expect(out).toBe("\x1b[A\x1b[200~pasted\x1b[201~");
++    expect(wheels).toEqual([]);
++  });
++
++  it("reassembles a wheel sequence split across chunk boundaries", async () => {
++    const { out, wheels } = await pump("\x1b[<64;5;10M", [3, 3, 3, 2]);
++    expect(out).toBe("");
++    expect(wheels).toEqual([1]);
++  });
++
++  it("reports a lone ESC as an escape event after the hold timeout", async () => {
++    const f = new SgrMouseFilter();
++    const out: string[] = [];
++    let escapes = 0;
++    f.on("data", (d: Buffer | string) => out.push(d.toString()));
++    f.on("escape", () => escapes++);
++    f.write("\x1b");
++    expect(out.join("")).toBe("");
++    expect(escapes).toBe(0);
++    await new Promise((r) => setTimeout(r, ESC_HOLD_TIMEOUT_MS + 40));
++    expect(escapes).toBe(1);
++    expect(out.join("")).toBe("");
++  });
++
++  it("keeps a bare ESC that grows into an arrow sequence intact (no escape event)", async () => {
++    let escapes = 0;
++    const f = new SgrMouseFilter();
++    f.on("escape", () => escapes++);
++    const out: string[] = [];
++    f.on("data", (d: Buffer | string) => out.push(d.toString()));
++    f.write("\x1b");
++    f.write("[A");
++    await new Promise((r) => setTimeout(r, ESC_HOLD_TIMEOUT_MS + 20));
++    expect(out.join("")).toBe("\x1b[A");
++    expect(escapes).toBe(0);
++  });
++});
+diff --git a/packages/docs/content/cli.en.md b/packages/docs/content/cli.en.md
+index 1604aec..1aa11c3 100644
+--- a/packages/docs/content/cli.en.md
++++ b/packages/docs/content/cli.en.md
+@@ -63,6 +63,28 @@ Ctrl-C is state-dependent:
+ | Input buffer non-empty | Clear the current input |
+ | Idle with empty buffer | Show an exit confirmation (y/N) |
+ 
++## penguin tui
++
++Full-screen terminal UI with the same conversation semantics as `penguin chat` — same options, same in-session commands, same approval and Ctrl-C behavior — behind a persistent layout in the modern agent-CLI style: a welcome banner and scrollable transcript owning the screen, a status line (animated spinner with elapsed time while a task runs, or a scroll-back note), a rounded accent-colored input box with a dim placeholder, and a footer (model · workspace · key hints). Requires a TTY; piped input/output is refused with a pointer to `penguin chat` / `penguin run`.
++
++| Key / command | Behavior |
++| --- | --- |
++| Enter | Send the message (with the menu open: run a complete command name, complete a partial one) |
++| Shift+Enter, Ctrl+J | Insert a newline in the input box |
++| Up / Down | Scroll the transcript (the mouse wheel arrives as these keys); inside a multi-line buffer, move the cursor; with the `/` menu open, move its highlight |
++| Ctrl-P / Ctrl-N | Browse the input history |
++| PageUp / PageDown | Scroll the transcript (the status line shows how far back you are) |
++| Ctrl-A / Ctrl-E | Jump to the start / end of the input line |
++| Ctrl-W / Ctrl-U / Ctrl-K | Delete the previous word / to line start / to line end |
++| `/` | Open the command menu: filters as you type, Tab accepts, Esc closes |
++| `/model [<n\|provider/id\|id>]` | Bare: interactive model picker; with an argument: switch directly (new session; the old one stays resumable). The choice is persisted as the Project's default |
++| `/agent [<id>]` | Bare: Agent picker; with an id: hand the conversation over (new session, `[handoff_from]` origin) |
++| `/skills [<name>…\|off]` | Bare: skill picker (Enter toggles, stays open); with names: toggle; `off` clears |
++| `/lang [<en\|zh>]` | Toggle / set the interface language live; persisted (user environment on Windows, shell startup file elsewhere) |
++| `/help` | Print the full command and key reference into the transcript |
++
++A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
++
+ ## Approval modes (--approve)
+ 
+ | Mode | Behavior |
+diff --git a/packages/docs/content/cli.zh.md b/packages/docs/content/cli.zh.md
+index 6d088dc..2157fbd 100644
+--- a/packages/docs/content/cli.zh.md
++++ b/packages/docs/content/cli.zh.md
+@@ -63,6 +63,28 @@ Ctrl-C 的行为依状态而定：
+ | 输入缓冲非空 | 清空当前输入 |
+ | 空闲且缓冲为空 | 显示退出确认（y/N） |
+ 
++## penguin tui
++
++全屏终端界面，对话语义与 `penguin chat` 完全一致——相同的选项、会话内命令、审批与 Ctrl-C 行为——但采用现代 agent CLI 风格的常驻布局：欢迎横幅与可滚动对话区占据整屏，状态行在任务运行时显示旋转动画与实时耗时（回滚浏览时显示回滚行数），下方是带占位提示的圆角高亮色输入框与页脚（模型 · 工作区 · 按键提示）。需要 TTY；管道输入/输出会被拒绝并提示改用 `penguin chat` / `penguin run`。
++
++| 按键 / 命令 | 行为 |
++| --- | --- |
++| Enter | 发送消息（`/` 菜单开着时：完整命令名直接执行，残缺名先补全） |
++| Shift+Enter、Ctrl+J | 在输入框内换行 |
++| ↑ / ↓ | 滚动对话区（鼠标滚轮即这两个键）；多行输入时移动光标；`/` 菜单开着时移动其高亮 |
++| Ctrl-P / Ctrl-N | 浏览历史输入 |
++| PageUp / PageDown | 滚动对话区（状态行显示回滚了多少行） |
++| Ctrl-A / Ctrl-E | 跳到输入行行首 / 行尾 |
++| Ctrl-W / Ctrl-U / Ctrl-K | 删除前一个词 / 删至行首 / 删至行尾 |
++| `/` | 打开命令菜单：随输入过滤，Tab 补全，Esc 关闭 |
++| `/model [<序号\|provider/id\|id>]` | 裸命令：模型选择器；带参数：直接切换（新会话；原会话仍可恢复）。切换会写入项目默认模型 |
++| `/agent [<id>]` | 裸命令：Agent 选择器；带 id：移交对话（新会话，携带 `[handoff_from]` 来源块） |
++| `/skills [<名称>…\|off]` | 裸命令：技能选择器（Enter 切换并保持打开）；带名称：切换；`off` 清空 |
++| `/lang [<en\|zh>]` | 切换/设置界面语言并持久化（Windows 写用户环境变量，其他平台写 shell 启动文件） |
++| `/help` | 在对话区打印完整的命令与按键参考 |
++
++裸 `/model`、`/agent`、`/skills`、`/thinking` 打开交互式选择器（输入过滤、↑/↓ 选择、Enter 确认、Esc 取消）。`chat` 的全部命令（`/goal`、`/compact`、`/clear`、`/thinking`、`/verbose`、`/exit`）原样可用。任务运行期间打字并按 Enter 会把文本排队为当前任务的插话引导。全程不启用鼠标捕获：选择、复制、粘贴与普通终端完全一致；支持 alternate scroll 的终端里滚轮会作为 ↑/↓ 按键送达。工具审批用单键回答：`y` 批准，`n` 拒绝，Enter 批准。
++
+ ## 审批模式（--approve）
+ 
+ | 模式 | 行为 |
