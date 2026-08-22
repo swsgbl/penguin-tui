@@ -230,6 +230,7 @@ TUI 与 Web 会话完全互通（同一 core、同一数据根、同一 Trace �
 | 构建时 `EPERM` 写源文件 | 索引/杀软瞬时锁文件：重试，或用"写临时文件后替换"绕过 |
 | `pnpm` 命令不可用 | `corepack enable`；见 §1.3 |
 | GitHub 推送 `Connection reset` | 网络对 git 传输域不稳；API 域通常可用（本仓库即经 Git Data API 发布） |
+| 桌面版与后台 `penguin server` 同时在跑 | 同一数据根同时只允许一个服务（锁机制）：后启动者会提示已在运行并退出。用桌面版时不必开后台服务；需要 7364 常驻时先退出桌面应用再 `Start-ScheduledTask PenguinHarnessWeb` |
 
 ## 7. 升级 · 回滚 · 卸载
 
