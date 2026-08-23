@@ -145,7 +145,7 @@ index 0000000..adae820
 +    });
 +}
 diff --git a/packages/cli/src/i18n.ts b/packages/cli/src/i18n.ts
-index d8733aa..5ecdfd9 100644
+index b34fdf9..f21cc85 100644
 --- a/packages/cli/src/i18n.ts
 +++ b/packages/cli/src/i18n.ts
 @@ -88,6 +88,82 @@ export interface Messages {
@@ -231,7 +231,7 @@ index d8733aa..5ecdfd9 100644
    serve: {
      serverDesc: string;
      webDesc: string;
-@@ -156,7 +232,7 @@ export interface Messages {
+@@ -158,7 +234,7 @@ export interface Messages {
    // —— Runtime output ——
    /** Startup banner: product + subcommand + CLI version on the first line, then Agent / Workspace / Model each on its own line. */
    header(
@@ -240,7 +240,7 @@ index d8733aa..5ecdfd9 100644
      version: string,
      agentId: string,
      workspace: string,
-@@ -304,7 +380,7 @@ export interface Messages {
+@@ -306,7 +382,7 @@ export interface Messages {
  }
  
  function headerEn(
@@ -249,7 +249,7 @@ index d8733aa..5ecdfd9 100644
    version: string,
    agentId: string,
    workspace: string,
-@@ -319,7 +395,7 @@ function headerEn(
+@@ -321,7 +397,7 @@ function headerEn(
  }
  
  function headerZh(
@@ -258,7 +258,7 @@ index d8733aa..5ecdfd9 100644
    version: string,
    agentId: string,
    workspace: string,
-@@ -402,6 +478,113 @@ const en: Messages = {
+@@ -404,6 +480,113 @@ const en: Messages = {
      verbose:
        "Show full tool output (by default long tool outputs are collapsed to their first and last lines; /verbose toggles it mid-chat)",
    },
@@ -372,7 +372,7 @@ index d8733aa..5ecdfd9 100644
    serve: {
      serverDesc:
        "Start the Web service (HTTP API and the built-in frontend, same process); subcommand reset-admin-password resets a forgotten admin password",
-@@ -678,6 +861,98 @@ const zh: Messages = {
+@@ -687,6 +870,98 @@ const zh: Messages = {
        "恢复既有 Session 继续对话（缺省恢复当前 Agent 最近一次）；Workspace 与模型沿用原 Session",
      verbose: "显示完整工具输出（缺省折叠过长的工具输出、只保留首尾数行；/verbose 可随时切换）",
    },

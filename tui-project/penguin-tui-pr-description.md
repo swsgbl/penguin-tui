@@ -9,8 +9,9 @@ switchable live with `/lang <en|zh>`.
 Layout, top to bottom:
 
 - welcome banner (version, Agent, model, workspace) and a scrollable transcript viewport
-- one-row status line — animated spinner with elapsed time while a task runs, or a
-  scroll-back note (PageUp/PageDown scroll)
+- one-row status line — animated spinner with elapsed time while a task runs (a
+  distinct "thinking…" phase while the model reasons — the reasoning stream itself
+  stays out of the transcript), or a scroll-back note (PageUp/PageDown scroll)
 - slash-command popup (opens on `/`): filters as you type, ↑/↓ move the highlight,
   Tab completes the highlighted name, Enter runs a complete command name directly (a
   bare /lang toggles between the two languages and persists the choice — user

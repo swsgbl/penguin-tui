@@ -3,6 +3,15 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-08-23 — rebased onto upstream v0.2.4 (tui-v0.2.0)
+
+- Imported upstream tag v0.2.4 (commit 7018e86) as a new baseline; all eleven TUI
+  commits rebased with zero conflicts. Full chain green on the new base (8-package
+  typecheck/build, 334 CLI tests, 62 e2e assertions); deployed CLI now reports 0.2.4,
+  matching the desktop app. One upstream server test (memory scope export/import) fails
+  identically on the pristine upstream tree — documented as upstream/Windows, not ours.
+- Upstream patch regenerated against the v0.2.4 baseline.
+
 ## 2026-08-22 — quiet thinking
 
 - Hid the model's reasoning stream from the transcript: `TuiRenderer.handle` drops

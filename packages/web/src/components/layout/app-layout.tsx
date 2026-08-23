@@ -4,7 +4,7 @@
  * - <md: top thin bar (hamburger -> sidebar drawer + brand name) + main content.
  * All chrome uses solid backgrounds and avoids stacking contexts (frosted-glass/transform would trap overlay z-index).
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useMatch, useNavigate } from "react-router";
 import * as api from "../../api/endpoints";
 import { S } from "../../lib/strings";
@@ -16,11 +16,14 @@ import { useSessions } from "../../state/sessions";
 import { useCompletionNotifications } from "../../state/use-completion-notifications";
 import { Drawer } from "../ui/drawer";
 import { GlyphIcon } from "../ui/glyph-icon";
-import { NAV_ICONS } from "../ui/icons";
+import { CloseIcon, NAV_ICONS } from "../ui/icons";
 import { NEW_CHAT_ICON, Sidebar } from "./sidebar";
 import { DRAFT_SESSION_ID } from "../../features/chat/chat-page";
 import { parkActiveDraft } from "../../features/chat/draft-sessions";
 import { ChangePasswordDialog } from "../account/change-password-dialog";
+import { TerminalDockRuntime } from "../../features/terminal/terminal-view-pool";
+import { setDockScope } from "../../features/dock/dock-state";
+import { toneStrip } from "../../lib/tone";
 
 /** "Last conversation" glyph (chat lines + resume arrow), used only by the rail. */
 const LAST_CHAT_ICON = "M8 10h8M8 14h5M21 12a9 9 0 1 1-4.2-7.6L21 4v5h-5";
@@ -35,7 +38,7 @@ const railItemClass = (active: boolean) =>
 
 /**
  * Collapsed narrow rail: expand button on top; below it, in product-specified order, last
- * conversation / new chat / Agents / Skills / Models / Costs / Traces / Benchmark (every entry
+ * conversation / new chat / Agents / Skills / Models / Costs / Benchmark (every entry
  * carries a localized title + aria-label, so hover tooltips follow the UI language); user
  * avatar at the bottom. No Logo shown.
  */
@@ -74,13 +77,14 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
     navigate(`/chat/${DRAFT_SESSION_ID}`, agentId ? { state: { agentId } } : undefined);
   };
 
-  /** Page entries (rail positions 3-8): same routes, same labels as the pinned nav. */
+  /** Page entries (rail positions 3-7): same routes, same labels as the pinned nav.
+      Traces is not among them: the Trace panel lives in the chat toolbar's panel switcher
+      now, and the /traces browsing page stays reachable through its deep links. */
   const pages: ReadonlyArray<{ to: string; label: string; icon: string }> = [
     { to: "/agents", label: S.nav.agents, icon: NAV_ICONS.agents },
     { to: "/skills", label: S.nav.skills, icon: NAV_ICONS.skills },
     { to: "/models", label: S.nav.models, icon: NAV_ICONS.models },
     { to: "/usage", label: S.nav.usage, icon: NAV_ICONS.usage },
-    { to: "/traces", label: S.nav.traces, icon: NAV_ICONS.traces },
     { to: "/benchmark", label: S.nav.benchmark, icon: NAV_ICONS.benchmark },
   ];
 
@@ -97,7 +101,7 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
       </button>
       {/* The entries scroll as one block, like the pinned sidebar's nav + session list: the rail
           keeps only the expand control and the account avatar at fixed height, so a window too
-          short for eight icons scrolls them here instead of pushing them out of the rail and
+          short for the icons scrolls them here instead of pushing them out of the rail and
           growing the document. Scrollbar hidden — at 48px wide it would cost a third of the
           rail's width. */}
       <nav className="no-scrollbar mt-1 flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto">
@@ -171,6 +175,16 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
 
 export function AppLayout() {
   const { user, desktopMode } = useAuth();
+  // The docks belong to the conversation they were arranged in, so switching Sessions
+  // switches the arrangement with it (dock-state.ts). The draft page's route id ("new" /
+  // a parked draft id) is a scope of its own, handed to the Session the first send
+  // creates; pages with no Session scope to a placeholder. Layout effect, not a plain
+  // one: it has to land before the chat page's docks paint, or the outgoing
+  // conversation's docks flash on the incoming one.
+  const dockScope = useMatch("/chat/:sessionId")?.params.sessionId ?? null;
+  useLayoutEffect(() => {
+    setDockScope(dockScope);
+  }, [dockScope]);
   // Desktop shell only (gated inside): system notification when a task finishes while
   // the window is unfocused.
   useCompletionNotifications();
@@ -260,7 +274,9 @@ export function AppLayout() {
             Permanently dismissible via the X on the right (per-user ui_prefs); only rendered once
             hydrated prefs confirm it was never dismissed, so it does not flash-then-vanish on load. */}
         {passwordBannerRelevant && passwordBannerDismissed === false && (
-          <div className="relative flex shrink-0 items-center justify-center gap-3 border-b border-amber-200 bg-amber-50 px-8 py-1.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+          <div
+            className={`relative flex shrink-0 items-center justify-center gap-3 border-b px-8 py-1.5 text-xs ${toneStrip.attention}`}
+          >
             <span>{S.account.initialPasswordBanner}</span>
             <button
               type="button"
@@ -282,23 +298,18 @@ export function AppLayout() {
               onClick={dismissPasswordBanner}
               className="absolute inset-y-0.5 right-1.5 flex items-center rounded-md px-1 text-amber-500 transition-colors duration-150 hover:text-amber-950 dark:text-amber-400/70 dark:hover:text-amber-100"
             >
-              <svg
-                width="12"
-                height="12"
-                viewBox="0 0 14 14"
-                fill="none"
-                stroke="currentColor"
-                aria-hidden
-              >
-                <path d="M2 2l10 10M12 2L2 12" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
+              <CloseIcon size={12} />
             </button>
           </div>
         )}
 
-        <main className="min-h-0 flex-1 overflow-hidden">
+        <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
           <Outlet />
         </main>
+        {/* The docks themselves render inside the chat page (features/dock); the xterm
+            views live in this pool and are adopted into dock tab bodies by DOM handoff,
+            so navigating between pages never reconnects a terminal. */}
+        <TerminalDockRuntime />
       </div>
 
       <ChangePasswordDialog

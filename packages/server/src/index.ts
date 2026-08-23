@@ -11,6 +11,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import type { Server as HttpServer } from "node:http";
 import { config as loadDotenv } from "dotenv";
 import { serve } from "@hono/node-server";
 import { buildAppDeps, createApp } from "./app.js";
@@ -23,8 +24,10 @@ import {
   storeInitialAdminPassword,
 } from "./initial-password.js";
 import { applyProxySettings, installGlobalProxyDispatcher } from "./net/proxy.js";
+import { attachTerminalWebSocket } from "./terminal/ws.js";
 import { loopbackHostRoles } from "./services/preview-token.js";
 import { acquireServerLock, liveServerLock, releaseServerLock } from "./lock.js";
+import { shellPortOf, wireShellUpdatePort } from "./services/desktop-update-port.js";
 
 loadDotenv({ quiet: true });
 
@@ -129,6 +132,13 @@ function writePortFile(file: string, port: number): void {
   fs.renameSync(tmp, file);
 }
 
+/** Terminal WebSocket wiring, shared by every listener this process opens. */
+const terminalWebSocketDeps = {
+  hmr: deps.hmr,
+  authService: deps.authService,
+  log: (line: string) => console.log(line),
+};
+
 const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (info) => {
   console.log(`penguin-server started: http://${appHost}:${info.port}`);
   console.log(`Data root: ${config.root}`);
@@ -155,8 +165,13 @@ const server = serve({ fetch: app.fetch, hostname: config.host, port: config.por
         `[server] IPv6 loopback listener unavailable (${err.code ?? err.message}); previews via localhost may not resolve.`,
       );
     });
+    // The terminal stream is a WebSocket upgrade, which never reaches the Hono fetch
+    // handler — it has to be bound on each Node listener, this one included, or the
+    // terminal only works on whichever address the browser happened to resolve.
+    attachTerminalWebSocket(ipv6Loopback as unknown as HttpServer, terminalWebSocketDeps);
   }
 });
+attachTerminalWebSocket(server as unknown as HttpServer, terminalWebSocketDeps);
 
 /** Removes the instance lock and port file (best-effort; runs on both exit paths). */
 function cleanupInstanceFiles(): void {
@@ -199,6 +214,15 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 // shutdown as the signals, reachable over HTTP because a Windows child kill is a hard
 // TerminateProcess with no signal delivery.
 deps.desktop?.onShutdownRequest(() => void shutdown("desktop-shutdown"));
+
+// Client-update relay: under the shell this process is an Electron utilityProcess and
+// carries process.parentPort; wire it to the desktop service so the update routes can
+// read the shell's updater snapshot and forward check/install. Absent port (a plain
+// `penguin server|web` run, or tests) wires nothing.
+if (deps.desktop !== null) {
+  const shellPort = shellPortOf(process);
+  if (shellPort !== null) wireShellUpdatePort(deps.desktop, shellPort);
+}
 
 // Process-level error fallback: once a background
 // fire-and-forget promise (title generation, Session drive, etc.) throws, the error

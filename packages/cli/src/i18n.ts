@@ -209,6 +209,8 @@ export interface Messages {
     failed(): string;
     /** Running from a source checkout: refuse, because overwriting a working tree destroys work. */
     sourceCheckout(): string;
+    /** Bundled into the desktop app: refuse, because the app updates itself. */
+    desktopApp(): string;
     unknownInstall(modulePath: string): string;
     /** A global install whose package manager could not be identified: print the command, never guess. */
     npmUnknownManager(globalRoot: string, target: string): string;
@@ -334,7 +336,7 @@ export interface Messages {
   /** Prompt for an invalid --approve mode. */
   approveModeInvalid(value: string): string;
   /** Render label for an approval decision (frontend renders the approval_decision event; one label each for allow/deny). */
-  approvalDecision(decision: "allow" | "deny"): string;
+  approvalDecision(decision: "allow" | "deny" | "forbidden"): string;
   /** run/chat given only one of --model-id / --provider: a model reference is always an explicit pair, never a lookup. */
   modelRefIncomplete(): string;
   /** --resume is mutually exclusive with --workspace/--model-id (neither can change once the Session is created). */
@@ -643,6 +645,8 @@ const en: Messages = {
     failed: () => "Upgrade failed; the previous install was left in place where possible.",
     sourceCheckout: () =>
       "This penguin runs from a source checkout, so there is nothing to download — update it with `git pull` and rebuild (`pnpm install && pnpm -r build`).",
+    desktopApp: () =>
+      "This penguin ships inside the PenguinHarness desktop app and is replaced when the app updates — check for updates from the application menu.",
     unknownInstall: (modulePath) =>
       `Cannot tell how this penguin was installed (running from ${modulePath}), so it will not be replaced. Re-install with the official installer, or upgrade with the package manager you used.`,
     npmUnknownManager: (globalRoot, target) =>
@@ -744,7 +748,12 @@ const en: Messages = {
   toolOutputElided: (hidden) => `… (+${hidden} lines, /verbose for full output)`,
   approveModeInvalid: (value) =>
     `Invalid approval mode "${value}". Use allow-all, deny-all, read-only, or always-ask.`,
-  approvalDecision: (decision) => (decision === "allow" ? "✓ [approved]" : "× [denied]"),
+  approvalDecision: (decision) =>
+    decision === "allow"
+      ? "✓ [approved]"
+      : decision === "forbidden"
+        ? "× [forbidden by policy]"
+        : "× [denied]",
   modelRefIncomplete: () =>
     "--model-id and --provider must be given together: a model reference is always an explicit (provider, model_id) pair. Omit both to use the Project default model.",
   resumeNoOverride: () =>
@@ -1005,6 +1014,8 @@ const zh: Messages = {
     failed: () => "升级失败；在可能的情况下已保留原有安装。",
     sourceCheckout: () =>
       "当前 penguin 运行自源码检出，无需下载——请用 `git pull` 更新并重新构建（`pnpm install && pnpm -r build`）。",
+    desktopApp: () =>
+      "当前 penguin 随 PenguinHarness 桌面应用一同分发，会在应用更新时一并替换——请从应用菜单检查更新。",
     unknownInstall: (modulePath) =>
       `无法判断当前 penguin 的安装方式（运行自 ${modulePath}），因此不会替换它。请用官方安装脚本重新安装，或用你当初使用的包管理器升级。`,
     npmUnknownManager: (globalRoot, target) =>
@@ -1102,7 +1113,8 @@ const zh: Messages = {
   toolOutputElided: (hidden) => `……（另有 ${hidden} 行，/verbose 显示完整输出）`,
   approveModeInvalid: (value) =>
     `无效的审批模式 "${value}"。请使用 allow-all、deny-all、read-only 或 always-ask。`,
-  approvalDecision: (decision) => (decision === "allow" ? "✓ [已批准]" : "× [已拒绝]"),
+  approvalDecision: (decision) =>
+    decision === "allow" ? "✓ [已批准]" : decision === "forbidden" ? "× [策略禁止]" : "× [已拒绝]",
   modelRefIncomplete: () =>
     "--model-id 与 --provider 必须成对给出：模型引用始终是显式的 (provider, model_id) 组合。两者都不给则使用 Project 默认模型。",
   resumeNoOverride: () =>

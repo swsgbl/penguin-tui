@@ -31,7 +31,9 @@ import { UiPrefsRepo } from "./db/repos/ui-prefs.js";
 import { UsageRepo } from "./db/repos/usage.js";
 import { UsersRepo } from "./db/repos/users.js";
 import type { UserRow } from "./db/repos/users.js";
-import { authMiddleware, jsonOnlyWrites } from "./auth/middleware.js";
+import type { ServerEvent } from "./api/types.js";
+import { authMiddleware, jsonOnlyWrites, SESSION_COOKIE } from "./auth/middleware.js";
+import { IDENTITY_RESOURCE_ID } from "./platform/terminal/identity.js";
 import type { AppEnv } from "./auth/middleware.js";
 import { ADMIN_USER_ID, AuthService } from "./auth/service.js";
 import { clearInitialAdminPassword } from "./initial-password.js";
@@ -45,6 +47,7 @@ import { projectsRoutes } from "./http/routes/projects.js";
 import { membersRoutes } from "./http/routes/members.js";
 import { modelsRoutes } from "./http/routes/models.js";
 import { chatDefaultsRoutes } from "./http/routes/chat-defaults.js";
+import { commandPolicyRoutes } from "./http/routes/command-policy.js";
 import { vaultRoutes } from "./http/routes/vault.js";
 import { memoryRoutes } from "./http/routes/memory.js";
 import { scheduleRoutes } from "./http/routes/schedules.js";
@@ -69,7 +72,7 @@ import type { TitleNotifier } from "./runtime/title-generator.js";
 import { UsageRecorder } from "./runtime/usage-recorder.js";
 import { AdminService } from "./services/admin-service.js";
 import { DesktopService } from "./services/desktop-service.js";
-import { desktopRoutes } from "./http/routes/desktop.js";
+import { desktopRoutes, desktopUpdateRoutes } from "./http/routes/desktop.js";
 import { AgentConfigService } from "./services/agent-config-service.js";
 import { MemoryService } from "./services/memory-service.js";
 import { AgentService } from "./services/agent-service.js";
@@ -153,6 +156,11 @@ export interface BuildDepsOverrides {
   titles?: TitleNotifier;
   /** Test double: update-check service with a stubbed fetch/clock (avoids real network calls). */
   updateCheck?: UpdateCheckService;
+  /**
+   * Test double: scrypt work factor for password hashes written through this app.
+   * Omitted in production, where the KDF runs at full strength.
+   */
+  passwordHashCost?: number;
   log?: (line: string) => void;
   now?: () => Date;
 }
@@ -232,9 +240,34 @@ export function buildAppDeps(config: ServerConfig, overrides: BuildDepsOverrides
   });
   const recorder = new UsageRecorder(usageRepo, overrides.now ?? (() => new Date()));
   const errors = new ErrorRecorder(errorsRepo, overrides.now ?? (() => new Date()));
+  // Shared by SessionManager (run-state flips) and TitleGenerator (title updates): both are
+  // list-row facts that must reach tabs not subscribed to the Session's own channel.
+  //
+  // Audience = the Project's owner plus its members, i.e. exactly who
+  // ProjectsRepo.listAccessible would grant the Project to — nobody learns that a Session they
+  // cannot open changed state or gained a title.
+  //
+  // `peek`, deliberately not `get`: a user who has never opened an event stream has no
+  // channel, and conjuring one to buffer badge updates nobody is listening to is pure waste
+  // (their next connection fetches the list, which carries the same statuses anyway).
+  const notifyProjectUsers = (projectId: string, event: ServerEvent): void => {
+    const ownerUserId = projectsRepo.findById(projectId)?.ownerUserId;
+    if (ownerUserId === undefined) return;
+    const audience = new Set([ownerUserId, ...membersRepo.list(projectId).map((m) => m.userId)]);
+    for (const userId of audience) {
+      channels.peek(userChannelKey(userId))?.publish(event, "server_event");
+    }
+  };
   const titles =
     overrides.titles ??
-    new TitleGenerator({ sessions: sessionsRepo, channels, recorder, errors, log });
+    new TitleGenerator({
+      sessions: sessionsRepo,
+      channels,
+      recorder,
+      errors,
+      log,
+      notifyProjectUsers,
+    });
   const manager = new SessionManager({
     sessions: sessionsRepo,
     channels,
@@ -246,21 +279,8 @@ export function buildAppDeps(config: ServerConfig, overrides: BuildDepsOverrides
     log,
     goals: goalsRepo,
     // Run-state flips reach the whole login session, not just the tab watching that one
-    // conversation. Audience = the Project's owner plus its members, i.e. exactly who
-    // ProjectsRepo.listAccessible would grant the Project to — nobody learns that a Session
-    // they cannot open changed state.
-    //
-    // `peek`, deliberately not `get`: a user who has never opened an event stream has no
-    // channel, and conjuring one to buffer badge updates nobody is listening to is pure waste
-    // (their next connection fetches the list, which carries the same statuses anyway).
-    notifyProjectUsers: (projectId, event) => {
-      const ownerUserId = projectsRepo.findById(projectId)?.ownerUserId;
-      if (ownerUserId === undefined) return;
-      const audience = new Set([ownerUserId, ...membersRepo.list(projectId).map((m) => m.userId)]);
-      for (const userId of audience) {
-        channels.peek(userChannelKey(userId))?.publish(event, "server_event");
-      }
-    },
+    // conversation (see the shared publisher above for the audience).
+    notifyProjectUsers,
     ...(overrides.now ? { now: overrides.now } : {}),
   });
   managerRef = manager;
@@ -296,6 +316,9 @@ export function buildAppDeps(config: ServerConfig, overrides: BuildDepsOverrides
     onPasswordChanged,
     sessionTtlMs: config.authSessionTtlMs,
     sessionRenewMs: config.authSessionRenewMs,
+    ...(overrides.passwordHashCost !== undefined
+      ? { passwordHashCost: overrides.passwordHashCost }
+      : {}),
     ...(overrides.now ? { now: overrides.now } : {}),
   });
   const adminService = new AdminService({
@@ -304,6 +327,9 @@ export function buildAppDeps(config: ServerConfig, overrides: BuildDepsOverrides
     projects: projectsRepo,
     projectService,
     onPasswordChanged,
+    ...(overrides.passwordHashCost !== undefined
+      ? { passwordHashCost: overrides.passwordHashCost }
+      : {}),
     ...(overrides.now ? { now: overrides.now } : {}),
   });
   const sessionService = new SessionService({
@@ -330,6 +356,19 @@ export function buildAppDeps(config: ServerConfig, overrides: BuildDepsOverrides
       channels.get(userChannelKey(userId)).publish(event, "server_event");
     },
     ...(overrides.now ? { now: () => overrides.now!().getTime() } : {}),
+  });
+
+  // Hoisted out of the returned literal so its registry can be populated before anything
+  // boots against it.
+  const hmr = new HmrHost(config.root);
+  // The seam runs before the auth middleware, so a platform serving an API of its own has
+  // no `c.var.user`. Authenticating is the runtime's job, not something a bundle should
+  // re-implement against cookie names and session TTLs — so it is published as a
+  // capability the booting platform claims (see platform/terminal/identity.ts).
+  hmr.resources.register(IDENTITY_RESOURCE_ID, async (request: Request) => {
+    const token = readSessionCookie(request.headers.get("cookie"));
+    const authed = token === null ? null : authService.authenticateWithMeta(token);
+    return authed === null ? null : { userId: authed.user.userId };
   });
 
   return {
@@ -363,7 +402,7 @@ export function buildAppDeps(config: ServerConfig, overrides: BuildDepsOverrides
     sessionSources,
     errors,
     desktop: config.desktopToken !== null ? new DesktopService(config.desktopToken) : null,
-    hmr: new HmrHost(config.root),
+    hmr,
     log,
   };
 }
@@ -484,6 +523,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const auth = authMiddleware(deps.authService);
   app.use("/api/*", auth);
   app.route("/api/me", meRoutes(deps));
+  // Cookie-authed (unlike the Bearer-token shutdown above): the page reads updater state
+  // and posts check/install here, gated to the shell's own window inside the routes.
+  if (deps.desktop) {
+    app.route("/api/desktop/update", desktopUpdateRoutes(deps));
+  }
   app.route("/api/version", versionRoutes(deps));
   app.route("/api/admin/users", adminUsersRoutes(deps));
   app.route("/api/admin/settings", adminSettingsRoutes(deps));
@@ -494,6 +538,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   app.route("/api/projects/:projectId/members", membersRoutes(deps));
   app.route("/api/projects/:projectId/models", modelsRoutes(deps));
   app.route("/api/projects/:projectId/chat-defaults", chatDefaultsRoutes(deps));
+  app.route("/api/projects/:projectId/command-policy", commandPolicyRoutes(deps));
   app.route("/api/projects/:projectId/agents", agentsRoutes(deps));
   app.route("/api/projects/:projectId/dirs", dirsRoutes(deps));
   app.route("/api/projects/:projectId/agents/:agentId/config", agentConfigRoutes(deps));
@@ -645,4 +690,16 @@ function registerStaticRoutes(app: Hono<AppEnv>, resolveSource: () => Promise<We
       headers: { "Content-Type": type },
     });
   });
+}
+
+/** The session cookie out of a raw Cookie header (the seam hands over a plain Request). */
+function readSessionCookie(header: string | null): string | null {
+  if (header === null) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() !== SESSION_COOKIE) continue;
+    return decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return null;
 }

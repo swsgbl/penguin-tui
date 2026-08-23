@@ -11,10 +11,7 @@ import { readFile } from "node:fs/promises";
 
 const UPSTREAM = "Prism-Shadow/penguin-harness";
 
-const semver = (s) =>
-  (s.match(/^v?(\d+)\.(\d+)\.(\d+)/) ?? [])
-    .slice(1)
-    .map(Number);
+const semver = (s) => (s.match(/^v?(\d+)\.(\d+)\.(\d+)/) ?? []).slice(1).map(Number);
 const cmp = (a, b) => {
   const [x, y] = [semver(a), semver(b)];
   for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
@@ -29,11 +26,16 @@ let error = null;
 for (let attempt = 1; attempt <= 3 && upstream === null && error === null; attempt++) {
   try {
     const res = await fetch(`https://api.github.com/repos/${UPSTREAM}/tags?per_page=100`, {
-      headers: { "User-Agent": "penguin-tui-upstream-check", Accept: "application/vnd.github+json" },
+      headers: {
+        "User-Agent": "penguin-tui-upstream-check",
+        Accept: "application/vnd.github+json",
+      },
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) throw new Error(`GitHub API ${res.status}`);
-    const tags = (await res.json()).map((t) => t.name).filter((n) => /^\d/.test(n.replace(/^v/, "")));
+    const tags = (await res.json())
+      .map((t) => t.name)
+      .filter((n) => /^\d/.test(n.replace(/^v/, "")));
     if (tags.length === 0) throw new Error("no version tags found");
     upstream = tags.sort(cmp).at(-1).replace(/^v/, "");
   } catch (err) {
@@ -43,7 +45,14 @@ for (let attempt = 1; attempt <= 3 && upstream === null && error === null; attem
 }
 
 if (process.argv.includes("--json")) {
-  console.log(JSON.stringify({ local, upstream, error, status: error ? "unknown" : cmp(local, upstream) >= 0 ? "current" : "behind" }));
+  console.log(
+    JSON.stringify({
+      local,
+      upstream,
+      error,
+      status: error ? "unknown" : cmp(local, upstream) >= 0 ? "current" : "behind",
+    }),
+  );
 } else if (error) {
   console.error(`upstream check failed: ${error}`);
   console.error(`local baseline: ${local} (cannot confirm it is current)`);
