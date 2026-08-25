@@ -70,7 +70,7 @@ Full-screen terminal UI with the same conversation semantics as `penguin chat` �
 | Key / command | Behavior |
 | --- | --- |
 | Enter | Send the message (with the menu open: run a complete command name, complete a partial one) |
-| Shift+Enter, Ctrl+J | Insert a newline in the input box |
+| Shift+Enter, Ctrl+J | Insert a newline in the input box (long lines soft-wrap at the box width) |
 | Up / Down | Scroll the transcript (the mouse wheel arrives as these keys); inside a multi-line buffer, move the cursor; with the `/` menu open, move its highlight |
 | Ctrl-P / Ctrl-N | Browse the input history |
 | PageUp / PageDown | Scroll the transcript (the status line shows how far back you are) |
@@ -83,7 +83,7 @@ Full-screen terminal UI with the same conversation semantics as `penguin chat` �
 | `/lang [<en\|zh>]` | Toggle / set the interface language live; persisted (user environment on Windows, shell startup file elsewhere) |
 | `/help` | Print the full command and key reference into the transcript |
 
-A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. The model's thinking stream is hidden from the transcript (the status line shows a "thinking…" phase instead); the Trace keeps it in full. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
+A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. The model's thinking stream and the end-of-task `[stats]` line are hidden from the transcript (the status line shows "thinking…"/elapsed phases instead); the Trace keeps them in full. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
 
 ## Approval modes (--approve)
 

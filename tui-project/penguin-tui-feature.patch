@@ -96,6 +96,73 @@ index 0000000..c3b7f0e
 +- 输入：Enter 发送，Shift+Enter 或 Ctrl+J 换行；↑/↓ 滚动对话区（鼠标滚轮即这两个键），仅多行输入时移动光标；历史输入改用 Ctrl-P/Ctrl-N；Ctrl-A/E 跳到行首/行尾；Ctrl-W/U/K 删除前一个词 / 删至行首 / 删至行尾；括号粘贴模式整块插入粘贴内容。PageUp/PageDown 滚动对话区。刻意不启用鼠标捕获——那会把拖选交给应用、破坏终端原生的选择/复制/粘贴——滚轮经终端 alternate-scroll 模式翻译为 ↑/↓ 按键；裸 Escape 直接上报（60 毫秒），不必等待 readline 自身 500 毫秒的转义超时。任务运行期间输入框保持可编辑：打字后按 Enter 即把文本排队为当前任务的插话引导，与在 `chat` 中运行中途输入的行为一致。
 +- 国际化：TUI 在 en/zh 两套文案目录中自带 `tui` 文案段（与 CLI 其余部分一样按 `PENGUIN_LANG` 解析），`/lang <en|zh>` 可在会话中即时切换界面语言——横幅、菜单、提示与后续全部输出随之切换，并持久化——Windows 上经 `setx` 写用户环境变量，其他平台写 shell 启动文件（与 `penguin config lang` 同一写法），新开终端自动沿用。
 +- `penguin tui` 需要 TTY；遇到管道输入/输出会拒绝并提示改用 `penguin chat` / `penguin run`。
+diff --git a/changelog/unreleased/2026-08-23-tui-v0.2.4-rebase.md b/changelog/unreleased/2026-08-23-tui-v0.2.4-rebase.md
+new file mode 100644
+index 0000000..5ede31c
+--- /dev/null
++++ b/changelog/unreleased/2026-08-23-tui-v0.2.4-rebase.md
+@@ -0,0 +1,33 @@
++# TUI rebased onto upstream v0.2.4
++
++- **Date:** 2026-08-23
++- **Type:** change
++- **Scope:** `cli`, `docs`
++
++[中文版](2026-08-23-tui-v0.2.4-rebase.zh.md)
++
++The full-screen terminal UI (`penguin tui`) is now based on upstream v0.2.4 (tag
++`v0.2.4`, commit `7018e86`), up from the v0.2.3 baseline it was originally developed
++against. All eleven TUI commits rebased cleanly; the CLI now reports version 0.2.4.
++
++## Added in tui-v0.2.1
++
++- The input box soft-wraps long lines at the box width (display-level wrapping with
++  cursor mapping; the height cap counts wrapped rows) instead of clipping them.
++- A quieter transcript: the end-of-task `[stats]` line, MCP connect handshakes and
++  tool-list events no longer render in the TUI (`RenderOptions.quietTaskStats`, default
++  off — chat/run unchanged). Errors, aborts, approval outcomes, retries and compaction
++  still render; the Trace keeps everything.
++
++## Compatibility
++
++- The whole verification chain passes on the new base: 8-package typecheck, build and
++  test suites (the CLI's 334 tests include the 50 TUI tests), full-repo format check,
++  docs suite, and the 62-assertion PTY end-to-end run against the deployed binary.
++- Upstream v0.2.4 ships one failing server test (`memory.test.ts` › memory scope
++  export/import) that fails identically on the pristine upstream tree on this machine —
++  an upstream/Windows issue, not caused by the TUI.
++- Users on the desktop app v0.2.4 and this CLI now share the exact upstream version, so
++  on-disk format drift between the surfaces is eliminated.
++- The upstream contribution patch is regenerated against the v0.2.4 baseline
++  (`tui-project/penguin-tui-feature.patch`).
+diff --git a/changelog/unreleased/2026-08-23-tui-v0.2.4-rebase.zh.md b/changelog/unreleased/2026-08-23-tui-v0.2.4-rebase.zh.md
+new file mode 100644
+index 0000000..a262b81
+--- /dev/null
++++ b/changelog/unreleased/2026-08-23-tui-v0.2.4-rebase.zh.md
+@@ -0,0 +1,22 @@
++# TUI 基线升级至上游 v0.2.4
++
++- **Date:** 2026-08-23
++- **Type:** change
++- **Scope:** `cli`, `docs`
++
++[English](2026-08-23-tui-v0.2.4-rebase.md)
++
++全屏终端界面（`penguin tui`）的基线由最初的 v0.2.3 升级到上游 v0.2.4（tag
++`v0.2.4`，commit `7018e86`）。全部 11 个 TUI 提交零冲突重放；CLI 版本号现为 0.2.4。
++
++## tui-v0.2.1 新增
++
++- 输入框长行按框宽软换行（显示级折行并映射光标；高度上限按折行后的行数计），不再截断。
++- 对话区更安静：任务结束的 `[统计信息]` 行、MCP 连接握手与工具列表事件不再渲染（`RenderOptions.quietTaskStats`，默认关闭——chat/run 不变）。错误、中断、审批结果、重试与压缩仍正常显示；Trace 完整保留。
++
++## 兼容性
++
++- 新基线上完整验证链全过：8 包 typecheck / build / 测试（CLI 334 项含 50 项 TUI）、全仓格式、docs 套件，以及对部署产物的 62 项 PTY 端到端断言。
++- 上游 v0.2.4 自带一个失败的 server 测试（`memory.test.ts` › memory scope export/import），在纯上游源码树上同样失败——属上游/Windows 环境问题，与 TUI 无关。
++- 桌面版（0.2.4）与本 CLI 现为同一上游版本，两个界面的磁盘格式漂移隐患消除。
++- 上游贡献补丁已按 v0.2.4 基线重新生成（`tui-project/penguin-tui-feature.patch`）。
 diff --git a/packages/cli/src/commands/tui.ts b/packages/cli/src/commands/tui.ts
 new file mode 100644
 index 0000000..adae820
@@ -492,10 +559,10 @@ index af21b79..cb819ad 100644
    registerUpdateCommand(program, t);
  
 diff --git a/packages/cli/src/render.ts b/packages/cli/src/render.ts
-index d79c16d..95b0364 100644
+index d79c16d..6a1d74b 100644
 --- a/packages/cli/src/render.ts
 +++ b/packages/cli/src/render.ts
-@@ -198,6 +198,12 @@ export interface RenderOptions {
+@@ -198,6 +198,18 @@ export interface RenderOptions {
     * REPL turns it on unless `--verbose`.
     */
    collapseToolOutput?: boolean;
@@ -505,10 +572,16 @@ index d79c16d..95b0364 100644
 +   * messages when set. Default off: chat/run render thinking dimmed as before.
 +   */
 +  hideThinking?: boolean;
++  /**
++   * Suppress the end-of-task `[stats]` line — for conversational surfaces that find it
++   * noise (the TUI; the status line already showed elapsed time while the task ran).
++   * Accounting is unaffected; only the write is skipped. Default off.
++   */
++  quietTaskStats?: boolean;
  }
  
  /**
-@@ -258,7 +264,7 @@ export function renderHistory(
+@@ -258,7 +270,7 @@ export function renderHistory(
          out.write(`\n> ${dim("[image]", c)}\n`);
          break;
        case "thinking":
@@ -517,12 +590,64 @@ index d79c16d..95b0364 100644
          break;
        case "tool_call": {
          if (p.name) toolNames.set(nameKey(msg, p.tool_call_id ?? ""), p.name);
+@@ -335,6 +347,8 @@ export class StreamRenderer {
+   private readonly c: Palette;
+   /** Collapse long tool outputs to head/tail + a dim elision marker (see RenderOptions); toggled live by the chat REPL's `/verbose`. */
+   private collapseToolOutput: boolean;
++  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
++  private quietTaskStats: boolean;
+   /** Per-stream collapse state (keyed by tool_call_id), created lazily on the first output delta; settled and dropped at the stream's stop (endTask settles leftovers of aborted streams). */
+   private readonly toolOutCollapsers = new Map<string, ToolOutputCollapser>();
+ 
+@@ -471,6 +485,7 @@ export class StreamRenderer {
+     this.t = t;
+     this.c = paletteFor(out);
+     this.collapseToolOutput = opts.collapseToolOutput === true;
++    this.quietTaskStats = opts.quietTaskStats === true;
+   }
+ 
+   /**
+@@ -1208,19 +1223,21 @@ export class StreamRenderer {
+     this.sessionElapsedMs += elapsed;
+     if (this.hasUsage) {
+       const contextDelta = this.contextNow - this.contextAtTaskStart;
+-      this.out.write(
+-        `${dim(
+-          this.t.taskStats({
+-            context: humanizeTokens(this.contextNow),
+-            contextDelta: signedDelta(humanizeTokens(contextDelta)),
+-            tokens: humanizeTokens(this.sessionTotal + this.subagentTotal),
+-            tokensDelta: signedDelta(humanizeTokens(this.taskTokens)),
+-            elapsed: humanizeDuration(this.sessionElapsedMs),
+-            elapsedDelta: signedDelta(humanizeDuration(elapsed)),
+-          }),
+-          this.c,
+-        )}\n`,
+-      );
++      if (!this.quietTaskStats) {
++        this.out.write(
++          `${dim(
++            this.t.taskStats({
++              context: humanizeTokens(this.contextNow),
++              contextDelta: signedDelta(humanizeTokens(contextDelta)),
++              tokens: humanizeTokens(this.sessionTotal + this.subagentTotal),
++              tokensDelta: signedDelta(humanizeTokens(this.taskTokens)),
++              elapsed: humanizeDuration(this.sessionElapsedMs),
++              elapsedDelta: signedDelta(humanizeDuration(elapsed)),
++            }),
++            this.c,
++          )}\n`,
++        );
++      }
+       this.contextAtTaskStart = this.contextNow;
+       this.lastLineKey = null;
+     }
 diff --git a/packages/cli/src/tui/app.ts b/packages/cli/src/tui/app.ts
 new file mode 100644
-index 0000000..1631df0
+index 0000000..82f1222
 --- /dev/null
 +++ b/packages/cli/src/tui/app.ts
-@@ -0,0 +1,1043 @@
+@@ -0,0 +1,1058 @@
 +/**
 + * TUI application: wires the screen, transcript, editor and keymap to a Penguin Session.
 + *
@@ -577,7 +702,7 @@ index 0000000..1631df0
 +import { getMessages, resolveLanguage } from "../i18n.js";
 +import type { Language, Messages } from "../i18n.js";
 +import { TranscriptBuffer } from "./transcript.js";
-+import { InputEditor } from "./editor.js";
++import { InputEditor, wrapEditorView } from "./editor.js";
 +import { mapKey } from "./keymap.js";
 +import { pickModel } from "./model-picker.js";
 +import { MAX_MENU_ROWS, SlashMenu, type SlashCommand } from "./slash-menu.js";
@@ -679,17 +804,34 @@ index 0000000..1631df0
 +   */
 +  let picker: { items: SlashCommand[]; onPick: (name: string) => void } | null = null;
 +
-+  const inputContentRows = (): number =>
-+    Math.min(Math.max(1, editor.lines().length), MAX_INPUT_ROWS);
++  const inputContentRows = (): number => {
++    const inner = Math.max(4, screen.columns - 4);
++    const { rows } = wrapEditorView(editor.lines(), editor.cursor(), inner);
++    return Math.min(Math.max(1, rows.length), MAX_INPUT_ROWS);
++  };
 +
-+  /** Visible input window: the editor rows around the cursor, capped at MAX_INPUT_ROWS. */
-+  const inputWindow = (): { lines: string[]; top: number } => {
-+    const rows = editor.lines();
-+    const cursorRow = editor.cursor().row;
++  /**
++   * Visible input window over the soft-wrapped display rows (a long logical line wraps
++   * at the box width instead of being clipped), centered on the cursor's display row,
++   * capped at MAX_INPUT_ROWS.
++   */
++  const inputWindow = (): {
++    rows: string[];
++    top: number;
++    cursorRow: number;
++    cursorCol: number;
++  } => {
++    const inner = Math.max(4, screen.columns - 4);
++    const view = wrapEditorView(editor.lines(), editor.cursor(), inner);
 +    const cap = MAX_INPUT_ROWS;
-+    let top = Math.min(Math.max(0, cursorRow - cap + 1), Math.max(0, rows.length - cap));
-+    if (cursorRow < top) top = cursorRow;
-+    return { lines: rows.slice(top, top + cap) as string[], top };
++    let top = Math.min(Math.max(0, view.cursorRow - cap + 1), Math.max(0, view.rows.length - cap));
++    if (view.cursorRow < top) top = view.cursorRow;
++    return {
++      rows: view.rows.slice(top, top + cap) as string[],
++      top,
++      cursorRow: view.cursorRow,
++      cursorCol: view.cursorCol,
++    };
 +  };
 +
 +  const elapsedSeconds = (): string =>
@@ -748,15 +890,13 @@ index 0000000..1631df0
 +    const viewport = all.slice(Math.max(0, end - vpRows), end);
 +    while (viewport.length < vpRows) viewport.unshift("");
 +    const win = inputWindow();
-+    const cursor = editor.cursor();
-+    const cursorLine = editor.lines()[cursor.row] ?? "";
 +    screen.paint({
 +      statusLine: statusLine(),
 +      viewport,
-+      inputLines: win.lines,
++      inputLines: win.rows,
 +      inputCursor: {
-+        row: cursor.row - win.top,
-+        col: displayWidth(cursorLine.slice(0, cursor.col)),
++        row: win.cursorRow - win.top,
++        col: win.cursorCol,
 +      },
 +      placeholder:
 +        picker !== null
@@ -1568,10 +1708,10 @@ index 0000000..1631df0
 +}
 diff --git a/packages/cli/src/tui/editor.ts b/packages/cli/src/tui/editor.ts
 new file mode 100644
-index 0000000..399afcb
+index 0000000..f235812
 --- /dev/null
 +++ b/packages/cli/src/tui/editor.ts
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,234 @@
 +/**
 + * TUI input editor: a small multiline line-buffer with cursor movement and history.
 + *
@@ -1581,9 +1721,55 @@ index 0000000..399afcb
 + * code units (same indexing readline uses); surrogate pairs stay intact because edits only
 + * ever happen at user-typed boundaries.
 + */
++import { displayWidth, wrapLine } from "./width.js";
++
 +export interface EditorCursor {
 +  row: number;
 +  col: number;
++}
++
++/**
++ * Display view of the buffer for the input box: each logical line soft-wrapped to
++ * `width` display columns, plus the cursor's position in that display grid (row over
++ * the wrapped rows, col in display columns). Pure — unit-testable; the painter renders
++ * `rows` verbatim and places the cursor from `cursorRow`/`cursorCol`.
++ */
++export function wrapEditorView(
++  lines: readonly string[],
++  cursor: EditorCursor,
++  width: number,
++): { rows: string[]; cursorRow: number; cursorCol: number } {
++  const rows: string[] = [];
++  let cursorRow = -1;
++  let cursorCol = 0;
++  lines.forEach((line, i) => {
++    const frags = width > 0 ? wrapLine(line, width) : [line];
++    const rowStart = rows.length;
++    rows.push(...frags);
++    if (i === cursor.row) {
++      // The cursor sits at UTF-16 index `col`; its display column is the width of the
++      // prefix. Locate the wrapped fragment containing that column via cumulative
++      // widths (input text is plain — no escapes — so widths are additive).
++      const prefixW = displayWidth(line.slice(0, cursor.col));
++      let acc = 0;
++      for (let f = 0; f < frags.length; f++) {
++        const fw = displayWidth(frags[f] ?? "");
++        if (acc + fw >= prefixW) {
++          cursorRow = rowStart + f;
++          cursorCol = prefixW - acc;
++          break;
++        }
++        acc += fw;
++      }
++      if (cursorRow < rowStart) {
++        // Degenerate empty-line wrap: clamp to the (single) fragment's end.
++        cursorRow = rowStart;
++        cursorCol = 0;
++      }
++    }
++  });
++  if (cursorRow < 0) cursorRow = Math.max(0, rows.length - 1);
++  return { rows, cursorRow, cursorCol };
 +}
 +
 +export class InputEditor {
@@ -2475,10 +2661,10 @@ index 0000000..cbd0b56
 +}
 diff --git a/packages/cli/src/tui/tui-renderer.ts b/packages/cli/src/tui/tui-renderer.ts
 new file mode 100644
-index 0000000..84b206c
+index 0000000..b48450a
 --- /dev/null
 +++ b/packages/cli/src/tui/tui-renderer.ts
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,74 @@
 +/**
 + * TUI renderer: a StreamRenderer whose output stream is the transcript buffer.
 + *
@@ -2495,7 +2681,7 @@ index 0000000..84b206c
 + *   reasoning text never enters the transcript — the status line's "thinking…" state
 + *   (`isThinking`) speaks for it instead.
 + */
-+import { isModelMessage, type OmniMessage } from "@prismshadow/penguin-core";
++import { isEventMessage, isModelMessage, type OmniMessage } from "@prismshadow/penguin-core";
 +import { StreamRenderer, type RenderOptions } from "../render.js";
 +import type { Messages } from "../i18n.js";
 +import type { TranscriptBuffer } from "./transcript.js";
@@ -2504,7 +2690,10 @@ index 0000000..84b206c
 +  private thinking = false;
 +
 +  constructor(transcript: TranscriptBuffer, t: Messages, opts: RenderOptions = {}) {
-+    super(transcript.writable, t, { collapseToolOutput: opts.collapseToolOutput ?? true });
++    super(transcript.writable, t, {
++      collapseToolOutput: opts.collapseToolOutput ?? true,
++      quietTaskStats: true,
++    });
 +  }
 +
 +  /** See the file header: no typing hold in the TUI. */
@@ -2524,6 +2713,10 @@ index 0000000..84b206c
 +   * Drop `partial_thinking` before it reaches the stream renderer; any other model
 +   * message ends the thinking phase. The Trace keeps the full reasoning — this is
 +   * display-only, like collapseToolOutput.
++   *
++   * Machine-facing run-state events (MCP connect handshakes, tool-list readiness) are
++   * dropped too: they narrate plumbing, not conversation. Everything user-relevant —
++   * errors, aborts, approval outcomes, retries, compaction — keeps rendering.
 +   */
 +  override handle(msg: OmniMessage): void {
 +    if (isModelMessage(msg)) {
@@ -2533,6 +2726,15 @@ index 0000000..84b206c
 +        return;
 +      }
 +      this.thinking = false;
++    } else if (isEventMessage(msg)) {
++      const type = (msg.payload as { type?: string }).type;
++      if (
++        type === "mcp_connect_begin" ||
++        type === "mcp_connect_end" ||
++        type === "tool_list_ready"
++      ) {
++        return;
++      }
 +    }
 +    super.handle(msg);
 +  }
@@ -2709,14 +2911,14 @@ index 0000000..099f690
 +}
 diff --git a/packages/cli/test/tui.test.ts b/packages/cli/test/tui.test.ts
 new file mode 100644
-index 0000000..10278c6
+index 0000000..3a6835a
 --- /dev/null
 +++ b/packages/cli/test/tui.test.ts
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,575 @@
 +import { describe, expect, it } from "vitest";
 +import { clipToWidth, displayWidth, stripAnsi, wrapLine } from "../src/tui/width.js";
 +import { TranscriptBuffer } from "../src/tui/transcript.js";
-+import { InputEditor } from "../src/tui/editor.js";
++import { InputEditor, wrapEditorView } from "../src/tui/editor.js";
 +import { mapKey } from "../src/tui/keymap.js";
 +import { SlashMenu, MAX_MENU_ROWS, type SlashCommand } from "../src/tui/slash-menu.js";
 +import { pickModel, type PickerModelEntry } from "../src/tui/model-picker.js";
@@ -2833,6 +3035,21 @@ index 0000000..10278c6
 +    expect(ed.historyNext()).toBe(true);
 +    expect(ed.value()).toBe("draft");
 +  });
++  it("wrapEditorView soft-wraps display rows and maps the cursor", () => {
++    const view = wrapEditorView(["abcdefghij", "xy"], { row: 0, col: 7 }, 5);
++    expect(view.rows).toEqual(["abcde", "fghij", "xy"]);
++    expect(view.cursorRow).toBe(1);
++    expect(view.cursorCol).toBe(2); // prefix "abcdefg": second fragment, column 2
++  });
++  it("wrapEditorView handles CJK widths and empty lines", () => {
++    const view = wrapEditorView(["模型测试", "", "ab"], { row: 1, col: 0 }, 4);
++    expect(view.rows).toEqual(["模型", "测试", "", "ab"]);
++    expect(view.cursorRow).toBe(2);
++    expect(view.cursorCol).toBe(0);
++    const end = wrapEditorView(["abc"], { row: 0, col: 3 }, 10);
++    expect(end).toEqual({ rows: ["abc"], cursorRow: 0, cursorCol: 3 });
++  });
++
 +  it("does not record blank history entries", () => {
 +    const ed = new InputEditor();
 +    ed.commitHistory("   ");
@@ -3274,7 +3491,7 @@ index 0000000..10278c6
 +  });
 +});
 diff --git a/packages/docs/content/cli.en.md b/packages/docs/content/cli.en.md
-index 1604aec..bf143e4 100644
+index 1604aec..a5ae783 100644
 --- a/packages/docs/content/cli.en.md
 +++ b/packages/docs/content/cli.en.md
 @@ -63,6 +63,28 @@ Ctrl-C is state-dependent:
@@ -3288,7 +3505,7 @@ index 1604aec..bf143e4 100644
 +| Key / command | Behavior |
 +| --- | --- |
 +| Enter | Send the message (with the menu open: run a complete command name, complete a partial one) |
-+| Shift+Enter, Ctrl+J | Insert a newline in the input box |
++| Shift+Enter, Ctrl+J | Insert a newline in the input box (long lines soft-wrap at the box width) |
 +| Up / Down | Scroll the transcript (the mouse wheel arrives as these keys); inside a multi-line buffer, move the cursor; with the `/` menu open, move its highlight |
 +| Ctrl-P / Ctrl-N | Browse the input history |
 +| PageUp / PageDown | Scroll the transcript (the status line shows how far back you are) |
@@ -3301,13 +3518,13 @@ index 1604aec..bf143e4 100644
 +| `/lang [<en\|zh>]` | Toggle / set the interface language live; persisted (user environment on Windows, shell startup file elsewhere) |
 +| `/help` | Print the full command and key reference into the transcript |
 +
-+A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. The model's thinking stream is hidden from the transcript (the status line shows a "thinking…" phase instead); the Trace keeps it in full. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
++A bare `/model`, `/agent`, `/skills` or `/thinking` opens an interactive picker (type to filter, ↑/↓ to select, Enter to confirm, Esc to cancel). All `chat` commands (`/goal`, `/compact`, `/clear`, `/thinking`, `/verbose`, `/exit`) work unchanged. The model's thinking stream and the end-of-task `[stats]` line are hidden from the transcript (the status line shows "thinking…"/elapsed phases instead); the Trace keeps them in full. Typing while a task runs and pressing Enter queues the text as steering for the current Task. Mouse tracking is never enabled: text selection, copy and paste work exactly as in a normal terminal, and where the terminal supports alternate scroll the mouse wheel arrives as ↑/↓ keys. Tool approval is answered with single keys: `y` approves, `n` denies, Enter approves.
 +
  ## Approval modes (--approve)
  
  | Mode | Behavior |
 diff --git a/packages/docs/content/cli.zh.md b/packages/docs/content/cli.zh.md
-index 6d088dc..d3bad2f 100644
+index 6d088dc..ffcce1e 100644
 --- a/packages/docs/content/cli.zh.md
 +++ b/packages/docs/content/cli.zh.md
 @@ -63,6 +63,28 @@ Ctrl-C 的行为依状态而定：
@@ -3321,7 +3538,7 @@ index 6d088dc..d3bad2f 100644
 +| 按键 / 命令 | 行为 |
 +| --- | --- |
 +| Enter | 发送消息（`/` 菜单开着时：完整命令名直接执行，残缺名先补全） |
-+| Shift+Enter、Ctrl+J | 在输入框内换行 |
++| Shift+Enter、Ctrl+J | 在输入框内换行（长行按框宽自动折行显示） |
 +| ↑ / ↓ | 滚动对话区（鼠标滚轮即这两个键）；多行输入时移动光标；`/` 菜单开着时移动其高亮 |
 +| Ctrl-P / Ctrl-N | 浏览历史输入 |
 +| PageUp / PageDown | 滚动对话区（状态行显示回滚了多少行） |
@@ -3334,7 +3551,7 @@ index 6d088dc..d3bad2f 100644
 +| `/lang [<en\|zh>]` | 切换/设置界面语言并持久化（Windows 写用户环境变量，其他平台写 shell 启动文件） |
 +| `/help` | 在对话区打印完整的命令与按键参考 |
 +
-+裸 `/model`、`/agent`、`/skills`、`/thinking` 打开交互式选择器（输入过滤、↑/↓ 选择、Enter 确认、Esc 取消）。`chat` 的全部命令（`/goal`、`/compact`、`/clear`、`/thinking`、`/verbose`、`/exit`）原样可用。模型的思考流不进入对话区（状态行显示「正在思考……」阶段，Trace 完整保留）。任务运行期间打字并按 Enter 会把文本排队为当前任务的插话引导。全程不启用鼠标捕获：选择、复制、粘贴与普通终端完全一致；支持 alternate scroll 的终端里滚轮会作为 ↑/↓ 按键送达。工具审批用单键回答：`y` 批准，`n` 拒绝，Enter 批准。
++裸 `/model`、`/agent`、`/skills`、`/thinking` 打开交互式选择器（输入过滤、↑/↓ 选择、Enter 确认、Esc 取消）。`chat` 的全部命令（`/goal`、`/compact`、`/clear`、`/thinking`、`/verbose`、`/exit`）原样可用。模型的思考流与任务结束的 `[统计信息]` 行不进入对话区（状态行显示「正在思考/耗时」阶段，Trace 完整保留）。任务运行期间打字并按 Enter 会把文本排队为当前任务的插话引导。全程不启用鼠标捕获：选择、复制、粘贴与普通终端完全一致；支持 alternate scroll 的终端里滚轮会作为 ↑/↓ 按键送达。工具审批用单键回答：`y` 批准，`n` 拒绝，Enter 批准。
 +
  ## 审批模式（--approve）
  

@@ -13,6 +13,7 @@
 
 | Tag | Date | Base | Highlights |
 | --- | --- | --- | --- |
+| `tui-v0.2.1` | 2026-08-23 | upstream v0.2.4 | Input box soft-wraps long lines; quiet transcript (stats / MCP / tool-list run-state hidden, chat/run unchanged). |
 | `tui-v0.2.0` | 2026-08-23 | upstream v0.2.4 (`7018e86`) | Rebased onto upstream v0.2.4 — zero-conflict replay of all eleven TUI commits; CLI now reports 0.2.4 alongside the desktop app. |
 | `tui-v0.1.0` | 2026-08-21 | upstream v0.2.3 (`206612c`) | Initial tagged release: full-screen TUI with chat-identical semantics; `/` menu; pickers for `/model` `/agent` `/skills` `/thinking`; marker-level Web compatibility; restart-persistent `/model` and `/lang`; native clipboard; steering; bilingual UI; 329 unit tests + 62 PTY e2e assertions. Commits `e3a8cd3..e038027` (10 commits). |
 

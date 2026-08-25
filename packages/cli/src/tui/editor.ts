@@ -7,9 +7,55 @@
  * code units (same indexing readline uses); surrogate pairs stay intact because edits only
  * ever happen at user-typed boundaries.
  */
+import { displayWidth, wrapLine } from "./width.js";
+
 export interface EditorCursor {
   row: number;
   col: number;
+}
+
+/**
+ * Display view of the buffer for the input box: each logical line soft-wrapped to
+ * `width` display columns, plus the cursor's position in that display grid (row over
+ * the wrapped rows, col in display columns). Pure — unit-testable; the painter renders
+ * `rows` verbatim and places the cursor from `cursorRow`/`cursorCol`.
+ */
+export function wrapEditorView(
+  lines: readonly string[],
+  cursor: EditorCursor,
+  width: number,
+): { rows: string[]; cursorRow: number; cursorCol: number } {
+  const rows: string[] = [];
+  let cursorRow = -1;
+  let cursorCol = 0;
+  lines.forEach((line, i) => {
+    const frags = width > 0 ? wrapLine(line, width) : [line];
+    const rowStart = rows.length;
+    rows.push(...frags);
+    if (i === cursor.row) {
+      // The cursor sits at UTF-16 index `col`; its display column is the width of the
+      // prefix. Locate the wrapped fragment containing that column via cumulative
+      // widths (input text is plain — no escapes — so widths are additive).
+      const prefixW = displayWidth(line.slice(0, cursor.col));
+      let acc = 0;
+      for (let f = 0; f < frags.length; f++) {
+        const fw = displayWidth(frags[f] ?? "");
+        if (acc + fw >= prefixW) {
+          cursorRow = rowStart + f;
+          cursorCol = prefixW - acc;
+          break;
+        }
+        acc += fw;
+      }
+      if (cursorRow < rowStart) {
+        // Degenerate empty-line wrap: clamp to the (single) fragment's end.
+        cursorRow = rowStart;
+        cursorCol = 0;
+      }
+    }
+  });
+  if (cursorRow < 0) cursorRow = Math.max(0, rows.length - 1);
+  return { rows, cursorRow, cursorCol };
 }
 
 export class InputEditor {

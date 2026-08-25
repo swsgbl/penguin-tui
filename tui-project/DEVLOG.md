@@ -3,6 +3,16 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-08-23 — tui-v0.2.1: input soft-wrap, quiet transcript
+
+- User reports: long input lines were clipped instead of wrapping, and the transcript
+  showed machine-facing run state. Fixed both: `wrapEditorView` (pure, unit-tested)
+  soft-wraps display rows with cursor mapping; `RenderOptions.quietTaskStats` plus a
+  TuiRenderer event filter hide the `[stats]` line, MCP handshakes and tool-list events
+  (chat/run untouched — opt-in flags). E2E lesson: with the stats line gone, "run
+  finished" must be detected differentially (no new spinner frames in a 1 s window) —
+  the last running frame's spinner text stays in the accumulated buffer forever.
+
 ## 2026-08-23 — rebased onto upstream v0.2.4 (tui-v0.2.0)
 
 - Imported upstream tag v0.2.4 (commit 7018e86) as a new baseline; all eleven TUI

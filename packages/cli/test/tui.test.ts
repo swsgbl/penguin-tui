@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { clipToWidth, displayWidth, stripAnsi, wrapLine } from "../src/tui/width.js";
 import { TranscriptBuffer } from "../src/tui/transcript.js";
-import { InputEditor } from "../src/tui/editor.js";
+import { InputEditor, wrapEditorView } from "../src/tui/editor.js";
 import { mapKey } from "../src/tui/keymap.js";
 import { SlashMenu, MAX_MENU_ROWS, type SlashCommand } from "../src/tui/slash-menu.js";
 import { pickModel, type PickerModelEntry } from "../src/tui/model-picker.js";
@@ -118,6 +118,21 @@ describe("tui InputEditor", () => {
     expect(ed.historyNext()).toBe(true);
     expect(ed.value()).toBe("draft");
   });
+  it("wrapEditorView soft-wraps display rows and maps the cursor", () => {
+    const view = wrapEditorView(["abcdefghij", "xy"], { row: 0, col: 7 }, 5);
+    expect(view.rows).toEqual(["abcde", "fghij", "xy"]);
+    expect(view.cursorRow).toBe(1);
+    expect(view.cursorCol).toBe(2); // prefix "abcdefg": second fragment, column 2
+  });
+  it("wrapEditorView handles CJK widths and empty lines", () => {
+    const view = wrapEditorView(["模型测试", "", "ab"], { row: 1, col: 0 }, 4);
+    expect(view.rows).toEqual(["模型", "测试", "", "ab"]);
+    expect(view.cursorRow).toBe(2);
+    expect(view.cursorCol).toBe(0);
+    const end = wrapEditorView(["abc"], { row: 0, col: 3 }, 10);
+    expect(end).toEqual({ rows: ["abc"], cursorRow: 0, cursorCol: 3 });
+  });
+
   it("does not record blank history entries", () => {
     const ed = new InputEditor();
     ed.commitHistory("   ");

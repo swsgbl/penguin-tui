@@ -204,6 +204,12 @@ export interface RenderOptions {
    * messages when set. Default off: chat/run render thinking dimmed as before.
    */
   hideThinking?: boolean;
+  /**
+   * Suppress the end-of-task `[stats]` line — for conversational surfaces that find it
+   * noise (the TUI; the status line already showed elapsed time while the task ran).
+   * Accounting is unaffected; only the write is skipped. Default off.
+   */
+  quietTaskStats?: boolean;
 }
 
 /**
@@ -341,6 +347,8 @@ export class StreamRenderer {
   private readonly c: Palette;
   /** Collapse long tool outputs to head/tail + a dim elision marker (see RenderOptions); toggled live by the chat REPL's `/verbose`. */
   private collapseToolOutput: boolean;
+  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
+  private quietTaskStats: boolean;
   /** Per-stream collapse state (keyed by tool_call_id), created lazily on the first output delta; settled and dropped at the stream's stop (endTask settles leftovers of aborted streams). */
   private readonly toolOutCollapsers = new Map<string, ToolOutputCollapser>();
 
@@ -477,6 +485,7 @@ export class StreamRenderer {
     this.t = t;
     this.c = paletteFor(out);
     this.collapseToolOutput = opts.collapseToolOutput === true;
+    this.quietTaskStats = opts.quietTaskStats === true;
   }
 
   /**
@@ -1214,19 +1223,21 @@ export class StreamRenderer {
     this.sessionElapsedMs += elapsed;
     if (this.hasUsage) {
       const contextDelta = this.contextNow - this.contextAtTaskStart;
-      this.out.write(
-        `${dim(
-          this.t.taskStats({
-            context: humanizeTokens(this.contextNow),
-            contextDelta: signedDelta(humanizeTokens(contextDelta)),
-            tokens: humanizeTokens(this.sessionTotal + this.subagentTotal),
-            tokensDelta: signedDelta(humanizeTokens(this.taskTokens)),
-            elapsed: humanizeDuration(this.sessionElapsedMs),
-            elapsedDelta: signedDelta(humanizeDuration(elapsed)),
-          }),
-          this.c,
-        )}\n`,
-      );
+      if (!this.quietTaskStats) {
+        this.out.write(
+          `${dim(
+            this.t.taskStats({
+              context: humanizeTokens(this.contextNow),
+              contextDelta: signedDelta(humanizeTokens(contextDelta)),
+              tokens: humanizeTokens(this.sessionTotal + this.subagentTotal),
+              tokensDelta: signedDelta(humanizeTokens(this.taskTokens)),
+              elapsed: humanizeDuration(this.sessionElapsedMs),
+              elapsedDelta: signedDelta(humanizeDuration(elapsed)),
+            }),
+            this.c,
+          )}\n`,
+        );
+      }
       this.contextAtTaskStart = this.contextNow;
       this.lastLineKey = null;
     }

@@ -14,7 +14,7 @@
  *   reasoning text never enters the transcript — the status line's "thinking…" state
  *   (`isThinking`) speaks for it instead.
  */
-import { isModelMessage, type OmniMessage } from "@prismshadow/penguin-core";
+import { isEventMessage, isModelMessage, type OmniMessage } from "@prismshadow/penguin-core";
 import { StreamRenderer, type RenderOptions } from "../render.js";
 import type { Messages } from "../i18n.js";
 import type { TranscriptBuffer } from "./transcript.js";
@@ -23,7 +23,10 @@ export class TuiRenderer extends StreamRenderer {
   private thinking = false;
 
   constructor(transcript: TranscriptBuffer, t: Messages, opts: RenderOptions = {}) {
-    super(transcript.writable, t, { collapseToolOutput: opts.collapseToolOutput ?? true });
+    super(transcript.writable, t, {
+      collapseToolOutput: opts.collapseToolOutput ?? true,
+      quietTaskStats: true,
+    });
   }
 
   /** See the file header: no typing hold in the TUI. */
@@ -43,6 +46,10 @@ export class TuiRenderer extends StreamRenderer {
    * Drop `partial_thinking` before it reaches the stream renderer; any other model
    * message ends the thinking phase. The Trace keeps the full reasoning — this is
    * display-only, like collapseToolOutput.
+   *
+   * Machine-facing run-state events (MCP connect handshakes, tool-list readiness) are
+   * dropped too: they narrate plumbing, not conversation. Everything user-relevant —
+   * errors, aborts, approval outcomes, retries, compaction — keeps rendering.
    */
   override handle(msg: OmniMessage): void {
     if (isModelMessage(msg)) {
@@ -52,6 +59,15 @@ export class TuiRenderer extends StreamRenderer {
         return;
       }
       this.thinking = false;
+    } else if (isEventMessage(msg)) {
+      const type = (msg.payload as { type?: string }).type;
+      if (
+        type === "mcp_connect_begin" ||
+        type === "mcp_connect_end" ||
+        type === "tool_list_ready"
+      ) {
+        return;
+      }
     }
     super.handle(msg);
   }

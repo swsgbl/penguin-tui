@@ -52,7 +52,7 @@ import { decideSigint, type ChatState } from "../commands/chat.js";
 import { getMessages, resolveLanguage } from "../i18n.js";
 import type { Language, Messages } from "../i18n.js";
 import { TranscriptBuffer } from "./transcript.js";
-import { InputEditor } from "./editor.js";
+import { InputEditor, wrapEditorView } from "./editor.js";
 import { mapKey } from "./keymap.js";
 import { pickModel } from "./model-picker.js";
 import { MAX_MENU_ROWS, SlashMenu, type SlashCommand } from "./slash-menu.js";
@@ -154,17 +154,34 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
    */
   let picker: { items: SlashCommand[]; onPick: (name: string) => void } | null = null;
 
-  const inputContentRows = (): number =>
-    Math.min(Math.max(1, editor.lines().length), MAX_INPUT_ROWS);
+  const inputContentRows = (): number => {
+    const inner = Math.max(4, screen.columns - 4);
+    const { rows } = wrapEditorView(editor.lines(), editor.cursor(), inner);
+    return Math.min(Math.max(1, rows.length), MAX_INPUT_ROWS);
+  };
 
-  /** Visible input window: the editor rows around the cursor, capped at MAX_INPUT_ROWS. */
-  const inputWindow = (): { lines: string[]; top: number } => {
-    const rows = editor.lines();
-    const cursorRow = editor.cursor().row;
+  /**
+   * Visible input window over the soft-wrapped display rows (a long logical line wraps
+   * at the box width instead of being clipped), centered on the cursor's display row,
+   * capped at MAX_INPUT_ROWS.
+   */
+  const inputWindow = (): {
+    rows: string[];
+    top: number;
+    cursorRow: number;
+    cursorCol: number;
+  } => {
+    const inner = Math.max(4, screen.columns - 4);
+    const view = wrapEditorView(editor.lines(), editor.cursor(), inner);
     const cap = MAX_INPUT_ROWS;
-    let top = Math.min(Math.max(0, cursorRow - cap + 1), Math.max(0, rows.length - cap));
-    if (cursorRow < top) top = cursorRow;
-    return { lines: rows.slice(top, top + cap) as string[], top };
+    let top = Math.min(Math.max(0, view.cursorRow - cap + 1), Math.max(0, view.rows.length - cap));
+    if (view.cursorRow < top) top = view.cursorRow;
+    return {
+      rows: view.rows.slice(top, top + cap) as string[],
+      top,
+      cursorRow: view.cursorRow,
+      cursorCol: view.cursorCol,
+    };
   };
 
   const elapsedSeconds = (): string =>
@@ -223,15 +240,13 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     const viewport = all.slice(Math.max(0, end - vpRows), end);
     while (viewport.length < vpRows) viewport.unshift("");
     const win = inputWindow();
-    const cursor = editor.cursor();
-    const cursorLine = editor.lines()[cursor.row] ?? "";
     screen.paint({
       statusLine: statusLine(),
       viewport,
-      inputLines: win.lines,
+      inputLines: win.rows,
       inputCursor: {
-        row: cursor.row - win.top,
-        col: displayWidth(cursorLine.slice(0, cursor.col)),
+        row: win.cursorRow - win.top,
+        col: win.cursorCol,
       },
       placeholder:
         picker !== null
