@@ -29,7 +29,7 @@ PenguinHarness 是一个 pnpm monorepo，核心是 `@prismshadow/penguin-core` �
 | `packages/cli` | 终端 Human 实现：REPL 与单次运行，直接内嵌 core |
 | `packages/server` | Web Human 实现：HTTP 承接输入与审批，SSE 推送输出流 |
 | `packages/web` | 渲染层 SPA：按 OmniMessage 协议流式渲染，不含业务引擎 |
-| `packages/skills` | 内置技能库(`SKILL.md` 文件集合) |
+| `plugins/*` | 内置插件库，一插件一包：Skill（`SKILL.md` 目录）与会话钩子（脚本包），由 core 加载 |
 
 ## 职责划分
 
@@ -48,7 +48,7 @@ PenguinHarness 是一个 pnpm monorepo，核心是 `@prismshadow/penguin-core` �
 | --- | --- | --- |
 | OmniMessage 协议、消息解析与分片聚合 | SDK | `core/src/omnimessage/`，见 [OmniMessage 协议](/omni-message) |
 | ReAct 循环、补发、重连、压缩 | SDK | `core/src/engine/context-engine.ts`，见 [Agent 运行循环](/agent-loop) |
-| 审批机制(每个 tool_call 一次决策) | SDK | `ApproveFn`(`core/src/interfaces.ts`)；具体模式由 CLI/Server 注入 |
+| 审批机制(每个 tool_call 一次决策) | SDK | `ApproveFn`(`core/src/interfaces/shared.ts`)；具体模式由 CLI/Server 注入 |
 | 工具执行与统一收尾 | SDK | `core/src/environment/`，见[工具与审批](/tools) |
 | 模型接入(Provider 协议适配) | SDK → AgentHub | `core/src/llm/` + `@prismshadow/agenthub`，见[模型与 Provider](/models) |
 | Trace 写入与 Session 恢复逻辑 | SDK | `core/src/trace/`(记录本体在文件层) |
@@ -59,7 +59,7 @@ PenguinHarness 是一个 pnpm monorepo，核心是 `@prismshadow/penguin-core` �
 | 审批模式持久化与人工决策 | Server | `server/src/runtime/approvals.ts` + SQLite |
 | 用量落库与成本统计 | Server | `server/src/runtime/usage-recorder.ts`、`services/usage-service.ts` |
 | Agent 行为定义(Prompt、运行参数) | 文件层 | `agent_state/system_config.yaml`、`AGENTS.md`，见[配置参考](/configuration) |
-| Skill | 文件层 | `agent_state/skills/<name>/SKILL.md`，见[技能系统](/skills) |
+| Skill、钩子 | 文件层 | `agent_state/skills/<name>/SKILL.md`、`agent_state/hooks/<name>/hooks.json`，见[技能与插件](/skills) |
 | 密钥 | 文件层 | Vault:`agent_state/.vault.toml`；模型凭据：`.project_config.toml`(均 0600) |
 | 模型表与默认模型 | 文件层 | `<project>/.project_config.toml` |
 | 运行历史(恢复的唯一事实来源) | 文件层 | `traces/<date>/<session>_<index>.jsonl`，见 [Session 与 Trace](/sessions-and-traces) |
@@ -89,7 +89,6 @@ packages/
 ├── cli/src                         # commander 入口 + run / chat / config / serve 命令与审批交互
 ├── server/src                      # app 组装 · db(node:sqlite)· auth · http/routes · runtime · services
 ├── web/src                         # api 客户端 · state · lib/omni 流渲染 · components · features 各页面
-├── skills/                         # 加载器 + skills/<name>/SKILL.md 技能库
 ├── landing/                        # 产品落地页(含博客)
 └── docs/                           # 本文档站
 ```
@@ -132,4 +131,4 @@ Server 额外维护一个 SQLite 索引库(用户、授权、用量统计)，但
 - **错误收敛为消息**:LLM 与 Environment 从不向引擎抛异常；结果携带六值 `stop_reason`(`completed | failed | aborted | timeout | malformed | auth`)，除 `auth` 外的所有 LLM 侧状态都会触发引擎内重连（`failed / timeout / malformed`，至多 5 次、指数退避设上限）。`auth` 是唯一的终态类别：凭据被拒绝，重试不可能让它变对。重试 `failed` 是策略选择——该状态本身仍如实上报为 `failed`。
 - **薄模型层**:core 只定义 `LLMInterface`,Provider 适配全部下沉到 AgentHub(`@prismshadow/agenthub`)，因此支持任意 OpenAI 兼容端点，见[模型与 Provider](/models)。
 
-源码入口：`packages/core/src/engine/context-engine.ts`、`packages/core/src/interfaces.ts`。
+源码入口：`packages/core/src/engine/context-engine.ts`、`packages/core/src/interfaces/`。

@@ -27,14 +27,13 @@ import type {
   SessionProcessInfo,
   SessionStatus,
   SkillMetadataItem,
-  TaskCreateRequest,
   TaskInputPart,
 } from "@prismshadow/penguin-server/api";
 import * as api from "../../api/endpoints";
 import { ApiError } from "../../api/client";
 import { S } from "../../lib/strings";
 import { apiErrorText } from "../../lib/api-error";
-import { pathFileName } from "../../lib/file-path";
+import { configuredCompactionLimit } from "../../lib/context";
 import { useDocumentTitle } from "../../lib/use-document-title";
 import {
   formatDateTime,
@@ -43,19 +42,22 @@ import {
   humanizeTokens,
 } from "../../lib/format";
 import { latestConversation } from "../../lib/session-grouping";
-import { sessionActivity } from "../../lib/session-activity";
+import { sessionActivity, sessionBackgroundTasks } from "../../lib/session-activity";
 import { noteSessionSeen } from "../../lib/session-seen";
 import {
   approvalKey,
   createStreamModel,
   finalizeHistory,
-  isModelAuthDead,
   pushMessage,
 } from "../../lib/omni/stream-model";
 import type { StreamModel } from "../../lib/omni/stream-model";
 import { aggregateMemoryChanges, sameMemoryChanges } from "../../lib/omni/memory-changes";
 import type { MemoryLocateTarget } from "../../lib/omni/memory-changes";
-import { bucketCostUsd, liveSessionElapsedMs } from "../../lib/omni/task-stats";
+import {
+  bucketCostUsd,
+  liveSessionElapsedMs,
+  sessionElapsedBreakdown,
+} from "../../lib/omni/task-stats";
 import type { TaskStatsTracker } from "../../lib/omni/task-stats";
 import { useAuth } from "../../state/auth";
 import { useTheme } from "../../state/theme";
@@ -79,6 +81,7 @@ import type { StreamRenderContext } from "./message-stream";
 import type { ForkTarget } from "./task-stats-line";
 import { latestTaskHasSubagent, modelTaskStartCount, taskStartCount } from "./agent-topology";
 import { ChatInput } from "./chat-input";
+import type { ComposerControl } from "./chat-input";
 import {
   compactionTally,
   heldThinkingSwitch,
@@ -91,6 +94,7 @@ import { ChatDropRegion } from "./drop-zone";
 import { ConversationOutline, OutlineMenuButton, useOutlineRailFit } from "./conversation-outline";
 import { DraftView } from "./draft-view";
 import { parkActiveDraft } from "./draft-sessions";
+import { sessionForProject, sessionProbeKey } from "./session-project";
 import { CHAT_DEFAULTS_CHANGED_EVENT, chatDefaultsChangedDetail } from "./chat-defaults-event";
 import { advanceCostStat, applyUsageFetch, createCostStatHold } from "./header-stats";
 import type { CostStatDisplay } from "./header-stats";
@@ -106,12 +110,18 @@ import { useMemoryListing } from "./use-memory-listing";
 import { deletedChangeKeys } from "./memory-nav";
 import { SubagentsView } from "./subagents-view";
 import { TracePanel } from "../traces/trace-panel";
+import { MessagingPanel } from "../messaging/messaging-panel";
+import { SchedulePanel } from "../schedules/schedule-panel";
+import { noteScheduleEvent } from "../schedules/schedule-store";
 import { DockPanel } from "../dock/dock-panel";
+import { DockLauncher } from "../dock/dock-launcher";
 import { useDockMount } from "../dock/use-dock-mount";
 import { panelLabel } from "../dock/panel-meta";
-import { adoptDockScope } from "../dock/dock-state";
+// importing it also registers the global Ctrl+` hotkey with the app bundle
 import { setDockCwd } from "../dock/dock-terminal";
 import {
+  adoptDockScope,
+  closedDockView,
   dockViews,
   dockVersion,
   isTabShown,
@@ -120,7 +130,6 @@ import {
   subscribeDock,
   type PanelKind,
 } from "../dock/dock-state";
-import "../dock/dock-terminal"; // registers the global Ctrl+` hotkey with the app bundle
 import { terminalApiSupported, subscribeTerminals } from "../terminal/terminal-list";
 import { advancePanelTaskScope, createPanelTaskScope } from "./panel-task-scope";
 import { useSessionDraft } from "./use-session-draft";
@@ -129,7 +138,7 @@ import { PanelsToolbar } from "./panels-toolbar";
 import { toneDot, toneInk } from "../../lib/tone";
 import { GlyphIcon } from "../../components/ui/glyph-icon";
 import { STAT_ICONS } from "../../lib/stat-icons";
-import { INFO_ICON } from "../../components/ui/icons";
+import { BACKGROUND_TASKS_ICON, INFO_ICON } from "../../components/ui/icons";
 import { ICON_GAP, ICON_SIZE } from "../../lib/icon-scale";
 
 /** How often the background-process list refreshes while it can still change (a run may promote a command at any time; a running process can exit on its own). */
@@ -207,6 +216,12 @@ interface HeaderStats {
   /** Server-reported "some usage had no pricing" flag riding the shown figure (the chip's `*`). */
   costUncosted: boolean;
   elapsedNode: ReactNode;
+  /**
+   * The elapsed time's API / tool breakdown, already parenthesised, or null when neither
+   * component has anything to report yet (a conversation that has not run shows the bare
+   * time rather than a row of zeroes).
+   */
+  elapsedSplit: string | null;
 }
 
 /**
@@ -232,7 +247,25 @@ function headerStats(model: StreamModel, cost: CostStatDisplay): HeaderStats {
         taskStartLocalMs={model.taskStartLocalMs}
       />
     ),
+    elapsedSplit: elapsedSplitText(stats),
   };
+}
+
+/**
+ * The parenthesised API / tool breakdown of the elapsed time, or null when both components are
+ * still zero. A component that is genuinely zero beside a non-zero one still prints: "no tool
+ * time" is worth reading. Unlike the total beside it this does not tick — it advances as each
+ * Request and tool closes, so mid-turn it trails the running total, and the two components can
+ * also overlap each other. Both are why it is rendered as two measurements, not as a split of
+ * the total (see sessionElapsedBreakdown).
+ */
+function elapsedSplitText(stats: TaskStatsTracker): string | null {
+  const { apiMs, toolMs } = sessionElapsedBreakdown(stats);
+  if (apiMs <= 0 && toolMs <= 0) return null;
+  return `${S.chat.statParenOpen}${S.chat.statElapsedSplit(
+    humanizeDuration(apiMs),
+    humanizeDuration(toolMs),
+  )}${S.chat.statParenClose}`;
 }
 
 /**
@@ -287,9 +320,8 @@ export function ChatPage() {
   const [infoOpen, setInfoOpen] = useState(false);
   const [modeSaving, setModeSaving] = useState(false);
   const [models, setModels] = useState<ModelsResponse | null>(null);
-  // Background processes the conversation started (details popover list + the header's
-  // running-services count), refreshed by the polling effect below; procBusy marks the
-  // row whose stop request is in flight.
+  // Background processes the conversation started (the details popover list), refreshed by
+  // the polling effect below; procBusy marks the row whose stop request is in flight.
   const [processes, setProcesses] = useState<SessionProcessInfo[]>([]);
   const [procBusy, setProcBusy] = useState<string | null>(null);
   // Session Token buckets from the last usage fetch (the popover's tokens-line breakdown):
@@ -299,9 +331,6 @@ export function ChatPage() {
     cacheWrite: number;
     output: number;
   } | null>(null);
-  // Latest trace file path (single-session GET only — list rows don't carry it), fetched
-  // when the details popover opens; null = none yet (brand-new session) or still loading.
-  const [tracePath, setTracePath] = useState<string | null>(null);
   // A mid-chat thinking-level pick staged behind the confirm dialog (issue #310): some
   // providers key their prompt PREFIX on the thinking level, so switching with history in
   // place invalidates the provider's prefix cache and the next request re-bills the whole
@@ -510,10 +539,11 @@ export function ChatPage() {
   // The thinking level pinned on THIS Session, read straight off the Session row
   // (SessionInfo.thinkingLevel, written by the picker through PATCH — see
   // applyTurnThinkingLevel): "" = never pinned, and the picker then displays the Agent
-  // config's level while sends omit thinkingLevel (auto-follow — the server/core fallback
-  // applies, so Agent-config edits keep taking effect). A pin is DURABLE: it survives a
-  // reload, shows up in a second tab, and the server applies it to every later run of this
-  // Session. It is still never written through to the Agent config (that stays draft-only).
+  // config's level (auto-follow — each model context reads the config, so Agent-config edits
+  // keep taking effect). A pin is DURABLE: it survives a reload, shows up in a second tab,
+  // and core applies it from the Session's next LLM request on (soft-limited — the picker's
+  // menu advises compacting first, since the change invalidates the model's cached
+  // context). It is still never written through to the Agent config (that stays draft-only).
   const turnThinkingLevel = selected?.thinkingLevel ?? "";
   useEffect(() => {
     if (selectedSessionId && selectedAgentId) setCurrentAgentId(selectedAgentId);
@@ -564,56 +594,132 @@ export function ChatPage() {
     };
   }, [projectId, selectedAgentId]);
 
-  // The session Agent's configured thinking level ("" = unset/loading), via the same
-  // agent-config endpoint the draft picker uses: the in-session picker DISPLAYS this while
-  // the user hasn't picked a level (auto-follow — sending still omits the level until
-  // touched, see turnThinkingLevel). Refetched when the session's Agent changes; a failed
-  // fetch leaves it unset (the picker then shows an em dash until picked).
+  // Two readouts come off the session Agent's config, via the same agent-config endpoint the
+  // draft picker uses. The configured thinking level ("" = unset/loading) is what the in-session
+  // picker DISPLAYS while the user hasn't picked a level (auto-follow — sending still omits the
+  // level until touched, see turnThinkingLevel). The configured compaction threshold is the
+  // basis the composer's context ring fills against, and the number its small-window notice is
+  // judged against. A failed fetch leaves both unset (the picker shows an em dash until picked;
+  // the ring falls back to the model window and the notice stays down).
   const [agentThinkingLevel, setAgentThinkingLevel] = useState("");
+  const [compactionLimit, setCompactionLimit] = useState<number | undefined>(undefined);
+  // Cleared on an Agent switch only. A plain refresh must not blank values that are about to
+  // come back unchanged: doing that inside the fetch effect would flash the thinking picker's
+  // em dash and drop the ring to the window basis on every refetch.
   useEffect(() => {
     setAgentThinkingLevel("");
+    setCompactionLimit(undefined);
+  }, [projectId, selectedAgentId]);
+  // Re-read on focus as well as on an Agent switch: the threshold is edited on another page, so
+  // the value this composer holds can go stale under it. Routing to the settings page and back
+  // remounts this page and refetches anyway; the focus listener covers the other tab editing the
+  // same Agent. (`models` has no such refresh — a model entry is not edited mid-conversation the
+  // way a threshold is, and it already listens for its own change event.)
+  const [agentConfigTick, setAgentConfigTick] = useState(0);
+  useEffect(() => {
+    const onFocus = () => setAgentConfigTick((n) => n + 1);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+  useEffect(() => {
     if (!projectId || !selectedAgentId) return;
     let cancelled = false;
     api
       .getAgentConfig(projectId, selectedAgentId)
       .then((res) => {
-        if (!cancelled) setAgentThinkingLevel(res.config.model?.thinkingLevel ?? "");
+        if (cancelled) return;
+        setAgentThinkingLevel(res.config.model?.thinkingLevel ?? "");
+        setCompactionLimit(configuredCompactionLimit(res.config.compaction?.maxContextLength));
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [projectId, selectedAgentId]);
+  }, [projectId, selectedAgentId, agentConfigTick]);
+  /**
+   * Commits the threshold the context panel's cutter proposed, then re-reads the Agent config
+   * this page holds so the ring, the cutter and the small-window notice all move together.
+   *
+   * Compaction settings are re-read by the engine at every compaction checkpoint, so this
+   * applies to the conversation on screen without waiting for a rotation — which is what the
+   * toast says. Rejecting rather than swallowing the failure is what keeps the dialog open on
+   * the value the user typed.
+   */
+  const onChangeCompactionLimit = useCallback(
+    async (maxContextLength: number): Promise<void> => {
+      if (!projectId || !selectedAgentId) return;
+      try {
+        await api.putAgentConfig(projectId, selectedAgentId, {
+          config: { compaction: { maxContextLength } },
+        });
+      } catch (e) {
+        toastError(apiErrorText(e));
+        throw e;
+      }
+      setCompactionLimit(configuredCompactionLimit(maxContextLength));
+      setAgentConfigTick((n) => n + 1);
+      toastSuccess(S.chat.contextThresholdSaved(humanizeTokens(maxContextLength)));
+    },
+    [projectId, selectedAgentId],
+  );
 
   // The Session list is paged: a deep-linked Session (old bookmark, cross-page jump) may sit
   // beyond the loaded pages. Look it up directly and insert it before the auto-select effect
   // below concludes it doesn't exist; only a failed probe releases that redirect.
-  const [probeFailedId, setProbeFailedId] = useState<string | null>(null);
+  const probeKey = projectId && routeSessionId ? sessionProbeKey(projectId, routeSessionId) : null;
+  const [probeFailedKey, setProbeFailedKey] = useState<string | null>(null);
+  /**
+   * The route names a Session we cannot answer for YET: not in the loaded pages, and the
+   * direct lookup that settles it has not failed. Ordinary with a paged list — a deep link,
+   * a Session just created, a row beyond the first page. Shared by the probe effect, the
+   * auto-select effect and the render, so the three cannot disagree about what "pending"
+   * means — their disagreeing is what once painted "no Sessions yet" over a conversation
+   * that was about to appear.
+   */
+  const routeSessionPending = !!routeSessionId && selected === null && probeFailedKey !== probeKey;
   useEffect(() => {
-    if (draft || !routeSessionId || sessionsLoading) return;
-    if (sessions.some((s) => s.sessionId === routeSessionId)) return;
+    if (draft || !projectId || !routeSessionId || !probeKey || sessionsLoading) return;
+    // Settled (row loaded, or the lookup already failed): nothing to probe — and a failed
+    // key must not be re-probed just because the list's identity churned.
+    if (!routeSessionPending) return;
     // We deleted this Session ourselves: the row is gone from the list on purpose, so the
     // lookup below could only 404 (and the server would record that as an error). Deleting
     // the conversation you are looking at is the normal way to discard a Session fork, so
     // this path runs on every such delete. Treat it as an already-failed probe, which
     // releases the redirect effect below to move on to another conversation.
     if (isSessionDeleted(routeSessionId)) {
-      setProbeFailedId(routeSessionId);
+      setProbeFailedKey(probeKey);
       return;
     }
     let cancelled = false;
     api.getSession(routeSessionId).then(
       (res) => {
-        if (!cancelled) addSession(res.session);
+        if (cancelled) return;
+        const session = sessionForProject(res.session, projectId);
+        if (session) addSession(session);
+        else setProbeFailedKey(probeKey);
       },
       () => {
-        if (!cancelled) setProbeFailedId(routeSessionId);
+        if (!cancelled) setProbeFailedKey(probeKey);
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [draft, routeSessionId, sessionsLoading, sessions, addSession, isSessionDeleted]);
+    // `selected` rather than `sessions`: while the routed row stays unloaded, list churn
+    // (status flips, new pages) keeps it null and leaves the in-flight lookup alone —
+    // depending on the array identity cancelled and re-issued it on every user event.
+  }, [
+    draft,
+    projectId,
+    routeSessionId,
+    probeKey,
+    sessionsLoading,
+    routeSessionPending,
+    selected,
+    addSession,
+    isSessionDeleted,
+  ]);
 
   // Auto-select the most recent conversation when the route doesn't select one (newest loaded
   // active/schedule Session — archived rows are hidden by choice and subagent Sessions belong
@@ -621,12 +727,12 @@ export function ChatPage() {
   // (instead of auto-creating one).
   useEffect(() => {
     if (sessionsLoading || draft) return;
-    if (routeSessionId && sessions.some((s) => s.sessionId === routeSessionId)) return;
+    if (selected !== null) return;
     // A routed id missing from the paged list isn't gone until the direct lookup fails.
-    if (routeSessionId && probeFailedId !== routeSessionId) return;
+    if (routeSessionPending) return;
     const last = latestConversation(sessions);
     navigate(last ? `/chat/${last.sessionId}` : `/chat/${DRAFT_SESSION_ID}`, { replace: true });
-  }, [sessionsLoading, draft, routeSessionId, probeFailedId, sessions, navigate]);
+  }, [sessionsLoading, draft, selected, routeSessionPending, sessions, navigate]);
 
   // Sync task_state to the sidebar list badge.
   //
@@ -655,6 +761,11 @@ export function ChatPage() {
     id: selectedSessionId,
     state: "idle",
   });
+  /**
+   * Settled-turn counter handed to the dock panels that read what the Session produced — the
+   * Files browser and the Trace panel; every bump means "re-read".
+   */
+  const [settledTurnSignal, setSettledTurnSignal] = useState(0);
   useEffect(() => {
     const prev = prevTaskRef.current;
     const sameSession = prev.id === selectedSessionId;
@@ -666,8 +777,29 @@ export function ChatPage() {
     if (prev.state !== "idle" && stream.taskState === "idle") {
       void reloadSessions();
       void reloadAgents();
+      // The turn that just ended is when the Agent's file writes landed: the Files panel's
+      // listing and whatever it has open are stale from this moment on (see the browser's
+      // reloadSignal), and so are the Trace panel's file list and the file it is showing —
+      // the turn appended its own record to it. Same edge, same guard — a phantom "idle"
+      // from a detaching stream never reaches here.
+      setSettledTurnSignal((n) => n + 1);
+      // The turn may equally have created a scheduled task, switched one off, or consumed a
+      // one-off — so the schedule directory is re-read on this same edge, the way the Files
+      // and Trace panels re-read theirs. One store refresh serves both surfaces: the store
+      // notifies its subscribers, so the dock's schedules panel and the sidebar row's alarm
+      // clock come from the same list and cannot disagree.
+      if (projectId !== null && selectedAgentId !== null) {
+        noteScheduleEvent(projectId, selectedAgentId);
+      }
     }
-  }, [stream.taskState, selectedSessionId, reloadSessions, reloadAgents]);
+  }, [
+    stream.taskState,
+    selectedSessionId,
+    selectedAgentId,
+    projectId,
+    reloadSessions,
+    reloadAgents,
+  ]);
 
   // Looking at a settled Session is what marks it read (session-seen.ts): stamped on open, and
   // again when a run finishes under the user's eyes, so the sidebar row left behind is not
@@ -689,7 +821,7 @@ export function ChatPage() {
   // Session switch: resets the usage-fetch marker, the file-card existence cache, any
   // thinking-level switch staged behind its dialog (per-session UI state — a compaction
   // that self-heals to a new session id routes through here too and drops the held pick),
-  // and the popover's per-session data (process list / token buckets / trace path),
+  // and the popover's per-session data (process list / token buckets),
   // avoiding stale data from the previous Session (the panel jump commands reset in their
   // own effect above, and the cost hold re-keys itself inside advanceCostStat). The thinking level itself needs no reset — it is read off the
   // selected Session row, so it changes with the session by construction.
@@ -699,7 +831,6 @@ export function ChatPage() {
     statCacheRef.current = new Map();
     setProcesses([]);
     setUsageBuckets(null);
-    setTracePath(null);
   }, [routeSessionId]);
 
   // Batched existence check for file summaries: cache stable positive results and share in-flight
@@ -791,6 +922,10 @@ export function ChatPage() {
   const runningProcessCount = processes.filter((p) => p.running).length;
   const processesCanChange =
     stream.taskState !== "idle" || runningProcessCount > 0 || (infoOpen && processes.length > 0);
+  // The row's own count moves the moment the server sees a process promoted or gone (the
+  // user channel's session_background), so a change there re-reads the list at once instead
+  // of a poll interval later — the popover stays in step with the header's count.
+  const backgroundProcessCount = selected?.backgroundTasks?.processes ?? 0;
   useEffect(() => {
     if (!selectedSessionId) return;
     let cancelled = false;
@@ -813,7 +948,7 @@ export function ChatPage() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [selectedSessionId, stream.taskState, processesCanChange]);
+  }, [selectedSessionId, stream.taskState, processesCanChange, backgroundProcessCount]);
 
   /**
    * Shared body of the per-row process actions (Stop / Remove): one request at a time
@@ -867,23 +1002,6 @@ export function ChatPage() {
     (processId: string) => runProcessAction(processId, api.removeSessionProcess, [404, 409]),
     [runProcessAction],
   );
-
-  // Trace file path for the popover's trace row: the single-session GET is the only
-  // surface carrying it, so fetch lazily on open (and once per session — the path only
-  // ever moves forward when a new trace file starts, which a reopen picks up).
-  useEffect(() => {
-    if (!infoOpen || !selectedSessionId) return;
-    let cancelled = false;
-    api
-      .getSession(selectedSessionId)
-      .then((res) => {
-        if (!cancelled) setTracePath(res.session.tracePath ?? null);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [infoOpen, selectedSessionId]);
 
   // Model config (context window + credential guide): fetched once per Project.
   //
@@ -963,15 +1081,11 @@ export function ChatPage() {
     async (input: TaskInputPart[], goal: { budget: number } | null): Promise<boolean> => {
       if (!selected) return false;
       try {
-        // An explicitly picked per-turn thinking level rides on each task; "" (untouched)
-        // sends nothing — the server/core falls back to the Agent config, so config edits
-        // keep taking effect mid-session until the user pins a level.
+        // No thinking level rides a task: the level belongs to the model context (pinned on
+        // the Session through PATCH, see applyTurnThinkingLevel).
         const res = await api.postTask(selected.sessionId, {
           input,
           ...(goal ? { goal } : {}),
-          ...(turnThinkingLevel
-            ? { thinkingLevel: turnThinkingLevel as TaskCreateRequest["thinkingLevel"] }
-            : {}),
         });
         discardSessionDraft();
         await syncHealedSessionId(selected.sessionId, res.sessionId);
@@ -1099,13 +1213,7 @@ export function ChatPage() {
     async (input: TaskInputPart[]): Promise<boolean> => {
       if (!selected) return false;
       try {
-        const res = await api.postTask(selected.sessionId, {
-          input,
-          queueIfBusy: true,
-          ...(turnThinkingLevel
-            ? { thinkingLevel: turnThinkingLevel as TaskCreateRequest["thinkingLevel"] }
-            : {}),
-        });
+        const res = await api.postTask(selected.sessionId, { input, queueIfBusy: true });
         discardSessionDraft();
         await syncHealedSessionId(selected.sessionId, res.sessionId);
         return true;
@@ -1150,12 +1258,23 @@ export function ChatPage() {
     [selected, discardSessionDraft],
   );
 
+  /**
+   * The scheduled-tasks panel's exit: the composed prompt lands in this conversation's composer
+   * and stops there. Nothing is posted — pressing Send stays the user's move, and the composer
+   * then routes it the way it routes anything typed (a steering message while a Task runs, a
+   * task otherwise), so this path needs no delivery rules of its own.
+   */
+  const composerRef = useRef<ComposerControl | null>(null);
+  const prefillComposer = useCallback((text: string) => {
+    // An empty pin list: a schedule prompt names no Skills, so the composer's own selection stands.
+    composerRef.current?.fillPrompt(text, []);
+  }, []);
+
   // Pins a picked level on the Session so it outlives this tab: PATCH, then swap the
-  // returned row into the session store (the picker reads it back from there). Modeled on
+  // returned row into the session store (the picker reads it back from there); it applies
+  // from the next LLM request (the picker's menu advises compacting first). Modeled on
   // onChangeApprovalMode — a failed write surfaces as a toast and leaves the level as it
-  // was, rather than showing a level the server does not have. Declared above the recall
-  // callbacks because one of them lists it as a dependency, which is evaluated during
-  // render rather than when the callback runs.
+  // was, rather than showing a level the server does not have.
   const applyTurnThinkingLevel = useCallback(
     (level: string) => {
       if (!selected) return;
@@ -1172,9 +1291,10 @@ export function ChatPage() {
   );
 
   // Recall a queued message back into the composer (#287): the DELETE returns the original
-  // content (text / images / files) and the input area restores it as the draft. A 409
-  // not_pending (steering already delivered, follow-up already started) surfaces as a toast;
-  // the queued hint retires on its own via the re-broadcast task_state.
+  // content (text / images / files) and the input area restores it as the draft. A 409 —
+  // not_pending (steering already delivered) or follow_up_started (the follow-up already
+  // became a task) — surfaces as a toast, each with its own sentence; the queued hint
+  // retires on its own via the re-broadcast task_state.
   const onRecallSteering = useCallback(
     async (steerId: string) => {
       if (!selected) return null;
@@ -1192,18 +1312,16 @@ export function ChatPage() {
     async (followUpId: string) => {
       if (!selected) return null;
       try {
-        const res = await api.recallFollowUp(selected.sessionId, followUpId);
-        // The follow-up was queued with a per-turn thinking level: restore it with the draft,
-        // so an unedited resend goes out exactly as it was queued. The level now lives on the
-        // Session (#310), so restoring it pins it there rather than in local state.
-        if (res.thinkingLevel) applyTurnThinkingLevel(res.thinkingLevel);
-        return res;
+        // A queued follow-up carries no thinking level of its own: the level lives on the
+        // Session and applies per model context, so a resend goes out at whatever the Session
+        // is pinned to.
+        return await api.recallFollowUp(selected.sessionId, followUpId);
       } catch (e) {
         toastError(apiErrorText(e));
         return null;
       }
     },
-    [selected, applyTurnThinkingLevel],
+    [selected],
   );
 
   const onApprove = useCallback(
@@ -1348,9 +1466,6 @@ export function ChatPage() {
   }, [user, projectId, navigate]);
 
   // Auth-dead notice primary CTA: the Models page is where the credential is actually fixed.
-  const openModels = useCallback(() => {
-    navigate("/models");
-  }, [navigate]);
 
   const onFork = useCallback(
     async (target: ForkTarget): Promise<void> => {
@@ -1455,11 +1570,19 @@ export function ChatPage() {
   // view arrives as a bottom view). They render on the draft page too — the arrangement is
   // the user's workbench, and a terminal opened while drafting must be visible — with the
   // session-bound panels showing a placeholder until the first send creates the Session.
-  // useDockMount keeps a closing dock mounted through its collapse transition and skips
-  // the animation for instant changes (scope switches, cross-dock moves).
+  // useDockMount keeps a closing dock mounted through its collapse transition and then
+  // holds it at zero size on closedDockView, so hiding a dock costs none of what its panels
+  // hold; it skips the animation for instant changes (scope switches, cross-dock moves).
+  // Narrow: the merged view is a bottom view, and the closed one goes to the same mount.
   const views = dockViews();
-  const rightMount = useDockMount(views.find((view) => view.position === "right") ?? null);
-  const bottomMount = useDockMount(views.find((view) => view.position === "bottom") ?? null);
+  const rightMount = useDockMount(
+    views.find((view) => view.position === "right") ?? null,
+    closedDockView("right"),
+  );
+  const bottomMount = useDockMount(
+    views.find((view) => view.position === "bottom") ?? null,
+    closedDockView("bottom"),
+  );
   const terminalSupported = terminalApiSupported();
 
   /**
@@ -1468,7 +1591,14 @@ export function ChatPage() {
    * its own handled-once request guard is what the conversation-switch e2e covers.
    */
   const renderPanel = (kind: PanelKind, active: boolean): ReactNode => {
-    if (!selected) return <EmptyState title={panelLabel(kind)} description={S.dock.draftEmpty} />;
+    if (!selected)
+      return (
+        <EmptyState
+          title={panelLabel(kind)}
+          // The schedules tab says what the first message unlocks; the other tabs share one line.
+          description={kind === "schedules" ? S.schedule.panelDraftEmpty : S.dock.draftEmpty}
+        />
+      );
     switch (kind) {
       case "agents":
         return (
@@ -1483,11 +1613,22 @@ export function ChatPage() {
             ctx={ctx}
             focusRequest={subagentFocus}
             taskScope={subagentTaskScope}
+            subagents={stream.subagents}
+            models={models?.models ?? []}
+            approvalMode={selected.approvalMode}
+            onChangeApprovalMode={onChangeApprovalMode}
+            modeSaving={modeSaving}
+            parentThinkingLevel={sessionThinkingLevel(turnThinkingLevel, agentThinkingLevel)}
           />
         );
       case "workspace":
         return (
-          <WorkspaceBrowser session={selected} openRequest={fileOpenRequest} active={active} />
+          <WorkspaceBrowser
+            session={selected}
+            openRequest={fileOpenRequest}
+            active={active}
+            reloadSignal={settledTurnSignal}
+          />
         );
       case "memory":
         return (
@@ -1504,7 +1645,27 @@ export function ChatPage() {
           />
         );
       case "trace":
-        return <TracePanel key={selected.sessionId} session={selected} active={active} />;
+        return (
+          <TracePanel
+            key={selected.sessionId}
+            session={selected}
+            active={active}
+            reloadSignal={settledTurnSignal}
+          />
+        );
+      case "messaging":
+        return (
+          <MessagingPanel key={selected.sessionId} sessionId={selected.sessionId} active={active} />
+        );
+      case "schedules":
+        return (
+          <SchedulePanel
+            key={selected.sessionId}
+            session={selected}
+            active={active}
+            onPrefillComposer={prefillComposer}
+          />
+        );
     }
   };
 
@@ -1566,34 +1727,21 @@ export function ChatPage() {
   const emptyChat =
     selected !== null && !stream.loading && !stream.error && stream.model.items.length === 0;
 
-  // Auth-dead gate (recoverable): an auth failure is on record AND the Project's credentials
-  // have not been updated since — only the model reference is fixed at creation, credentials
-  // come from the current Project config, so a key update (Models page) unlocks the session
-  // (live via the credentials_updated event; across reloads via this time comparison against
-  // the models response's updatedAt).
-  const credsUpdatedMs = models?.updatedAt !== undefined ? Date.parse(models.updatedAt) : NaN;
-  const modelAuthDead = isModelAuthDead(
-    stream.lastAuthFailureMs,
-    Number.isFinite(credsUpdatedMs) ? credsUpdatedMs : null,
-  );
-
   // Input area in session state: Agent / Workspace / Model are already locked by the Session
   // (the model selector isn't rendered; models feeds the locked model's read-only display and
   // the /model switch picker) — approval mode and the per-turn thinking level stay editable;
   // /model forks the conversation onto another model.
   const input = selected && (
     <ChatInput
+      controlRef={composerRef}
       status={stream.taskState}
-      modelAuthDead={modelAuthDead}
-      onOpenModels={openModels}
-      onRetryModelAuth={stream.dismissModelAuthDead}
-      onNewSession={newChat}
       onSend={onSend}
       onSteer={onSteer}
       // Count of steering messages already visible in the stream: the input area keeps its
       // "queued" indicator up until this count increases (i.e. the steering message arrived).
       steeringDeliveredCount={stream.model.items.filter((i) => i.kind === "user_steering").length}
       pendingSteering={stream.pendingSteering}
+      returnedSteering={stream.returnedSteering}
       onRecallSteering={onRecallSteering}
       onQueueFollowUp={onQueueFollowUp}
       queuedFollowUps={stream.queuedFollowUps}
@@ -1611,8 +1759,12 @@ export function ChatPage() {
       // Guarded: a mid-chat change stages behind the prefix-cache confirm dialog (issue #310).
       onChangeTurnThinkingLevel={onPickTurnThinkingLevel}
       {...(contextWindow !== undefined ? { contextWindow } : {})}
+      {...(compactionLimit !== undefined ? { compactionLimit } : {})}
+      onChangeCompactionLimit={onChangeCompactionLimit}
+      onOpenAgentSettings={() => navigate(`/agents/${selected.agentId}?tab=runtime`)}
       contextNow={stream.model.stats.contextNow}
       contextStale={stream.model.stats.contextStale}
+      sessionId={selected.sessionId}
       vision={vision}
       approvalMode={selected.approvalMode}
       onChangeApprovalMode={onChangeApprovalMode}
@@ -1647,6 +1799,8 @@ export function ChatPage() {
    */
   const headerActivity =
     selected === null ? null : sessionActivity(stream.taskState, selected.hasTrace, false);
+  /** Background tasks the conversation still owns — the same live count the sidebar row's mark carries. */
+  const backgroundCount = selected === null ? 0 : sessionBackgroundTasks(selected);
 
   return (
     // data-dock-host: the docks' edge bands, drop preview and the bottom dock's height
@@ -1734,17 +1888,21 @@ export function ChatPage() {
                   <StatChip
                     icon={STAT_ICONS.elapsed}
                     value={hs.elapsedNode}
-                    label={S.chat.statElapsed}
+                    label={`${S.chat.statElapsed}${hs.elapsedSplit ?? ""}`}
                   />
-                  {/* Right of the time, only while the conversation has live background
-                      processes: their count, in the live-status green. */}
-                  {runningProcessCount > 0 && (
+                  {/* Right of the time, only while the conversation still owns background
+                      work — command processes past their yield window, background subagents
+                      mid-round: their count, in the live-status green, the same figure and
+                      glyph as the session row's mark and read live off the row. Bare ink like
+                      the chips beside it, not a tinted pill: this is one more reading in the
+                      stat row, not a badge that should out-weigh them. */}
+                  {backgroundCount > 0 && (
                     <span
-                      title={S.chat.runningServices(runningProcessCount)}
+                      title={S.chat.backgroundTasks(backgroundCount)}
                       className={`flex shrink-0 items-center ${ICON_GAP.tight} font-mono text-xs ${toneInk.busy}`}
                     >
-                      <GlyphIcon d={STAT_ICONS.services} />
-                      {runningProcessCount}
+                      <GlyphIcon d={BACKGROUND_TASKS_ICON} />
+                      {backgroundCount}
                     </span>
                   )}
                 </span>
@@ -1821,6 +1979,7 @@ export function ChatPage() {
                   )}
                   <li>
                     {S.chat.statElapsed} {hs.elapsedNode}
+                    {hs.elapsedSplit}
                   </li>
                 </ul>
               </div>
@@ -1907,49 +2066,6 @@ export function ChatPage() {
                   </ul>
                 </div>
               )}
-              {/* Trace file, same section anatomy as the rows above (label + mono value):
-                  the value is the file NAME on a single line (#312 — the full path wrapped
-                  over several lines; it now lives in the tooltip and the copy button, which
-                  copies the FULL path). The name itself is the click target and
-                  SPA-navigates to the Trace page deep-linked to the owning Agent AND this
-                  Session (?agentId= focuses/expands the Agent group, ?sessionId=
-                  auto-selects — a Session beyond the first loaded page resolves via the
-                  Trace page's full-fetch fallback). Hidden until a trace exists (a
-                  brand-new session has no file to open); only reachable for a real
-                  Session — this whole header renders behind the `selected` guard, so a
-                  draft never shows it. */}
-              {tracePath !== null && (
-                <div>
-                  <p className="text-xs font-medium text-gray-500 dark:text-gray-400">
-                    {S.chat.traceFile}
-                  </p>
-                  <div className="flex items-center gap-1.5">
-                    {/* Wrapper (not flex-1 on the button itself) keeps the click target no
-                        wider than the name while the copy button still sits at the row's
-                        right edge, mirroring the Session id row. */}
-                    <div className="min-w-0 flex-1">
-                      <button
-                        type="button"
-                        title={tracePath}
-                        onClick={() => {
-                          setInfoOpen(false);
-                          navigate(
-                            `/traces?agentId=${encodeURIComponent(selected.agentId)}&sessionId=${encodeURIComponent(selected.sessionId)}`,
-                          );
-                        }}
-                        className="max-w-full truncate text-left font-mono text-xs leading-5 text-gray-600 underline decoration-gray-300 underline-offset-2 transition-colors duration-150 hover:text-gray-900 dark:text-gray-300 dark:decoration-gray-600 dark:hover:text-gray-100"
-                      >
-                        {pathFileName(tracePath)}
-                      </button>
-                    </div>
-                    <CopyButton
-                      text={tracePath}
-                      label={S.chat.copyTracePath}
-                      className={ROW_COPY_CLASS}
-                    />
-                  </div>
-                </div>
-              )}
             </div>
           </Dropdown>
         </div>
@@ -2007,7 +2123,10 @@ export function ChatPage() {
                   // ChatInput always mounts in the same JSX slot, so it isn't unmounted and
                   // recreated when the first message arrives (preserving draft/focus).
                   <>
-                    <div className="min-h-0 flex-1">
+                    {/* `relative`: the floating dock launcher below anchors to this body —
+                        the region between the toolbar and the composer — so clamping to
+                        it keeps the launcher off both. */}
+                    <div className="relative min-h-0 flex-1">
                       {emptyChat ? (
                         <div className="flex h-full items-center justify-center px-4">
                           <p className="text-lg font-medium text-gray-400 dark:text-gray-500">
@@ -2045,6 +2164,9 @@ export function ChatPage() {
                           }
                         />
                       )}
+                      {/* The right dock's floating launcher: rides this body's right edge
+                          while that dock is hidden, and opens its panels in one click. */}
+                      <DockLauncher agentsPending={anySubagentPending} />
                     </div>
                     <div className="shrink-0 border-t border-gray-200 bg-white px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 md:pb-3 dark:border-gray-800 dark:bg-gray-950">
                       <div className="mx-auto max-w-3xl">
@@ -2058,7 +2180,7 @@ export function ChatPage() {
                     </div>
                   </>
                 )
-              ) : sessionsLoading ? (
+              ) : sessionsLoading || routeSessionPending ? (
                 <div className="space-y-3 p-6">
                   <Skeleton className="h-5 w-1/2" />
                 </div>

@@ -3,6 +3,42 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-09-13/14 — rebased onto upstream v0.2.11 (unreleased; tui-v0.3.1 candidate)
+
+- Upstream v0.2.10 was a landmark release (hooks, goal mode as a plugin, machines,
+  per-rotation context assembly, DeepSeek V4.1 Flash as the default `deepseek-flash`);
+  v0.2.11 repacked it. Ported by wholesale tree copy from the GitHub tarball (git
+  transport is blocked on this network; api.github.com is not) plus a mirror sweep
+  removing the 84 files upstream deleted, then the TUI overlay re-applied by hand:
+  `index.ts` (2 lines), `render.ts` (hideThinking/quietTaskStats), `i18n.ts` (the tui
+  block ×3 + the two `thinkingCurrent*` strings). Two i18n merge traps cost a
+  typecheck round-trip each: upstream's `thinkingCurrent: (level) =>` is a MULTILINE
+  statement (insert after its template-comma line, not the arrow line), and PowerShell
+  `Set-Content -Encoding UTF8` writes a BOM that breaks pnpm's JSON parse.
+- Found by the PTY e2e and fixed: any Enter mid-run was posted to /steer verbatim, so
+  `/lang`, `/help`, `/exit` typed while a task ran were fed to the model as steering
+  text. The submit path now keeps those four as commands mid-run (/exit quits — the
+  task keeps running server-side and stays resumable); everything else still steers.
+- Verification: workspace typecheck green; CLI suite 31 files / 436 tests green.
+  Upstream tests assert English `t.*` strings, so on this zh-CN machine they need
+  `PENGUIN_LANG=en` — an environment quirk, not a regression (43/43 with the var set).
+- Deployment lessons: `~/.penguin/lib` needs BOTH new dist and reinstalled node_modules
+  (the bundle imports `@prismshadow/penguin-server/machine-status` at runtime; an old
+  server package fails with ERR_PACKAGE_PATH_NOT_EXPORTED), and `pnpm -r build` must
+  run in topological order first so the injected workspace dists typecheck resolves
+  against are fresh.
+
+## 2026-08-28/29 — ported to upstream v0.2.8 server transport (tui-v0.3.0)
+
+- Upstream v0.2.8 replaced the CLI's direct core-SDK calls with a server transport
+  (`ServerClient` + SSE `SessionStream` + `POST /tasks` + `watchTask`). The TUI engine
+  was rewritten in five phases (setup, pickers via REST, runTurn, steering via
+  POST /steer, abort via POST /abort); the UI layer was untouched. v0.2.9 landed as a
+  minimal direct sync (pricing label renames + token humanization).
+- Model/agent/skills data now comes from the server REST API; `/model` persists via
+  `PUT /api/projects/:p/models/default`; `finish()` needs `process.exit(0)` because the
+  server client's keep-alive sockets hold the event loop after the UI is gone.
+
 ## 2026-08-23 — tui-v0.2.1: input soft-wrap, quiet transcript
 
 - User reports: long input lines were clipped instead of wrapping, and the transcript

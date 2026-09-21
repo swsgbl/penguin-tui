@@ -12,7 +12,7 @@
  * One window over the embedded server: fork penguin-server as a utilityProcess on the
  * shared data root (PENGUIN_HOME or ~/.penguin/data), learn its port (last launch's when
  * still free, so origin-scoped localStorage preferences survive restarts), and load
- * `http://localhost:<port>/api/auth/desktop-login?token=…` — the one-shot token lands
+ * `http://localhost:<port>/api/auth/claim?token=…` — the one-shot token lands
  * the window signed in as admin. The window is a plain browser environment (no preload,
  * no node integration); every capability flows through the server's HTTP API.
  *
@@ -27,14 +27,17 @@
  * `DESKTOP-SMOKE-RESULT {json}` line (+ screenshot when PENGUIN_DESKTOP_SMOKE_SHOT is
  * set) and quit through the regular quit path, exercising the graceful server stop.
  */
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, shell } from "electron";
 import { resolveRoot } from "@prismshadow/penguin-core";
 import { liveServerLock } from "@prismshadow/penguin-server/lock";
 import { appIdentity, desktopDataRoot } from "./app-identity.js";
+import { embeddedCliEntry } from "./launcher.js";
+import { webDistEntry, webDistFor } from "./web-dist.js";
 import { resolveWindowIcon } from "./app-icon.js";
-import { installCliCommand, maybeOfferCliInstall, currentCliInstallKind } from "./cli-install.js";
+import { installCliCommand, ensureCliCommand, currentCliInstallKind } from "./cli-install.js";
 import { applyLoginShellEnv } from "./login-shell-env.js";
 import { installAppMenu } from "./menu.js";
 import { startEmbeddedServer, stopEmbeddedServer } from "./server-process.js";
@@ -164,10 +167,29 @@ function wireUpdaterRelay(child: EmbeddedServer["child"]): void {
   child.postMessage(updaterStatusMessage(getUpdaterStatus()));
 }
 
-/** Starts (or restarts) the embedded server and points the window at desktop-login. */
+/** Starts (or restarts) the embedded server and points the window at the claim link. */
 async function startServerAndWindow(dataRoot: string): Promise<void> {
+  const webDist = webDistFor({
+    isPackaged: app.isPackaged,
+    appPath: app.getAppPath(),
+    env: process.env,
+  });
+  // Checked here, not left to the server: a server with nothing to serve still starts,
+  // and the window would open on a 404 with no line in the log naming the directory.
+  if (webDist !== null && !fs.existsSync(webDistEntry(webDist))) {
+    throw new Error(
+      `The Web App is missing: ${webDistEntry(webDist)} does not exist. ` +
+        `This build was packed without the web assets, or PENGUIN_WEB_DIST points elsewhere.`,
+    );
+  }
   const started = await startEmbeddedServer({
     dataRoot,
+    webDist,
+    cliEntry: embeddedCliEntry({
+      isPackaged: app.isPackaged,
+      appPath: app.getAppPath(),
+      env: process.env,
+    }),
     portFile: path.join(app.getPath("userData"), "server-port"),
     preferredPortFile: path.join(app.getPath("userData"), "preferred-port"),
     log: (chunk) => process.stdout.write(`[server] ${chunk}`),
@@ -285,9 +307,10 @@ if (!app.requestSingleInstanceLock()) {
       });
       initUpdater(() => win);
       await boot();
-      // First launch only: offer the 'penguin' command once; the menu entry remains.
-      // Skipped in smoke mode — a modal dialog would hang the automated run.
-      if (process.env.PENGUIN_DESKTOP_SMOKE !== "1") await maybeOfferCliInstall(win);
+      // Install or repair the bundled 'penguin' command. Runs every launch: that is what
+      // carries it across an update and repairs a link a moved app left dangling. Skipped
+      // in smoke mode — the macOS administrator prompt would hang the automated run.
+      if (process.env.PENGUIN_DESKTOP_SMOKE !== "1") await ensureCliCommand();
     })().catch((err) => fatal(`${app.name} failed to start.`, err)),
   );
 }

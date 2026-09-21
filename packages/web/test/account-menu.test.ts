@@ -16,7 +16,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { offersChangePassword } from "../src/lib/account-menu";
+import { offersChangePassword, omitsOldPassword } from "../src/lib/account-menu";
 
 describe("offersChangePassword", () => {
   it("hides it in the desktop shell's own window — no login form, seed password never shown", () => {
@@ -37,6 +37,18 @@ describe("offersChangePassword", () => {
     // The shared data root makes this reachable, and there the server requires the old
     // password like any other session — so the control is live and must stay visible.
     expect(offersChangePassword({ desktopMode: false, sessionVia: "desktop" })).toBe(true);
+  });
+});
+
+describe("omitsOldPassword", () => {
+  it("omits the current-password field for desktop and first-login sessions only", () => {
+    // For both, the account's current password was hashed and discarded unseen — demanding
+    // it would dead-end the flow: a first-login claimer would face a field nobody on earth
+    // can fill. A password session must still prove the current password, mirroring
+    // routes/me.ts.
+    expect(omitsOldPassword("desktop")).toBe(true);
+    expect(omitsOldPassword("setup")).toBe(true);
+    expect(omitsOldPassword("password")).toBe(false);
   });
 
   it("is hidden in exactly one of the four states", () => {
@@ -89,7 +101,7 @@ describe("the sidebar user menu", () => {
     // with the admin ones.
     expect(source).toContain("setSettingsOpen(true)");
     expect(source).not.toContain("offersChangePassword");
-    expect(source).not.toContain("S.settings.showCliSessions");
+    expect(source).not.toContain("S.settings.language");
     expect(source).not.toContain("S.settings.theme");
     expect(source).not.toContain('go("/settings")');
     expect(source).not.toContain('go("/admin/users")');
@@ -103,16 +115,16 @@ describe("the sidebar user menu", () => {
     expect(source).not.toContain("ChangePasswordDialog");
   });
 
-  it("keeps both update rows outside the settings dialog, in one slot under its entry", () => {
-    // Updating is deliberately not a settings page: the menu carries the check itself, and
-    // the two rows are mutually exclusive by their own gates (a desktop-mode server never
-    // offers the server check; a browser session against one gets neither).
-    expect(source).toContain("<ServerUpdateRow");
-    expect(source).toContain("<DesktopUpdateRow");
-    expect(source).toContain("<UpdateDialog");
-    // The row's install/announce dialogs hang off the Sidebar, which outlives the menu the
-    // click closes — mounting them in the rows would unmount them on that same click.
-    expect(source).toContain("setUpdateDialogOpen(true)");
-    expect(source).toContain("setClientInstallOpen(true)");
+  it("keeps the one update row outside the settings dialog, opening the modal the layout mounts", () => {
+    // Updating is deliberately not a settings page: the menu carries the entry itself. One
+    // row serves both backends (the server release, the shell's own updater in the desktop
+    // window) and hides itself where the session can update nothing; every click opens the
+    // update modal, which is mounted by the app layout — not here, where the menu closing on
+    // that same click would unmount it, and not on the draft page whose badge opens it too.
+    expect(source).toContain("<UpdateRow");
+    expect(source).toContain("openUpdateModal()");
+    expect(source).not.toContain("<UpdateModal");
+    expect(source).not.toContain("ServerUpdateRow");
+    expect(source).not.toContain("DesktopUpdateRow");
   });
 });

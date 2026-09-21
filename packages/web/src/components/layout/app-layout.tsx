@@ -9,28 +9,35 @@ import { NavLink, Outlet, useMatch, useNavigate } from "react-router";
 import * as api from "../../api/endpoints";
 import { S } from "../../lib/strings";
 import { latestConversation } from "../../lib/session-grouping";
-import { useVersionInfo } from "../../lib/use-version-info";
+import { navNoteFor, useUpdateBadges } from "../../lib/use-update-badges";
 import { useAuth } from "../../state/auth";
 import { useProject } from "../../state/project";
 import { useSessions } from "../../state/sessions";
 import { useCompletionNotifications } from "../../state/use-completion-notifications";
 import { Drawer } from "../ui/drawer";
 import { GlyphIcon } from "../ui/glyph-icon";
+import { UpdateDot } from "../ui/update-dot";
 import { CloseIcon, NAV_ICONS } from "../ui/icons";
 import { NEW_CHAT_ICON, Sidebar } from "./sidebar";
 import { DRAFT_SESSION_ID } from "../../features/chat/chat-page";
 import { parkActiveDraft } from "../../features/chat/draft-sessions";
 import { ChangePasswordDialog } from "../account/change-password-dialog";
+import { UpdateModal } from "../account/update-modal";
 import { TerminalDockRuntime } from "../../features/terminal/terminal-view-pool";
 import { setDockScope } from "../../features/dock/dock-state";
 import { toneStrip } from "../../lib/tone";
 
-/** "Last conversation" glyph (chat lines + resume arrow), used only by the rail. */
-const LAST_CHAT_ICON = "M8 10h8M8 14h5M21 12a9 9 0 1 1-4.2-7.6L21 4v5h-5";
+/**
+ * "Last conversation" glyph, used only by the rail: lucide's history mark — a clock read
+ * backwards. Deliberately not the bare clock the session list's "most recent" sort option
+ * wears (group-list.tsx): that one means "ordered by time", this one means "the conversation
+ * you were last in", and the returning arrow is what says so.
+ */
+const HISTORY_ICON = "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M12 7v5l4 2";
 
-/** Shared look of rail entries (icon buttons and NavLinks alike): solid gray fill when active, gray hover otherwise. */
+/** Shared look of rail entries (icon buttons and NavLinks alike): solid gray fill when active, gray hover otherwise. `relative` so an entry can anchor an update badge on its corner (no z-index, so it still creates no stacking context). */
 const railItemClass = (active: boolean) =>
-  `flex h-8 w-8 items-center justify-center rounded-md transition-colors duration-150 ${
+  `relative flex h-8 w-8 items-center justify-center rounded-md transition-colors duration-150 ${
     active
       ? "bg-gray-200/70 text-gray-900 dark:bg-gray-800 dark:text-gray-100"
       : "text-gray-500 hover:bg-gray-200/70 hover:text-gray-800 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-200"
@@ -48,13 +55,12 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
   const { agents, currentProject, setCurrentAgentId } = useProject();
   const { sessions, loading } = useSessions();
   /**
-   * Passive (active=false): never triggers a fetch — the rail mirrors whatever the lazy
-   * check has already learned (the pinned sidebar's dropdown or the draft page started it),
-   * matching the pinned sidebar's avatar dot. Cache pushes keep it live while mounted.
+   * Passive: the layout above owns the one fetch per session, so the rail only reads the
+   * shared caches — and gets pushed a result that lands while it is mounted. The avatar
+   * mirrors the pinned sidebar's software dot (the user menu behind it holds the update row);
+   * every other badge here rides on a page entry, which is where its trail continues.
    */
-  const { update } = useVersionInfo(false);
-  /** Same "named release only" gate as the pinned sidebar's update row (see sidebar.tsx). */
-  const newVersion = update?.updateAvailable === true ? (update.latestVersion ?? null) : null;
+  const badges = useUpdateBadges();
   const activeSessionId = useMatch("/chat/:sessionId")?.params.sessionId ?? null;
   /** On some conversation (any non-draft /chat/:id): the "you are here" state of the last-conversation entry. */
   const onConversation = activeSessionId !== null && activeSessionId !== DRAFT_SESSION_ID;
@@ -78,11 +84,11 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
   };
 
   /** Page entries (rail positions 3-7): same routes, same labels as the pinned nav.
-      Traces is not among them: the Trace panel lives in the chat toolbar's panel switcher
-      now, and the /traces browsing page stays reachable through its deep links. */
+      Traces is not among them: reading a Trace happens in the chat toolbar's panel
+      switcher, which is the only place it happens. */
   const pages: ReadonlyArray<{ to: string; label: string; icon: string }> = [
     { to: "/agents", label: S.nav.agents, icon: NAV_ICONS.agents },
-    { to: "/skills", label: S.nav.skills, icon: NAV_ICONS.skills },
+    { to: "/plugins", label: S.nav.plugins, icon: NAV_ICONS.plugins },
     { to: "/models", label: S.nav.models, icon: NAV_ICONS.models },
     { to: "/usage", label: S.nav.usage, icon: NAV_ICONS.usage },
     { to: "/benchmark", label: S.nav.benchmark, icon: NAV_ICONS.benchmark },
@@ -105,9 +111,11 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
           growing the document. Scrollbar hidden — at 48px wide it would cost a third of the
           rail's width. */}
       <nav className="no-scrollbar mt-1 flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto">
-        {/* 1. Last conversation: lit on any non-draft conversation. Dimmed/disabled (tooltip kept) only
-            once the list has settled with no non-archived Session — while it is still loading the
-            entry keeps its normal look (no flash) and a click is a graceful no-op. */}
+        {/* 1. Last conversation: a history mark (a clock read backwards) — the entry goes BACK to
+            where the user was, which the returning arrow says and a bare clock face does not.
+            Lit on any non-draft conversation. Dimmed/disabled (tooltip kept) only once the list
+            has settled with no non-archived Session — while it is still loading the entry keeps
+            its normal look (no flash) and a click is a graceful no-op. */}
         <button
           type="button"
           title={S.nav.lastConversation}
@@ -120,7 +128,7 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
               : "flex h-8 w-8 cursor-not-allowed items-center justify-center rounded-md text-gray-300 dark:text-gray-700"
           }
         >
-          <GlyphIcon d={LAST_CHAT_ICON} size={18} />
+          <GlyphIcon d={HISTORY_ICON} size={18} />
         </button>
         {/* 2. New chat: shows the same gray active fill while on the draft page (pinned-sidebar convention). */}
         <button
@@ -133,41 +141,43 @@ function CollapsedRail({ onExpand }: { onExpand: () => void }) {
           <GlyphIcon d={NEW_CHAT_ICON} size={18} />
         </button>
         {/* 3-8. Page entries */}
-        {pages.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            title={item.label}
-            aria-label={item.label}
-            className={({ isActive }) => railItemClass(isActive)}
-          >
-            <GlyphIcon d={item.icon} size={18} />
-          </NavLink>
-        ))}
+        {pages.map((item) => {
+          /* Four entries sit on a badge trail — Agents (an outdated kernel), Skills, Models and
+             the Cost Center. The dot itself is decorative: the tooltip and the accessible name
+             say what is waiting, and this rail's icons have no visible label, so they carry
+             both the entry's name and that sentence. */
+          const note = navNoteFor(badges, item.to);
+          return (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              title={note !== null ? `${item.label} · ${note}` : item.label}
+              aria-label={note !== null ? `${item.label} · ${note}` : item.label}
+              className={({ isActive }) => railItemClass(isActive)}
+            >
+              <GlyphIcon d={item.icon} size={18} />
+              {note !== null && <UpdateDot />}
+            </NavLink>
+          );
+        })}
       </nav>
       <button
         type="button"
         title={[user?.userId ?? "", S.nav.expandSidebar]
-          .concat(newVersion !== null ? [S.update.newVersion(newVersion)] : [])
+          .concat(badges.softwareNote !== null ? [badges.softwareNote] : [])
           .join(" · ")}
         aria-label={
-          newVersion !== null
-            ? `${user?.userId ?? ""} · ${S.update.newVersion(newVersion)}`
+          badges.softwareNote !== null
+            ? `${user?.userId ?? ""} · ${badges.softwareNote}`
             : (user?.userId ?? S.auth.admin)
         }
         onClick={onExpand}
         className="relative mt-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-900 text-xs font-bold text-white dark:bg-gray-200 dark:text-gray-900"
       >
         {(user?.userId ?? "?").slice(0, 1).toUpperCase()}
-        {/* Update reminder dot, mirroring the pinned sidebar's avatar (same look, same
-            border trick against the rail background); the title/aria-label above name the
-            release, since the rail has no update row of its own. */}
-        {newVersion !== null && (
-          <span
-            aria-hidden
-            className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-gray-50 bg-[var(--accent-bg)] dark:border-gray-900"
-          />
-        )}
+        {/* Update reminder, mirroring the pinned sidebar's avatar: expanding the rail is the
+            only way to the update row, so the title/aria-label above name what is waiting. */}
+        {badges.software !== null && <UpdateDot />}
       </button>
     </div>
   );
@@ -188,6 +198,10 @@ export function AppLayout() {
   // Desktop shell only (gated inside): system notification when a task finishes while
   // the window is unfocused.
   useCompletionNotifications();
+  // The single eager owner of the update checks (use-update-badges.ts): one request per
+  // browser session, so a dot can be there on a fresh load instead of waiting for someone to
+  // open the sidebar menu. Every other anchor reads the same caches passively.
+  const badges = useUpdateBadges(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   // Initial-password banner dismissal: server-persisted per user (ui_prefs). null = prefs not
@@ -247,11 +261,18 @@ export function AppLayout() {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile: top thin bar (hamburger + brand) */}
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-gray-200 bg-white px-2 md:hidden dark:border-gray-800 dark:bg-gray-950">
+          {/* The outermost menu on a phone: it carries a dot for EITHER trail, so its wording
+              is the combined one — naming one of two updates would point at the wrong trail.
+              Both trails continue inside the drawer's sidebar (the Agents entry, the user
+              row's update entry). */}
           <button
             type="button"
-            aria-label={S.chat.sessionList}
+            aria-label={
+              badges.note !== null ? `${S.chat.sessionList} · ${badges.note}` : S.chat.sessionList
+            }
+            {...(badges.note !== null ? { title: badges.note } : {})}
             onClick={() => setDrawerOpen(true)}
-            className="flex h-9 w-9 items-center justify-center rounded-md text-gray-500 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-800 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+            className="relative flex h-9 w-9 items-center justify-center rounded-md text-gray-500 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-800 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-200"
           >
             <svg
               width="18"
@@ -265,6 +286,7 @@ export function AppLayout() {
             >
               <path d="M4 6h16M4 12h16M4 18h16" />
             </svg>
+            {badges.any && <UpdateDot />}
           </button>
           <span className="text-sm font-semibold">{S.appName}</span>
         </header>
@@ -312,6 +334,9 @@ export function AppLayout() {
         <TerminalDockRuntime />
       </div>
 
+      {/* The software-update modal, opened from the sidebar's update row and the draft
+          page's version badge alike; mounted here so it outlives both. */}
+      <UpdateModal />
       <ChangePasswordDialog
         open={changePasswordOpen}
         onClose={() => setChangePasswordOpen(false)}

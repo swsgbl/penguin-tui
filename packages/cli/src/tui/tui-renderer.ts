@@ -14,7 +14,11 @@
  *   reasoning text never enters the transcript — the status line's "thinking…" state
  *   (`isThinking`) speaks for it instead.
  */
-import { isEventMessage, isModelMessage, type OmniMessage } from "@prismshadow/penguin-core";
+import {
+  isEventMessage,
+  isModelMessage,
+  type OmniMessage,
+} from "@prismshadow/penguin-core";
 import { StreamRenderer, type RenderOptions } from "../render.js";
 import type { Messages } from "../i18n.js";
 import type { TranscriptBuffer } from "./transcript.js";
@@ -22,7 +26,11 @@ import type { TranscriptBuffer } from "./transcript.js";
 export class TuiRenderer extends StreamRenderer {
   private thinking = false;
 
-  constructor(transcript: TranscriptBuffer, t: Messages, opts: RenderOptions = {}) {
+  constructor(
+    transcript: TranscriptBuffer,
+    t: Messages,
+    opts: RenderOptions = {},
+  ) {
     super(transcript.writable, t, {
       collapseToolOutput: opts.collapseToolOutput ?? true,
       quietTaskStats: true,

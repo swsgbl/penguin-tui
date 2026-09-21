@@ -23,6 +23,8 @@ import type {
   ThinkingLevelName,
   ToolDefinitionConfig,
 } from "@prismshadow/penguin-core/interfaces";
+// Build/harness identity is not an interface contract — it ships from the barrel (core's version-info.ts).
+import type { HarnessInfo, VersionReport } from "@prismshadow/penguin-core";
 
 // ---------------------------------------------------------------------------
 // General
@@ -65,6 +67,20 @@ export interface AuthResponse {
   user: UserInfo;
 }
 
+/**
+ * GET /api/install — the identity of the data root this server is serving (install-id.ts),
+ * read by the web app before it mounts so state persisted against a DIFFERENT root can be
+ * swept. Public, like the login route it sits next to.
+ */
+export interface InstallResponse {
+  /**
+   * Opaque per-data-root id, or null when the server could not establish one (an
+   * unreadable or unwritable root). Null means "unknown", and a client must change
+   * nothing on it — never treat it as a new install.
+   */
+  installId: string | null;
+}
+
 export interface MeResponse {
   user: UserInfo;
   /**
@@ -80,17 +96,19 @@ export interface MeResponse {
   /**
    * Whether this server runs in desktop mode (spawned by the desktop shell with
    * PENGUIN_DESKTOP_TOKEN). The web app then hides the logout entry, the
-   * initial-password banner and the self-update entry, and omits the old-password
-   * field when changing the password.
+   * initial-password banner and the self-update entry.
    */
   desktopMode: boolean;
   /**
-   * How THIS session was established. Distinct from desktopMode: a browser signed into a
-   * desktop-mode server holds a "password" session and must still provide the old
-   * password when changing it — only "desktop" sessions (opened by the shell's one-shot
-   * token) may omit it.
+   * How THIS session was established — distinct from desktopMode, which describes the
+   * server: a browser signed into a desktop-mode server holds a "password" session.
+   * "desktop" is the shell's own window (one-shot token); "setup" was claimed through the
+   * first-login link on a server whose admin password has never been set. Both may set a
+   * password without the old one (it is random and was never shown); only "desktop" opens
+   * desktop-only routes. "token" marks a request authenticated by the local API token's
+   * Bearer header (the CLI and agent-driven calls) — no stored session at all.
    */
-  sessionVia: "password" | "desktop";
+  sessionVia: "password" | "desktop" | "setup" | "token";
   /**
    * The upload limits currently in force, so the composer can refuse an oversize pick before
    * reading it and can name the real number in the message. They are admin-settable and ride
@@ -127,7 +145,7 @@ export interface UploadLimits {
 }
 
 export interface PasswordChangeRequest {
-  /** Omitted only by desktop-established sessions (desktop mode); required otherwise. */
+  /** Omitted only by a "desktop" or "setup" session (see {@link MeResponse.sessionVia}); required otherwise. */
   oldPassword?: string;
   /** At least 8 characters. */
   newPassword: string;
@@ -250,14 +268,16 @@ export interface UiPrefs {
   lastProjectId?: string;
   /** Whether the "no API key configured" guide has already been shown: once ever (on first visit to the chat page). */
   credentialGuideSeen?: boolean;
-  /**
-   * Also list CLI-created Sessions in the sidebar (`cli=1` on the sessions list). Default
-   * off: the list then serves web rows straight from the DB, with no Trace-directory
-   * scanning (#139).
-   */
-  showCliSessions?: boolean;
   /** The initial-password notice banner (app layout) was permanently dismissed by the user. */
   initialPasswordBannerDismissed?: boolean;
+  /**
+   * "I have dealt with this" markers for the dismissible to-do badges, per Project id and then
+   * per trail (`skills` / `models` / `errors`). Each value is the SIGNATURE of what was waved
+   * away rather than a hidden flag, so anything new raises the dot again (web's
+   * `lib/todo-badges.ts`). Replaced whole on every write, like `draftShortcuts`: the merge is
+   * shallow, so this whole map is one field.
+   */
+  todoDismissed?: Record<string, Record<string, string>>;
   /**
    * The draft screen's user-defined shortcuts, in display order. Replaced whole on every write
    * (the merge is shallow, so the array is one field like any other) and bounded on write by
@@ -411,7 +431,7 @@ export interface ModelInfo {
 export interface ModelsResponse {
   /** Paired reference to the default Model. */
   defaultModel?: ModelRefDto;
-  /** Vision model used as a proxy reader for read_image (describes images when the session model has vision=false). */
+  /** Vision model used as a proxy reader for read_file (describes images when the session model has vision=false). */
   visionModel?: ModelRefDto;
   /**
    * When the Project's model/credential config last changed (ISO; the config file's mtime,
@@ -459,7 +479,7 @@ export interface ModelUpdateEntry {
 export interface ModelsUpdateRequest {
   /** Must be included in models (matched by paired reference). */
   defaultModel?: ModelRefDto;
-  /** Vision model used as a proxy reader for read_image: must be included in models and not annotated vision=false; omitted keeps the existing value. */
+  /** Vision model used as a proxy reader for read_file: must be included in models and not annotated vision=false; omitted keeps the existing value. */
   visionModel?: ModelRefDto;
   models: ModelUpdateEntry[];
 }
@@ -642,6 +662,72 @@ export interface DefaultModelResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Provider key-minting flows (/api/projects/:p/model-oauth, owner)
+// ---------------------------------------------------------------------------
+
+/**
+ * How the authorization code travels back. `callback` sends the browser to a harness URL
+ * the provider redirects to; `manual` asks the provider for a one-time code the user copies
+ * back by hand, for the case where that redirect cannot reach the harness.
+ */
+export type ModelOAuthMode = "callback" | "manual";
+
+/**
+ * POST /api/projects/:p/model-oauth/start (owner): opens a flow for one provider group.
+ * The group must declare an authorization flow in the built-in catalog — the endpoints it
+ * uses come from there, never from this request.
+ */
+export interface ModelOAuthStartRequest {
+  /** Provider group id (must be a catalog group that publishes a key-minting flow). */
+  provider: string;
+  /** Defaults to `callback`. */
+  mode?: ModelOAuthMode;
+}
+
+/** The opaque flow handle plus the page to send the user to. No secret of the flow's is included. */
+export interface ModelOAuthStartResponse {
+  flowId: string;
+  authorizeUrl: string;
+}
+
+/** Why a flow failed, as a code the frontend phrases; never carries a code, a verifier or a key. */
+export type ModelOAuthErrorCode =
+  "invalid_request" | "code_rejected" | "upstream_failed" | "unreachable" | "apply_failed";
+
+/**
+ * GET /api/projects/:p/model-oauth/:flowId (owner): where a flow stands. Unknown, expired,
+ * and other users' flows are all 404 alike.
+ */
+export interface ModelOAuthStatusResponse {
+  status: "pending" | "done" | "error";
+  /** The provider group the flow mints a key for. */
+  provider: string;
+  /**
+   * How many models the minted key was written to — set on the `done` answer, the way
+   * {@link ModelOAuthCodeResponse} sets it on a redemption. The dialog reports this number, so
+   * it has to be the server's own: the caller's model table can outlive a rejected save and
+   * would otherwise name a count the server never wrote.
+   */
+  applied?: number;
+  error?: ModelOAuthErrorCode;
+}
+
+/**
+ * POST /api/projects/:p/model-oauth/:flowId/code (owner): redeems a code the user pasted,
+ * the manual counterpart of the redirect callback. A flow is single-use either way.
+ */
+export interface ModelOAuthCodeRequest {
+  code: string;
+}
+
+/** Redemption outcome; `applied` counts the models the minted key was written to. */
+export interface ModelOAuthCodeResponse {
+  ok: boolean;
+  applied?: number;
+  error?: ModelOAuthErrorCode;
+}
+
+// ---------------------------------------------------------------------------
 // New-chat defaults (the `[default_chat]` block of .project_config.toml)
 // ---------------------------------------------------------------------------
 
@@ -735,6 +821,14 @@ export interface VaultUpdateRequest {
 // Agent and its config (system_config.yaml + AGENTS.md)
 // ---------------------------------------------------------------------------
 
+/** One installed plugin (a skill or a hook package) the library carries a higher version of (see {@link AgentSummary.pluginUpdates}). */
+export interface PluginUpdateRef {
+  /** Plugin name — what `POST …/plugins` reinstalls to bring the Agent up to date. */
+  name: string;
+  /** The LIBRARY's version (`YYYY.MM.DD.N`), i.e. what installing again would bring, not what is on disk. */
+  version: string;
+}
+
 export interface AgentSummary {
   agentId: string;
   name?: string;
@@ -760,6 +854,17 @@ export interface AgentSummary {
   scheduleCount: number;
   /** Installed Skill count (number of agent_state/skills/<name>/ directories with a SKILL.md). */
   skillCount: number;
+  /** Installed hook-package count (number of agent_state/hooks/<name>/ directories with a hooks.json). */
+  hookCount: number;
+  /**
+   * Installed plugins the built-in library has moved past — a skill or a hook package whose
+   * on-disk version is behind the library plugin that ships it — each with the library version
+   * on offer: the plugin-library update gate, riding along on the Agent list so a badge over
+   * that page costs no request of its own. Empty when nothing is behind. Skills the library
+   * does not carry (installed from a zip or a picked directory) are never listed: there is no
+   * library version for them to be behind.
+   */
+  pluginUpdates: PluginUpdateRef[];
   /** Memory count (topic files summed over the scope directories under agent_state/memory/, independent of the memory switch). */
   memoryCount: number;
 }
@@ -774,6 +879,29 @@ export interface AgentCreateRequest {
   /** Display name; defaults to agentId. */
   name?: string;
   description?: string;
+  /**
+   * Library plugin names installed into the new Agent, seeding it at creation — each plugin's
+   * skills and hook package. Every name must exist in the library (404 `unknown_plugin`
+   * otherwise, before anything is created); omitted or empty leaves the Agent with nothing
+   * installed, which is what a plain Agent gets by default.
+   */
+  plugins?: string[];
+  /**
+   * Skills imported from a directory on disk instead of the library. `skillsDirectory` is the
+   * absolute path the user picked and `directorySkills` are the names to install from it, read
+   * back from `.agents/skills` / `.claude/skills` at creation time. Both are required together,
+   * and every name must still be there (404 `unknown_skill` otherwise, before anything is
+   * created) — the client sends names, never Skill content.
+   */
+  skillsDirectory?: string;
+  directorySkills?: string[];
+  /**
+   * Base64 of an exported Agent State snapshot package (`.tar.gz`): the new Agent is
+   * initialized from the package instead of the default template. Mutually exclusive with
+   * seeding (`plugins` / `skillsDirectory`) — the package carries its own skills and hooks.
+   * Explicit `name` / `description` override the package's values; absent ones keep them.
+   */
+  dataBase64?: string;
 }
 
 export interface AgentCreateResponse {
@@ -840,6 +968,17 @@ export interface AgentSchedulesConfigDto {
   templateHasPlaceholder: boolean;
 }
 
+/**
+ * Hook config, edited on the Hooks tab. One Agent-level switch and no prompt: hook packages
+ * are scripts run at the loop's hook points, not text injected into the context. `enabled`
+ * reports the effective value (a config with no `hooks` section reads as enabled, matching
+ * core).
+ */
+export interface AgentHooksConfigDto {
+  /** Whether a Session created from now on runs the installed hook packages (they stay installed either way). */
+  enabled: boolean;
+}
+
 /** Structured view of system_config.yaml (for the edit form). */
 export interface AgentConfigDto {
   name?: string;
@@ -860,6 +999,7 @@ export interface AgentConfigDto {
   vault: AgentVaultConfigDto;
   skills: AgentSkillsConfigDto;
   schedules: AgentSchedulesConfigDto;
+  hooks: AgentHooksConfigDto;
   toolsBuiltin: ToolDefinitionConfig[];
   mcpServers: MCPServerConfig[];
 }
@@ -876,13 +1016,13 @@ export interface AgentConfigResponse {
 
 /**
  * POST …/config/kernel-update result: the smart merge's outcome (core's applyKernelUpdate).
- * Paths are dotted config leaves (`system_prompt`, `memory.prompt`, `tools.builtin.<name>`…)
- * in defaults-traversal order; the client maps them to display names.
+ * The entries are Agent settings **tabs** (`prompt`, `runtime`, `tools`, `skills`, `memory`,
+ * `vault`, `schedules`) in the settings page's tab order; the client maps them to tab labels.
  */
 export interface AgentKernelUpdateResponse {
-  /** Leaves advanced to the new default (previously missing, or an untouched old default). */
+  /** Tabs advanced to the current defaults (previously absent, or an untouched old default). */
   advanced: string[];
-  /** Leaves kept because the stored value matches no recorded defaults generation (user customizations, kept conservatively). */
+  /** Tabs kept whole because they match no recorded default (customized, kept conservatively). */
   kept: string[];
   /** The kernel stamp written (the current defaults generation). */
   kernelVersion: string;
@@ -914,6 +1054,8 @@ export interface AgentConfigUpdateRequest {
     vault?: { enabled?: boolean; prompt?: string };
     skills?: { enabled?: boolean; prompt?: string };
     schedules?: { enabled?: boolean; prompt?: string };
+    /** The Agent-level hook switch; it has no prompt half. */
+    hooks?: { enabled?: boolean };
     toolsBuiltin?: ToolDefinitionConfig[];
     mcpServers?: MCPServerConfig[];
   };
@@ -1058,10 +1200,12 @@ export interface SessionInfo {
   approvalMode: ApprovalMode;
   /**
    * Thinking level pinned for this Session (set via PATCH; the Web App's in-chat picker).
-   * Unset = never pinned: runs that carry no level of their own fall back to the Agent
-   * config's `model.thinking_level`, so config edits keep taking effect. Once pinned it
-   * survives reloads and applies to every later run of this Session, and an Agent-config
-   * change no longer moves it.
+   * Unset = never pinned: each model context the Session opens reads the Agent config's
+   * `model.thinking_level`, so config edits keep taking effect. Once pinned it survives
+   * reloads and applies from the Session's very next LLM request — the thinking level is
+   * the soft-limited runtime parameter, changeable mid-context at the cost of the
+   * provider's cached context (the picker advises compacting first) — and every later
+   * context opens at it; an Agent-config change no longer moves it.
    */
   thinkingLevel?: ThinkingLevelName;
   /** Short title auto-generated by the model after the first turn; unset until generated (frontend shows "New Chat"). */
@@ -1102,6 +1246,26 @@ export interface SessionInfo {
    * history itself when it needs it.
    */
   tracePath?: string;
+  /** Present when the Session has an ENABLED messaging binding: its channel (the sidebar row's per-channel indicator). */
+  messagingChannel?: MessagingChannel;
+  /**
+   * Background work the Session's loaded runtime still owns: command sessions running past
+   * their yield window (`exec_command` promotions and `run_in_background` launches) and
+   * background subagent sessions mid-round. Read from the runtime's in-memory registries —
+   * no Trace is consulted — and present only while at least one count is non-zero, so a
+   * Session that is not loaded (a resumed entry starts with empty registries) and one with
+   * nothing running both omit it. Changes are pushed as `session_background` on the user
+   * channel; list rows and the single-session GET carry the same field.
+   */
+  backgroundTasks?: SessionBackgroundTasks;
+}
+
+/** The background-task counts of one Session (see SessionInfo.backgroundTasks). */
+export interface SessionBackgroundTasks {
+  /** Background command sessions whose process is still running. */
+  processes: number;
+  /** Background subagent sessions (promoted to a `subagent_id`) currently mid-round. */
+  subagents: number;
 }
 
 /**
@@ -1125,6 +1289,13 @@ export interface SessionsResponse {
    * content that lives in other Workspaces.
    */
   workspaceCounts?: Record<string, SessionCategoryCounts>;
+  /**
+   * Present with `counts`: each Workspace path's newest Session (any category), as its
+   * `createdAt`. With `workspaceCounts` this is what lets the sidebar list every Workspace
+   * that holds Sessions and place the groups by recency before — or without — loading any
+   * of their rows.
+   */
+  workspaceLatest?: Record<string, string>;
 }
 
 /** Server directory browsing (advanced new-Workspace picker): starts from the home directory by default, can navigate up to the root. */
@@ -1142,6 +1313,19 @@ export interface DirListResponse {
   entries: DirEntryInfo[];
 }
 
+/** One Skill found in a picked directory: metadata plus which of the two layouts it came from. */
+export interface DirectorySkillItem extends SkillMetadataItem {
+  /** `.agents/skills` or `.claude/skills` — shown so the origin of an offered Skill is visible. */
+  source: string;
+}
+
+export interface DirectorySkillsResponse {
+  /** Absolute path that was scanned (realpath). */
+  path: string;
+  /** Installable Skills found under the directory's Skill layouts; empty when it carries none. */
+  skills: DirectorySkillItem[];
+}
+
 export interface SessionCreateRequest {
   /** Upstream id of the session's model; always sent together with provider. Omit both for the Project's default Model. */
   modelId?: string;
@@ -1155,6 +1339,12 @@ export interface SessionCreateRequest {
   workspace?: string;
   /** Defaults to allow-all. */
   approvalMode?: ApprovalMode;
+  /**
+   * Creating-client hint stored on the Session row: "cli" when the CLI creates the
+   * Session through the API; defaults to "web". Informational provenance only — lists
+   * serve every row regardless of client.
+   */
+  client?: "web" | "cli";
 }
 
 export interface SessionCreateResponse {
@@ -1189,9 +1379,10 @@ export interface SessionPatchRequest {
   approvalMode?: ApprovalMode;
   /**
    * Pin this Session's thinking level (`none | low | medium | high | xhigh | max`, anything else
-   * is a 400). It applies to every later run of the Session that doesn't carry its own
-   * level, and replaces the Agent-config fallback for this Session. There is no unpin:
-   * the picker only offers concrete levels.
+   * is a 400). It replaces the Agent-config fallback for this Session and applies from the
+   * very next LLM request — soft-limited: a mid-context change is allowed, at the cost of
+   * the provider's cached context, which is why the picker advises compacting first. There
+   * is no unpin: the picker only offers concrete levels.
    */
   thinkingLevel?: ThinkingLevelName;
   /** Archive / unarchive (default list hides archived). */
@@ -1257,6 +1448,14 @@ export interface MessagesPageInfo {
   prior: {
     subagentTokens: number;
     elapsedMs: number;
+    /**
+     * Model-API time and tool wall time accrued before this window, the breakdown of
+     * `elapsedMs` the chat header shows under it. Seeded together with their total: seeding
+     * one alone would put a full elapsed time beside components covering only the window.
+     * The two may overlap and do not partition `elapsedMs` (see `TraceTaskStats.toolMs`).
+     */
+    apiMs: number;
+    toolMs: number;
     sessionTokens: number;
     contextTokens: number;
   };
@@ -1313,14 +1512,6 @@ export type TaskInputPart =
 export interface TaskCreateRequest {
   input: TaskInputPart[];
   /**
-   * Thinking level for this Task's LLM requests (a per-turn parameter; one of
-   * `none | low | medium | high | xhigh | max`, anything else is a 400). Omitted = falls back to
-   * the Session's pinned level (`SessionInfo.thinkingLevel`) and, when that is unset too,
-   * to the Agent config's `model.thinking_level`. A queued follow-up (`queueIfBusy`) keeps
-   * its level and applies it when it auto-starts.
-   */
-  thinkingLevel?: ThinkingLevelName;
-  /**
    * Queue instead of 409 when a Task/compaction is already in progress: the input is held
    * server-side and auto-starts as an ordinary next task once the session returns to idle
    * (in queue order, one at a time). The response then carries `queued: true`.
@@ -1329,13 +1520,15 @@ export interface TaskCreateRequest {
   /**
    * Present = goal mode: the input's text becomes the objective (leading `[use_skills]`
    * blocks and the like are stripped from the recorded objective; the round-1 message keeps
-   * them) and the server loops the Session until the goal reaches a terminal state.
-   * `budget` is the token budget (uncached input + output); omitted or -1 = unlimited.
+   * them) and the Session's installed `goal` hook package drives round after round until the
+   * goal reaches a terminal state. `budget` is the token budget (uncached input + output);
+   * omitted or -1 = unlimited. Requires the goal plugin installed on the Agent — 409
+   * `goal_plugin_not_installed` otherwise.
    */
   goal?: { budget?: number };
 }
 
-/** Goal-mode run state (from goal_state; the chat page's banner restores from the latest row). */
+/** Goal-mode run state, read from the Session's GOAL.json — the goal plugin's file (the chat page's banner restores from it; a live status on an idle Session reads as `aborted`). */
 export interface GoalStateView {
   objective: string;
   status: "active" | "complete" | "blocked" | "budget_limited" | "aborted";
@@ -1343,7 +1536,6 @@ export interface GoalStateView {
   budget: number;
   used: number;
   rounds: number;
-  updatedAt: string;
 }
 
 export interface GoalResponse {
@@ -1420,13 +1612,40 @@ export interface PendingFollowUpInfo {
 }
 
 /**
+ * One live subagent child of a session's runtime, carried on `task_state` events and the SSE
+ * subscribe snapshot: the child Session id (the origin hop the stream already correlates by),
+ * its background registry handle (null while it only lives inside a foreground collect
+ * window), and whether a round is currently running. Only an ACTIVE parent runtime reports
+ * children — after a server restart the in-process children are gone, and the empty list is
+ * the truth.
+ */
+export interface SubagentRuntimeInfo {
+  sessionId: string;
+  subagentId: string | null;
+  running: boolean;
+}
+
+/**
+ * Response of POST /api/sessions/:sessionId/subagents/:childSessionId/message — a user input
+ * on the child, whatever its state: `steered` = queued as a mid-run interjection, `started` =
+ * began a follow-up run on the idle child, `resumed` = the released child session was revived
+ * (resume-session semantics) and the message began its next round. The failure shapes are
+ * HTTP statuses instead: 404 when the child's session record does not exist or cannot be
+ * revived, 409 when the child cannot take the message right now.
+ */
+export interface SubagentMessageResponse {
+  outcome: "steered" | "started" | "resumed";
+}
+
+/**
  * Response of the two recall endpoints — DELETE /api/sessions/:id/steer/:steerId and
  * DELETE /api/sessions/:id/follow-ups/:followUpId: the withdrawn message's original content,
  * for the composer to restore into the input box for editing and resending (#287). File
  * attachments are read back from the Session scratchpad (then deleted from it); one that
- * disappeared meanwhile is omitted rather than failing the recall. 409 `not_pending` when
- * the entry is no longer queued — steering already delivered to the model, or a follow-up
- * already auto-started (or unknown id either way).
+ * disappeared meanwhile is omitted rather than failing the recall. 409 when the entry is no
+ * longer queued, with a code per endpoint because the reasons read differently to the user:
+ * `not_pending` — the steering message already reached the model; `follow_up_started` — the
+ * follow-up already auto-started as a task of its own (unknown ids land on the same code).
  */
 export interface RecalledMessageResponse {
   text: string;
@@ -1434,8 +1653,6 @@ export interface RecalledMessageResponse {
   images: string[];
   /** The file attachments, re-encoded as base64 data URLs (the shape the composer submits them in). */
   files: { fileName: string; dataUrl: string }[];
-  /** Follow-up recall only: the per-turn thinking level the entry was queued with, when one was. */
-  thinkingLevel?: ThinkingLevelName;
 }
 
 export interface ApprovalDecisionRequest {
@@ -1474,6 +1691,546 @@ export interface SessionProcessesResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Messaging bindings (/api/sessions/:sessionId/messaging/*)
+// ---------------------------------------------------------------------------
+
+/** Messaging channels a Session can bind to. */
+export type MessagingChannel = "feishu" | "telegram" | "qq" | "wechat";
+
+/** Event-connection runtime state of one binding (kept in memory, not persisted). */
+export type MessagingRuntimeState = "disconnected" | "connecting" | "connected" | "error";
+
+/**
+ * A failure that happened AFTER an inbound message was accepted — as opposed to a
+ * connection failure, which `MessagingRuntimeStatus.lastError` reports.
+ *
+ * The two stages fail in completely different places and lead to different actions, and
+ * from the chat they are indistinguishable (both produce silence), which is why the stage
+ * is stated rather than folded into one message.
+ */
+export interface MessagingDeliveryError {
+  /** ISO 8601 timestamp of the failure. */
+  at: string;
+  /** `inbound` — the message arrived and its Task never started; `send` — a reply never reached the chat. */
+  stage: "inbound" | "send";
+  /** The failure's own message, as the channel or the Session reported it. */
+  detail: string;
+}
+
+export interface MessagingRuntimeStatus {
+  state: MessagingRuntimeState;
+  /** Failure detail; present only in the `error` state. */
+  lastError?: string;
+  /** When the state last changed (ISO 8601); absent for a binding that never connected. */
+  changedAt?: string;
+  /**
+   * When this binding last accepted an inbound message (ISO 8601).
+   *
+   * "Connected, and nothing has arrived" is the answer to the one question a chat cannot
+   * answer for itself — whether the platform is delivering anything at all. A channel that
+   * withholds messages (Telegram's group privacy, a bot that is not a member) produces
+   * exactly that, with no error anywhere.
+   *
+   * In-process AND scoped to one connection: it starts empty on every (re)connect, and a
+   * re-enable or a credential save opens a new one. So an absent field means "nothing since
+   * this connection opened", never "nothing ever" — anything reporting it has to say which,
+   * or it sends a reader off to fix a channel that is working.
+   */
+  lastInboundAt?: string;
+  /**
+   * The most recent post-acceptance failure; absent when none has happened since this
+   * connection opened, and never cleared by a later success — an intermittent failure would
+   * otherwise be erased by the next ordinary message. `at` is what says how stale it is.
+   */
+  lastDeliveryError?: MessagingDeliveryError;
+  /**
+   * The most recent CONNECTION failure, kept after the connection recovers — unlike
+   * `lastError`, which belongs to the `error` state and is gone the moment the state leaves it.
+   *
+   * A connection that fails and recovers repeatedly (a second program polling the same bot
+   * token takes turns with this one) reads as `connected` in any snapshot taken between
+   * flaps, with nothing at all to show for the failures in between. This is what is left
+   * behind — for the life of the connection, like the two above it.
+   */
+  lastConnectionError?: { at: string; detail: string };
+}
+
+/**
+ * What a messaging binding carries whatever channel it is: the connection intent, the three
+ * delivery preferences, whether a chat is known, and the row's identity and timestamps.
+ *
+ * Split out because this is the half that grows. Three delivery preferences arrived in one
+ * release, and each would otherwise have been written into three interfaces — the credential
+ * slice is the only thing a channel genuinely differs in, and it is what stays per-channel.
+ *
+ * `channel` is NOT here: a discriminated union discriminates on a literal the member itself
+ * declares, so each interface keeps its own.
+ *
+ * A channel may RE-DECLARE a field below when it has more to say about it — QQ does, for all
+ * three preferences, because the platform's passive-reply budget and its expiring window
+ * change what setting one costs there. The re-declared type must be identical, which the
+ * compiler enforces, so the redeclaration can only add documentation and never a contract.
+ */
+export interface MessagingBindingCommon {
+  sessionId: string;
+  /** Connection INTENT (the state toggle's value); new bindings start disabled, and at most one of a Session's channels is enabled. */
+  enabled: boolean;
+  /**
+   * Send each non-blank line of a relayed assistant reply as its own message instead of one
+   * message per reply. Off by default; off is the original one-message-per-reply behaviour.
+   */
+  linePerMessage: boolean;
+  /**
+   * Relay only the LAST completed assistant message of a run, delivered when the run ends,
+   * instead of mirroring each completed message as it completes. Off by default; off is the
+   * original every-message behaviour. Independent of `linePerMessage`, which then applies to
+   * that one final message. The approval notice is not a reply and is unaffected.
+   */
+  finalReplyOnly: boolean;
+  /**
+   * Render a relayed reply's Markdown in this channel's own markup instead of sending its
+   * characters as written. ON by default. Each channel shows what it can — Telegram has no
+   * headings, lists or tables, QQ has no code or tables, Feishu has all of them, and WeChat
+   * reads Markdown itself so the render is a subtraction rather than a translation — and a
+   * rendering the channel refuses falls back to the plain source, so this can cost
+   * formatting and never a message.
+   */
+  renderMarkdown: boolean;
+  /**
+   * Whether an inbound chat is known (the bot has been messaged at least once). Replies and
+   * test messages target that chat; until it exists nothing can be sent.
+   */
+  lastChatKnown: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** The stored Feishu config, secret masked (plaintext never leaves the server). */
+export interface FeishuBindingInfo extends MessagingBindingCommon {
+  channel: "feishu";
+  appId: string;
+  /**
+   * Masked app secret (site-wide mask rule: `***`, or `first4…last4` for long values);
+   * absent when no secret is stored (never entered, or cleared) — the binding cannot be
+   * enabled until one is saved.
+   */
+  appSecretMasked?: string;
+  baseDomain: string;
+}
+
+/** The stored Telegram config, token masked (plaintext never leaves the server). */
+export interface TelegramBindingInfo extends MessagingBindingCommon {
+  channel: "telegram";
+  /** The numeric bot id (the token's half before the colon) — the channel-scoped account identity, never secret. */
+  botId: string;
+  /**
+   * Masked bot token (site-wide mask rule: `***`, or `first4…last4` for long values);
+   * absent when no token is stored (cleared) — the binding cannot be enabled until one
+   * is saved.
+   */
+  botTokenMasked?: string;
+}
+
+/**
+ * The stored QQ config, secret masked (plaintext never leaves the server).
+ *
+ * The three preference fields are re-declared unchanged: every one of them costs something
+ * different here, and the platform's reply budget is what a reader setting one needs to know.
+ */
+export interface QQBindingInfo extends MessagingBindingCommon {
+  channel: "qq";
+  /** The bot's App ID — the channel-scoped account identity, never secret. */
+  appId: string;
+  /**
+   * Masked App Secret (site-wide mask rule: `***`, or `first4…last4` for long values);
+   * absent when no secret is stored (never entered, or cleared) — the binding cannot be
+   * enabled until one is saved.
+   */
+  appSecretMasked?: string;
+  /**
+   * Send each non-blank line of a relayed assistant reply as its own message instead of one
+   * message per reply. Off by default. On QQ the split is additionally capped at the
+   * platform's passive-reply budget rather than the channel-neutral ceiling, so it yields
+   * far fewer messages here than on the other channels.
+   */
+  linePerMessage: boolean;
+  /**
+   * Relay only the LAST completed assistant message of a run, delivered when the run ends.
+   * Off by default.
+   *
+   * On QQ it cuts both ways, which is worth knowing before setting it here. It spends the
+   * least of the platform's passive-reply budget a run can spend — one message, where an
+   * every-message relay spends one per completed message. But a passive reply is accepted
+   * only for a few minutes after the inbound message that funds it, and holding the reply
+   * to the run's end spends that window on the run: a run that outlives it delivers nothing
+   * at all, where the every-message relay would have sent whatever completed inside it.
+   */
+  finalReplyOnly: boolean;
+  /**
+   * Render a relayed reply's Markdown in this channel's own markup. ON by default. QQ's own
+   * subset is the widest for prose and the narrowest for code: headings, lists, blockquotes
+   * and rules render, while inline code, fenced code and tables have no syntax at all here —
+   * a code block arrives as plain escaped lines. A rendering the platform refuses falls back
+   * to the plain source, at the cost of one more slot from the passive-reply budget.
+   */
+  renderMarkdown: boolean;
+  /**
+   * Whether an inbound QQ chat is known (the bot has been messaged at least once). Weaker
+   * than it looks on this channel: QQ accepts only replies to a recent message, so a known
+   * chat is necessary but not sufficient for anything to be deliverable right now.
+   */
+  lastChatKnown: boolean;
+}
+
+/**
+ * The stored WeChat config, token masked (plaintext never leaves the server).
+ *
+ * No preference field is re-declared. The three delivery preferences cost exactly what they
+ * cost on Feishu and Telegram here — this channel has no reply budget and no expiring reply
+ * window — and re-declaring a field to say nothing new about it would only invite the next
+ * reader to look for the difference.
+ */
+export interface WeChatBindingInfo extends MessagingBindingCommon {
+  channel: "wechat";
+  /** The bot id a scan issued — the channel-scoped account identity, never secret. */
+  botId: string;
+  /**
+   * Masked bot token (site-wide mask rule: `***`, or `first4…last4` for long values);
+   * absent when none is stored (cleared, or a scan that never completed) — the binding
+   * cannot be enabled until a scan saves one.
+   */
+  botTokenMasked?: string;
+}
+
+/** A Session's saved config for one messaging channel (`channel` is the discriminant). */
+export type MessagingBindingInfo =
+  FeishuBindingInfo | TelegramBindingInfo | QQBindingInfo | WeChatBindingInfo;
+
+/** One saved channel config with its event-connection runtime status. */
+export interface MessagingChannelState {
+  binding: MessagingBindingInfo;
+  /** Only the enabled channel's connection is ever anything but disconnected. */
+  status: MessagingRuntimeStatus;
+}
+
+/**
+ * GET …/messaging response — the channel-agnostic read the channel-aware binding editor
+ * loads: EVERY saved channel config (masked) with its runtime status. A Session may keep
+ * both channels saved; at most one of them is enabled.
+ */
+export interface MessagingBindingsResponse {
+  bindings: MessagingChannelState[];
+}
+
+/** GET / PUT …/messaging/feishu response: the Feishu config (null = not saved) plus its runtime status. */
+export interface FeishuBindingResponse {
+  binding: FeishuBindingInfo | null;
+  status: MessagingRuntimeStatus;
+}
+
+/** GET / PUT …/messaging/telegram response (the Telegram narrowing of the same envelope). */
+export interface TelegramBindingResponse {
+  binding: TelegramBindingInfo | null;
+  status: MessagingRuntimeStatus;
+}
+
+/** GET / PUT …/messaging/qq response (the QQ narrowing of the same envelope). */
+export interface QQBindingResponse {
+  binding: QQBindingInfo | null;
+  status: MessagingRuntimeStatus;
+}
+
+/** GET / PUT …/messaging/wechat response (the WeChat narrowing of the same envelope). */
+export interface WeChatBindingResponse {
+  binding: WeChatBindingInfo | null;
+  status: MessagingRuntimeStatus;
+}
+
+/**
+ * PUT …/messaging/feishu — saves credentials/config ONLY, never flipping the connection
+ * (exception: an enabled binding's connector restarts with the new credentials so stored
+ * config and live connection never diverge). The connection toggle is POST …/state.
+ */
+/**
+ * The delivery preferences any channel's PUT may set. Each is optional and each behaves the
+ * same way on every channel: an omitted field keeps the stored value, so a client that knows
+ * about one preference can save it without having to send the others back. Their meanings are
+ * on {@link MessagingBindingCommon}, and where a channel charges differently for one, on that
+ * channel's own `*BindingInfo`.
+ *
+ * The defaults a binding created without them starts from: `linePerMessage` off,
+ * `finalReplyOnly` off, `renderMarkdown` ON.
+ */
+export interface MessagingDeliveryPatch {
+  linePerMessage?: boolean;
+  finalReplyOnly?: boolean;
+  renderMarkdown?: boolean;
+}
+
+export interface FeishuBindingPutRequest extends MessagingDeliveryPatch {
+  appId: string;
+  /** Omitted or blank keeps the stored secret (the masked value never round-trips). */
+  appSecret?: string;
+  /** Defaults to https://open.feishu.cn when omitted or blank. */
+  baseDomain?: string;
+  /**
+   * Drops the STORED secret (the models-page clear idiom; a typed `appSecret` wins over
+   * it). Refused with 409 `messaging_disable_before_clear` while the binding is enabled.
+   */
+  clearAppSecret?: boolean;
+}
+
+/**
+ * PUT …/messaging/telegram — saves the credential ONLY, same contract as the Feishu PUT
+ * (an enabled binding's connector restarts with the new token; the connection toggle is
+ * POST …/state). Saving never conflicts across Sessions: the same bot may sit saved on
+ * several, and only enabling it is exclusive.
+ */
+export interface TelegramBindingPutRequest extends MessagingDeliveryPatch {
+  /** Omitted or blank keeps the stored token (the masked value never round-trips). */
+  botToken?: string;
+  /**
+   * Drops the STORED token (the models-page clear idiom; a typed `botToken` wins over
+   * it — and the row keeps its bot identity). Refused with 409
+   * `messaging_disable_before_clear` while the binding is enabled.
+   */
+  clearBotToken?: boolean;
+}
+
+/**
+ * PUT …/messaging/qq — saves the credential pair ONLY, same contract as the Feishu PUT
+ * (an enabled binding's connector restarts with the new credentials; the connection toggle
+ * is POST …/state). The App ID is the account identity, so changing it rebinds the row to
+ * a different bot and drops the remembered chat.
+ */
+export interface QQBindingPutRequest extends MessagingDeliveryPatch {
+  appId: string;
+  /** Omitted or blank keeps the stored secret (the masked value never round-trips). */
+  appSecret?: string;
+  /**
+   * Drops the STORED secret (the models-page clear idiom; a typed `appSecret` wins over
+   * it). Refused with 409 `messaging_disable_before_clear` while the binding is enabled.
+   */
+  clearAppSecret?: boolean;
+}
+
+/**
+ * PUT …/messaging/wechat — the delivery preferences ONLY.
+ *
+ * The one PUT on this router that carries no credential, because there is none to carry: a
+ * WeChat bot token exists only where a scan put it, and there is no console to copy one out
+ * of. Saving therefore presupposes a binding — a PUT before any scan answers 400
+ * `wechat_token_required` rather than creating an empty row — and the connection toggle
+ * stays POST …/state, as on every channel.
+ */
+export interface WeChatBindingPutRequest extends MessagingDeliveryPatch {
+  /**
+   * Drops the STORED token (the models-page clear idiom). Refused with 409
+   * `messaging_disable_before_clear` while the binding is enabled. The row and its bot
+   * identity stay; only a fresh scan can make it connectable again.
+   */
+  clearBotToken?: boolean;
+}
+
+/**
+ * POST …/messaging/<channel>/state — enable connects with the STORED credentials,
+ * disable terminates. Enabling is what binds the bot account to this Session, and it is
+ * mutually exclusive twice over: while another channel of the same Session is enabled it
+ * answers 409 `another_channel_enabled`, and while another SESSION has the same account
+ * enabled it answers 409 `account_enabled_elsewhere` (both say: turn that one off first).
+ * A config whose secret is missing answers its channel's 400 `*_required`.
+ */
+export interface MessagingBindingStateRequest {
+  enabled: boolean;
+}
+
+/** POST …/messaging/feishu/test — draft values; each omitted field falls back to the stored binding. */
+export interface FeishuTestRequest {
+  appId?: string;
+  appSecret?: string;
+  baseDomain?: string;
+}
+
+/** Credential-test outcome (an unreachable/rejected credential is `ok:false`, not an HTTP error). */
+export interface FeishuTestResponse {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+/** POST …/messaging/telegram/test — a draft token, falling back to the stored binding when omitted. */
+export interface TelegramTestRequest {
+  botToken?: string;
+}
+
+/** Telegram credential-test outcome: success additionally names the bot the token signs in as. */
+export interface TelegramTestResponse {
+  ok: boolean;
+  latencyMs?: number;
+  /** The bot's `@username`, when the API reports one. */
+  botUsername?: string;
+  /**
+   * True when @BotFather's **Group Privacy** is ON for this bot, which is the default. In
+   * every group where the bot is not an administrator it then receives only a command
+   * addressed to it or a reply to one of its own messages — an ordinary sentence is never
+   * delivered, so a binding that answers fine in a direct chat stays silent there. The
+   * setting is account-wide and Telegram overrides it for a group the bot administers, so
+   * this reports the setting and never the outcome in any particular group. Absent when the
+   * API did not report the setting; never inferred.
+   */
+  groupPrivacy?: boolean;
+  error?: string;
+}
+
+/** POST …/messaging/qq/test — draft values; each omitted field falls back to the stored binding. */
+export interface QQTestRequest {
+  appId?: string;
+  appSecret?: string;
+}
+
+/**
+ * QQ credential-test outcome. There is no account label: the platform's only credential
+ * call is the access-token exchange, which identifies nothing beyond the App ID that was
+ * sent to it.
+ */
+export interface QQTestResponse {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+/**
+ * POST …/messaging/qq/scan — starts a scan-to-connect flow: the server registers a bind
+ * task under a fresh AES key it keeps to itself, and answers with what the browser may
+ * know. The key is absent from this type on purpose — it decrypts the App Secret, so it
+ * never leaves the server (the same rule that keeps a stored secret from round-tripping).
+ */
+export interface QQScanStartResponse {
+  /** Opaque bind-task handle, passed back to the poll endpoint. */
+  taskId: string;
+  /** The URL to ENCODE into a QR code. It is opened by the QQ app, never fetched by the browser. */
+  qrUrl: string;
+  /** How often to poll, in milliseconds (the interval the protocol is designed around). */
+  pollMs: number;
+}
+
+/**
+ * POST …/messaging/qq/scan/poll — one step of the scan. `pending` means keep polling,
+ * `expired` means start a new task and show a new QR, and `completed` means the server has
+ * already decrypted the App Secret and SAVED the binding: `appId` names the bot that landed.
+ * Saving is all it does — enabling the connection stays the separate, exclusive act it is on
+ * every channel. A task id that is unknown, belongs to another Session, was already
+ * resolved, or is being resolved by a poll still in flight answers 404
+ * `qq_scan_task_unknown`: the task is claimed by one poll, so a client whose interval fires
+ * before the previous request came back binds once rather than once per overlapping poll.
+ */
+export interface QQScanPollResponse {
+  status: "none" | "pending" | "completed" | "expired";
+  /** The bound bot's App ID; present only on `completed`. Never the secret. */
+  appId?: string;
+  /** The saved binding, present on `completed` so the editor refreshes without a second GET. */
+  binding?: QQBindingInfo;
+}
+
+/**
+ * WeChat credential-test outcome. There is no request body and no draft to probe: this
+ * channel's credential exists only where a scan put it, so the test always probes the STORED
+ * binding. It answers 400 `wechat_token_required` when there is none.
+ *
+ * No account label, for the same reason QQ has none: the probe (`getconfig`) reports the
+ * bot's settings and names neither the bot nor the person.
+ */
+export interface WeChatTestResponse {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+/**
+ * POST …/messaging/wechat/scan — starts a scan-to-connect flow, which on this channel is the
+ * ONLY way to bind: the bot token has no console to be copied out of.
+ *
+ * The server registers a code and answers with what the browser may know. The platform's own
+ * poll handle is absent from this type on purpose — it is what collects the bot token, so it
+ * never leaves the server, and `taskId` is a handle this server mints in its place.
+ */
+export interface WeChatScanStartResponse {
+  /** Opaque scan handle, passed back to the poll, verify and cancel endpoints. */
+  taskId: string;
+  /** The URL to ENCODE into a QR code. It is opened by WeChat, never fetched by the browser. */
+  qrUrl: string;
+  /** How often to poll, in milliseconds. */
+  pollMs: number;
+}
+
+/**
+ * Where a WeChat scan stands. Richer than QQ's four states because the flow is: WeChat
+ * separates scanning from confirming, and may interpose a pairing code shown on the phone.
+ *
+ * - `pending` — the code is up and nothing has happened; keep polling.
+ * - `scanned` — scanned; the phone is showing the confirmation prompt.
+ * - `need_verify_code` — the phone is showing digits that must be sent to the verify
+ *   endpoint before the bind proceeds.
+ * - `blocked` — too many wrong pairing codes; the code is spent and a new scan is needed.
+ * - `expired` — the code lapsed before it was used; show a new one.
+ * - `already_bound` — this bot is already bound to this server, so no new credentials were
+ *   issued and nothing was saved. Not a failure: the existing binding still works.
+ * - `completed` — the server has already SAVED the binding; `botId` names the bot.
+ */
+export type WeChatScanStatus =
+  | "pending"
+  | "scanned"
+  | "need_verify_code"
+  | "blocked"
+  | "expired"
+  | "already_bound"
+  | "completed";
+
+/**
+ * POST …/messaging/wechat/scan/poll — one step of the scan.
+ *
+ * `completed` means the server has decrypted nothing and stored everything: the credentials
+ * went from the platform into storage without passing through the browser. Saving is all it
+ * does — enabling the connection stays the separate, exclusive act it is on every channel. A
+ * task id that is unknown, belongs to another Session, or was already resolved answers 404
+ * `wechat_scan_task_unknown`.
+ *
+ * Unlike QQ's poll, an overlapping request answers `pending` rather than 404: the upstream
+ * call is a LONG poll, so one of them spans several of the client's intervals, and that
+ * overlap is the normal rhythm rather than a replay.
+ */
+export interface WeChatScanPollResponse {
+  status: WeChatScanStatus;
+  /** The bound bot's id; present only on `completed`. Never the token. */
+  botId?: string;
+  /** The saved binding, present on `completed` so the editor refreshes without a second GET. */
+  binding?: WeChatBindingInfo;
+}
+
+/**
+ * POST …/messaging/wechat/scan/verify — the digits WeChat showed on the phone.
+ *
+ * They ride the NEXT poll rather than a request of their own, because the platform takes the
+ * pairing code as a parameter of the status call: this endpoint records them and answers
+ * 204. A wrong code is not reported here — the next poll asks for one again, which is how
+ * the platform reports it.
+ */
+export interface WeChatScanVerifyRequest {
+  taskId: string;
+  verifyCode: string;
+}
+
+/**
+ * POST …/messaging/<channel>/test-message — sent to the last known chat (409
+ * `feishu_no_chat` / `telegram_no_chat` / `qq_no_chat` before one exists). On QQ this can
+ * still fail with 502 afterwards: the platform accepts only replies to a message sent from
+ * QQ minutes earlier, so a known chat does not mean a deliverable one.
+ */
+export interface MessagingTestMessageResponse {
+  ok: true;
+}
+
+// ---------------------------------------------------------------------------
 // SSE server events (OmniMessage uses the default event, only server_event here)
 // ---------------------------------------------------------------------------
 
@@ -1491,8 +2248,21 @@ export type ServerEvent =
       queued?: number;
       /** Steering messages queued but not yet delivered (absent = none): lets the composer's hint and its content survive reloads. */
       pendingSteering?: PendingSteeringInfo[];
+      /**
+       * Steering the run ended without delivering (absent = none) — an interrupt while a tool
+       * was running is the ordinary way to produce one. Handed back rather than discarded: the
+       * composer recalls each by the same handle and restores it into the draft, so the typed
+       * message returns to the input box instead of being lost.
+       */
+      returnedSteering?: PendingSteeringInfo[];
       /** Queued follow-up tasks awaiting auto-start (absent = none): per-entry content + recall handle, alongside the `queued` count. */
       pendingFollowUps?: PendingFollowUpInfo[];
+      /**
+       * Live subagent children of this session's runtime (absent = none): the panel renders
+       * child running marks from this structural liveness instead of parsing tool-output
+       * text. Refreshed on every child run start/settle.
+       */
+      subagents?: SubagentRuntimeInfo[];
     }
   /** The model-generated title after the first turn has been persisted (for in-place list updates). */
   | { type: "session_title"; sessionId: string; title: string }
@@ -1522,6 +2292,14 @@ export type ServerEvent =
       lastActiveAt: string;
       hasTrace: boolean;
     }
+  /**
+   * A Session's background-task counts changed: a command promoted to the background, a
+   * process that exited or was stopped, a background subagent starting or settling a round,
+   * a released session. The counts are the row's `backgroundTasks` as they stand after the
+   * change — zeros included, so a list can clear its mark without refetching. Published to
+   * the user channels of the Project's owner and members, like `session_state`.
+   */
+  | { type: "session_background"; sessionId: string; processes: number; subagents: number }
   /** Last-Event-ID has been evicted from the buffer: the frontend should re-fetch the history endpoint before continuing to consume this connection. */
   | { type: "resync_required" }
   /**
@@ -1590,6 +2368,72 @@ export interface TraceFileInfo {
 
 export interface SessionTracesResponse {
   files: TraceFileInfo[];
+}
+
+/** One tool's share of the context: its calls plus their results. Its *definition* is counted in `toolDefs`, not here. */
+export interface ContextToolShare {
+  name: string;
+  tokens: number;
+}
+
+/**
+ * One file's share of the context: its `read_file` / `edit_file` / `write_file` calls plus their
+ * results, keyed by the file each call named.
+ */
+export interface ContextFileShare {
+  /**
+   * Workspace-relative when the file is inside the Session's Workspace; otherwise absolute, with
+   * the home directory shortened to `~`. Spellings that resolve to the same file are one row.
+   */
+  path: string;
+  tokens: number;
+  /** How many calls of each file tool named the file in this context. */
+  ops: { read: number; edit: number; write: number };
+}
+
+/**
+ * What the Session's current model context is made of — the part derived from its messages.
+ *
+ * Every token figure is an **estimate** from a character heuristic, not a tokenizer: the
+ * authoritative occupancy is the last `token_usage`'s `request.total`, which says how large the
+ * context is but not what fills it. Consumers should present these as shares of that measured
+ * occupancy rather than as counts of their own.
+ *
+ * The six parts partition the context and sum to `total`; `topTools` is a ranking inside
+ * `toolRequests + toolResults` and can sum to less than those two (a result whose call was not
+ * recorded in the same Trace shard has no tool to be attributed to). `topFiles` is the same
+ * ranking narrowed to the three file tools and keyed by the file each call named.
+ */
+export interface SessionContextParts {
+  systemPrompt: number;
+  toolDefs: number;
+  userMessages: number;
+  assistantMessages: number;
+  toolRequests: number;
+  toolResults: number;
+  /** Sum of the six parts. */
+  total: number;
+  /** Tools ranked by the context their traffic occupies, descending; at most five. */
+  topTools: ContextToolShare[];
+  /** Files ranked by the context their file-tool traffic occupies, descending; at most five. */
+  topFiles: ContextFileShare[];
+  /**
+   * A completed compaction closed the context these figures describe, and the next one has not
+   * been written yet: the composition is of what was compacted away, not of what the model now
+   * carries. The same state in which the chat page's context ring shows `—`.
+   */
+  contextClosed: boolean;
+}
+
+/** `GET /api/sessions/:id/context`: the message-derived composition plus where compaction will fire. */
+export interface SessionContextResponse extends SessionContextParts {
+  /**
+   * Occupancy (tokens) at which this Session's next Request triggers context compaction: the
+   * Agent's configured `compaction.max_context_length`, capped by what the model's context window
+   * leaves room for. Null when compaction is disabled, when the Agent's config could not be read,
+   * or when the derived threshold is not below the window — nothing to mark inside the gauge.
+   */
+  compactionThreshold: number | null;
 }
 
 export interface TraceEventsResponse {
@@ -1689,12 +2533,37 @@ export interface TraceTaskStats {
    */
   tokens: { cacheRead: number; cacheWrite: number; output: number };
   /**
+   * This turn's cost in USD: each Request's three buckets at the Project's current rates for
+   * the file's model, at the tier that Request's own timestamp fell in — the rule and the
+   * price lookup the cost center applies to the usage row the same `token_usage` produced,
+   * so this figure, the toolbar's and the cost center's agree on what a request cost. Present
+   * on every turn of a priced file (a turn with no Request reads 0); absent when the model has
+   * no pricing or the file's head names no provider, and then absent from the response's
+   * total as well.
+   */
+  cost?: number;
+  /**
    * Total LLM generation duration for this turn (the denominator for output TPS; human
    * approval wait already deducted). The numerator is simply `tokens.output`: since
    * compaction forms its own turn, each turn's output tokens are just its own Requests'
    * output — there's no second figure to reconcile.
    */
   llmMs: number;
+  /**
+   * Wall-clock time this turn spent executing tools: the **union** of its tool spans'
+   * execution intervals (`approvalTs ?? callTs` to `outputTs`), so tools running in parallel
+   * are counted once instead of summed. Two exclusions, both deliberate: the human approval
+   * wait (`callTs` to `approvalTs`) is not tool work, and the argument-generation segment is
+   * the model streaming arguments, already counted in `llmMs`. A span with no `outputTs` —
+   * still running when the file ended, or interrupted — contributes nothing rather than being
+   * extrapolated to now.
+   *
+   * This and `llmMs` may **overlap**: a tool started in the background keeps running while the
+   * model decodes. They are two measured components of the turn's duration, not a partition of
+   * it, and they need not add up to the turn's span (approval waits and harness overhead belong
+   * to neither). Never derive one by subtracting the other from the duration.
+   */
+  toolMs: number;
 }
 
 /** Duration span of a single tool call (complete tool_call message → paired tool_call_output). */
@@ -1719,6 +2588,22 @@ export interface WorkspaceFilesResponse {
   /** Requested relative path ("" = Workspace root). */
   path: string;
   entries: WorkspaceFileEntry[];
+}
+
+/** Write one Workspace file whole (the Upload button, a drop, and the Files panel's editor). */
+export interface FilesWriteRequest {
+  /** The entire file, base64-encoded (≤14MB decoded). */
+  dataBase64: string;
+  /**
+   * Write precondition: the version marker the caller read off this file's `ETag` on
+   * `GET files/content`. The server compares it against the file's state immediately
+   * before writing and answers 409 `file_changed` — having written nothing — when they
+   * differ, which is what stops the editor's save from quietly dropping what the Agent
+   * wrote during the turn. Omitted by a caller that read no version (an upload creates or
+   * replaces unconditionally); that absence, not a sentinel value, is what says there was
+   * no prior version to match.
+   */
+  ifVersion?: string;
 }
 
 /** Batch file existence check (message file cards only list files that actually exist). */
@@ -1798,6 +2683,23 @@ export interface TraceAnalysisResponse {
    * frontend's events are paginated, so self-aggregation would undercount.
    */
   elapsedMs: number;
+  /**
+   * The file's model-API time: the sum of the turns' `llmMs` (human approval wait deducted,
+   * compaction requests included, so the scope matches `elapsedMs`).
+   */
+  apiMs: number;
+  /**
+   * The file's tool wall time: the sum of the turns' `toolMs` (parallel tools counted once
+   * within a turn). Summed per turn rather than unioned across the file, so the global figure
+   * stays the sum of the per-turn figures, exactly as `elapsedMs` is. May overlap `apiMs` —
+   * see `TraceTaskStats.toolMs`.
+   */
+  toolMs: number;
+  /**
+   * The file's cost in USD: the sum of the turns' `cost` (compaction turns included, the
+   * scope every total here shares). Absent exactly when the turns carry no `cost`.
+   */
+  cost?: number;
   requests: RequestSpan[];
   /** Token / duration aggregated per Task (used directly by the Trace page's context ring and per-turn TPS). */
   tasks: TraceTaskStats[];
@@ -1974,6 +2876,32 @@ export interface UsageModelSeries extends UsageEntitySeriesCounts {
   modelId: string;
 }
 
+/**
+ * Lifetime Token total for one Model, keyed by the (provider, modelId) pair. Deliberately
+ * unfiltered — no date range, no Agent: it answers "how much has this model been used", a
+ * question with no window attached, and the models page that shows it carries no filters of its
+ * own to honour. Models never used are absent rather than zero.
+ */
+export interface UsageModelTotal {
+  provider: string;
+  modelId: string;
+  /** The three buckets summed (cache read + cache write + output), matching the cost center's Token figure. */
+  tokens: number;
+  requests: number;
+}
+
+/** Response of `GET /usage/model-totals`. */
+export interface UsageModelTotals {
+  totals: UsageModelTotal[];
+}
+
+/**
+ * The two categories an error record is filed under: `unexpected` is a 500 or an unforeseen
+ * runtime exception, `expected` an HttpError / business 4xx. The panel separates them by
+ * colour, and `GET /usage/errors` takes one of them as its `kind` filter.
+ */
+export type UsageErrorKind = "unexpected" | "expected";
+
 /** Occurrence count of an error for a given source · code (the "most common" metric in the stats center's error panel). */
 export interface UsageErrorCount {
   source: string;
@@ -2000,6 +2928,7 @@ export interface UsageErrorItem {
  * items.
  */
 export interface UsageErrors {
+  /** Filtered row count — also what a clear of the same filter takes (see {@link UsageErrorsClearResponse}). */
   total: number;
   /** Count of unexpected ones (500 / runtime exceptions) among them — the part the frontend highlights. */
   unexpected: number;
@@ -2013,12 +2942,33 @@ export interface UsageErrors {
  * GET /api/projects/:projectId/usage/errors — one page of the error detail table, newest
  * first. The dashboard response above already carries the first page; this exists so
  * "show me earlier ones" does not have to refetch the whole aggregate. It takes the same
- * date/agent filter as the dashboard, so a page never widens what the summary counted.
+ * date/agent filter as the dashboard (`fromTs`/`toTs` narrow it to a trailing window, both
+ * or neither), so a page never widens what the summary counted, plus an optional `kind`
+ * ({@link UsageErrorKind}) narrowing to one of the two categories — which
+ * is how the cost-center badge asks "are there unexpected errors, and how new is the newest"
+ * with `limit=1` instead of pulling the whole dashboard aggregate.
  */
 export interface UsageErrorsPage {
   items: UsageErrorItem[];
   /** Filtered row count, so the caller knows when it has reached the end. */
   total: number;
+}
+
+/**
+ * DELETE /api/projects/:projectId/usage/errors — empties the error table for the filter the
+ * panel is showing (its date range, the trailing window when one is on, and Agent), Project
+ * owner only.
+ *
+ * Scoped to the filter rather than the Project's whole history, so a clear takes exactly the
+ * rows on screen — for an admin, the unattributed rows an admin's panel shows included; a
+ * member's panel never shows them and a member's clear never takes them.
+ *
+ * `from` and `to` are both required (400 otherwise), where the reads treat them as optional:
+ * an absent bound is unbounded on that side, which is the whole history rather than a filter.
+ */
+export interface UsageErrorsClearResponse {
+  /** How many rows were deleted, so the caller can say what went instead of guessing. */
+  deleted: number;
 }
 
 export interface UsageResponse {
@@ -2214,7 +3164,7 @@ export interface BenchmarkCasesResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Skill library and Agent's installed Skills
+// Plugin library, and an Agent's installed skills and hooks
 // ---------------------------------------------------------------------------
 
 export interface SkillMetadataItem {
@@ -2224,35 +3174,109 @@ export interface SkillMetadataItem {
   /** Short description for frontend display (frontmatter short_description, optional; falls back to description if missing). */
   shortDescription?: string;
   shortDescriptionZh?: string;
-  /** Custom icon (raw icon.svg text from the skill directory, optional; frontend falls back to a default book icon if missing). */
+  /**
+   * Raw icon.svg text from the installed skill directory: the plugin's icon for a library
+   * install (written beside SKILL.md at install time), a custom one for a user-authored skill.
+   * Only installed lists carry it — the library listing's skills share their plugin's icon,
+   * which the plugin item carries once. Absent, the frontend draws the book glyph.
+   */
   icon?: string;
-  /** Version number (natural number, frontmatter version; falls back to 1 if invalid). */
-  version: number;
-  /** Update date (YYYY-MM-DD, frontmatter updated; defaults to an empty string). */
-  updated: string;
+  /** Version (`YYYY.MM.DD.N`, frontmatter version; a copy installed before that spelling still carries `YYYY-MM-DD.N`); an empty string when the frontmatter carries none or a malformed one. */
+  version: string;
 }
 
-export interface SkillGroupItem {
+/** One installed hook package (`agent_state/hooks/<name>/`): its manifest, without the scripts. */
+export interface HookItem {
+  /** Hook package name — the plugin that shipped it (the identity uninstall addresses it by). */
+  name: string;
+  description: string;
+  descriptionZh?: string;
+  /** Version (`YYYY.MM.DD.N`; a copy installed before that spelling still carries `YYYY-MM-DD.N`); an empty string when the manifest carries none. */
+  version: string;
+  /** The hook points the package answers at, e.g. `["stop"]`. */
+  events: string[];
+  /** The plugin's raw icon.svg, written beside the manifest at install time; absent when the plugin ships none (the frontend draws the hook glyph). */
+  icon?: string;
+}
+
+/** One library plugin as the listing describes it: the manifest fields plus what it ships (skill bodies and scripts are never sent). */
+export interface PluginItem {
+  name: string;
+  description: string;
+  descriptionZh?: string;
+  shortDescription?: string;
+  shortDescriptionZh?: string;
+  /** `YYYY.MM.DD.N`. */
+  version: string;
+  /** The plugin's skills (metadata only). */
+  skills: SkillMetadataItem[];
+  /** The hook points the plugin's hook package answers at (`[]` without one). */
+  hooks: string[];
+  /** The plugin's raw icon.svg (beside plugin.json — every built-in plugin ships one), the icon of everything it ships; the frontend draws the puzzle-piece plugin glyph without it. */
+  icon?: string;
+}
+
+export interface PluginGroupItem {
   id: string;
   title: string;
-  /** Chinese group title (optional; the UI displays it per language). */
+  /** Chinese category title (optional; the UI displays it per language). */
   titleZh?: string;
+  plugins: PluginItem[];
+}
+
+/** GET /api/plugins: the library by category (any logged-in user). */
+export interface PluginLibraryResponse {
+  groups: PluginGroupItem[];
+}
+
+/**
+ * GET /api/plugins/:plugin/files: everything a library plugin ships, for the detail view's file
+ * browser — each skill's installable SKILL.md and auxiliary files under `skills/<name>/`, the
+ * hook package's scripts under `hooks/` — keyed by path relative to the plugin directory. The
+ * manifest and the icon are not among them: the listing already carries both.
+ */
+export interface PluginFilesResponse {
+  files: Record<string, string>;
+}
+
+/**
+ * POST /api/projects/:p/agents/:a/plugins: install library plugins by name — each one's skills
+ * and hook package; already-installed ones are overwritten with library content (i.e. updated).
+ * Every name must be in the library (404 `unknown_plugin`, nothing written). 201 returns the
+ * refreshed installed lists.
+ */
+export interface PluginInstallRequest {
+  names: string[];
+}
+
+export interface AgentPluginsInstallResponse {
   skills: SkillMetadataItem[];
+  hooks: HookItem[];
 }
 
-/** GET /api/skills: library groups and metadata (excludes body content). */
-export interface SkillLibraryResponse {
-  groups: SkillGroupItem[];
-}
-
-/** GET|POST /api/projects/:p/agents/:a/skills: Skills installed on this Agent. */
+/** GET /api/projects/:p/agents/:a/skills: Skills installed on this Agent. */
 export interface AgentSkillsResponse {
   skills: SkillMetadataItem[];
 }
 
-/** POST install request: all names must exist in the library; already-installed ones are overwritten with library content (i.e. updated). */
-export interface SkillInstallRequest {
-  names: string[];
+/** GET /api/projects/:p/agents/:a/hooks: hook packages installed on this Agent; DELETE …/hooks/:name uninstalls one (204). */
+export interface AgentHooksResponse {
+  hooks: HookItem[];
+}
+
+/**
+ * POST /api/projects/:p/agents/:a/hooks/archive: install one hook package from an uploaded zip.
+ * Layout: hooks.json and its scripts at the zip root, or exactly one top-level directory
+ * containing them (the directory name is then the package name). 201 returns the refreshed
+ * installed list (AgentHooksResponse); an already-installed name without `overwrite` is 409
+ * `hook_exists`. GET …/hooks/:name/archive is the matching export: the installed directory as
+ * a zip attachment, which round-trips through this POST.
+ */
+export interface HookArchiveInstallRequest {
+  /** Base64-encoded zip archive (decoded size capped at 14MB, like the skill archive). */
+  dataBase64: string;
+  /** Replace an installed package of the same name instead of answering 409. */
+  overwrite?: boolean;
 }
 
 /**
@@ -2272,17 +3296,15 @@ export interface SkillArchiveInstallRequest {
 // Version and self-update
 // ---------------------------------------------------------------------------
 
-/** GET /api/version: the running server's release identity (from core's VERSION / BUILD_DATE). */
-export interface VersionResponse {
-  version: string;
-  /**
-   * The **running** version's release date (UTC yyyy-mm-dd), stamped into core's
-   * BUILD_DATE at build time by the release workflow — the web's "last updated" date
-   * needs no network. Null for a dev/source build and for releases that predate the
-   * stamping (v0.1.2 and earlier): the UI then shows the version alone.
-   */
-  buildDate: string | null;
-}
+/**
+ * GET /api/version: the running build's identity plus this root's pushed harness, verbatim
+ * from `versionReport()` — the same record `penguin version --json` prints, so the two
+ * cannot drift apart. Field meanings live on {@link VersionReport} and {@link HarnessInfo};
+ * the ones the web reads are `version` and `buildDate` (the stamped release date behind the
+ * sidebar's "last updated", needing no network, and null for a source build or a release
+ * predating the stamping — v0.1.2 and earlier — where the UI shows the version alone).
+ */
+export type VersionResponse = VersionReport;
 
 /**
  * GET /api/version/update-check: newest published release vs the running version.
@@ -2317,7 +3339,9 @@ export interface UpdateCheckResponse {
  * utilityProcess message channel and served at GET /api/desktop/update. `state` is the
  * discriminator; the optional fields belong to the states named on them.
  *
- * A `downloaded` build stays the reported state until it is installed: a later periodic
+ * The shell never downloads on its own: a check ends in `available`, and the download
+ * starts only on the page's (or the native dialog's) say-so — the `download` command. A
+ * `downloaded` build stays the reported state until it is installed: a later periodic
  * check (or its failure) must not hide the actionable "restart to install" step.
  */
 export interface DesktopUpdateStatus {
@@ -2331,8 +3355,15 @@ export interface DesktopUpdateStatus {
    */
   seq?: number;
   state:
-    "idle" | "checking" | "up-to-date" | "downloading" | "downloaded" | "error" | "unsupported";
-  /** Newer release being fetched / ready to install (`downloading`, `downloaded`). */
+    | "idle"
+    | "checking"
+    | "up-to-date"
+    | "available"
+    | "downloading"
+    | "downloaded"
+    | "error"
+    | "unsupported";
+  /** The newer release: offered (`available`), being fetched (`downloading`) or ready to install (`downloaded`). */
   version?: string;
   /** Download progress 0–100 (`downloading`). */
   percent?: number;
@@ -2356,16 +3387,20 @@ export interface DesktopUpdaterStatusMessage {
   status: DesktopUpdateStatus;
 }
 
-/** Server → shell command over the utilityProcess message channel (relayed from POST /api/desktop/update/check|install). */
+/**
+ * Server → shell command over the utilityProcess message channel (relayed from
+ * POST /api/desktop/update/check|download|install): look for a release, fetch the one
+ * offered, or restart into the one downloaded.
+ */
 export interface DesktopUpdaterCommandMessage {
   type: "desktop-updater-command";
-  action: "check" | "install";
+  action: "check" | "download" | "install";
 }
 
 /**
- * POST /api/version/update (admin only): runs the CLI self-update (`penguin update --yes`)
- * on the server host. `unsupported` covers both a server not launched via the CLI and the
- * CLI's own refusals (source checkout, unrecognized install layout, Windows).
+ * The outcome of one self-update run (`penguin update --yes` on the server host), carried
+ * by {@link UpdateJobStatus.result}. `unsupported` covers both a server not launched via
+ * the CLI and the CLI's own refusals (source checkout, unrecognized install layout, Windows).
  */
 export interface UpdateRunResponse {
   status: "updated" | "failed" | "unsupported";
@@ -2375,4 +3410,176 @@ export interface UpdateRunResponse {
   output: string;
   /** True when the install changed (or was already current): restart the service to run the new version. */
   needsRestart: boolean;
+}
+
+/**
+ * Where a running self-update is: resolving the release and fetching the installer,
+ * downloading the bundle (the one phase with a percentage), or verifying and installing it.
+ */
+export type UpdateJobPhase = "resolving" | "downloading" | "installing";
+
+/**
+ * GET / POST /api/version/update (admin only): the self-update job. POST starts a run when
+ * none is in flight — a finished run may be started again, which is how a failed one is
+ * retried — and answers with the status exactly as GET does; the page polls GET while
+ * `state` is `running`. One job per process: two admins clicking at once share the one run,
+ * and the finished status stays readable until the next start.
+ */
+export interface UpdateJobStatus {
+  state: "idle" | "running" | "done";
+  /** The release the run targets — the update check's newest version when the run started; null when none was known. */
+  targetVersion: string | null;
+  /** Running only. */
+  phase?: UpdateJobPhase;
+  /** Running, `downloading` only: 0–100 read off the installer's progress bar; null until its first tick. */
+  percent?: number | null;
+  /** Tail of the update command's combined stdout+stderr so far (capped; empty when nothing ran). */
+  output: string;
+  /** Done only. */
+  result?: UpdateRunResponse;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+/**
+ * POST /api/version/restart (admin only): asks the process to exit with the supervisor's
+ * restart code after a graceful shutdown, so `penguin server|web` relaunches it on the
+ * installed release. `restarting: false` when nothing supervises this process — it was
+ * started some other way than through the CLI, or it is a dev run — and the page shows the
+ * manual restart hint instead.
+ */
+export interface RestartResponse {
+  restarting: boolean;
+  reason?: "no_supervisor";
+}
+
+/** One `Host` entry of the server's `~/.ssh/config`, as the Machines page lists it. */
+export interface MachineInfo {
+  /** `ssh:<alias>` — the id the install route is asked for. */
+  id: string;
+  /**
+   * The alias exactly as written in the config. The list is the config text and nothing
+   * else — no `ssh -G`, no processes, no network — so a config declaring hundreds of hosts
+   * costs one file read; an alias is resolved only when it is actually installed to.
+   */
+  alias: string;
+  /**
+   * The last install THIS server carried out there FOR THIS PROJECT, remembered in web.db so
+   * it survives a restart, a hot push, and installing on some other machine. Null when this
+   * Project has never installed there — a host another Project did is `elsewhere` below.
+   *
+   * A record of what was done, not a survey of the far side: a machine wiped by hand still
+   * reads as installed until the next install probes it and corrects the record. Asking the
+   * remote instead would cost an ssh round trip per host at page load, which is the price
+   * the config-text list exists to avoid.
+   */
+  installed: { version: string; at: string } | null;
+  /**
+   * Installed by this server, but not this Project's machine — another Project's, or nobody's
+   * since it was released — and so not a host nobody has touched either. Absent in every
+   * other case, including when it IS this Project's (where `installed` carries the same record).
+   *
+   * Reported rather than folded into `installed` because the two lead to different actions:
+   * one is a machine to use, the other is a machine to adopt, which costs a row and no ssh.
+   * Reported rather than hidden because a row that silently looked uninstalled would send
+   * someone to spend a 30 MB transfer re-doing what is already done.
+   */
+  elsewhere?: { version: string; at: string };
+  /**
+   * The machine's OWN id — 16 base64url characters minted by the server that runs there,
+   * stable across renames, re-aliasing and reinstalls. Null until a server has started on
+   * that machine, since nothing has minted one yet.
+   *
+   * This is what anything stored should point at; `id` above is an ADDRESS (`ssh:<alias>`),
+   * and `alias` is what people read. Two aliases for one host share a `machineId`, and an
+   * alias repointed at a different host answers a different one — an id never changes for a
+   * machine, so a change of id is a change of machine.
+   */
+  machineId: string | null;
+  /** The host this server itself runs on. Always present, always installed, never a target. */
+  local: boolean;
+  /**
+   * The connection this server holds to it — the one ssh session everything to the machine
+   * rides (machines/transport/ssh-session.ts): a fact about a process on THIS side, which
+   * outlives the far server. Present means `/server/<id>/api/…` has somewhere to go; whether
+   * a server ANSWERS over there is `status`'s word, from the last probe — and the two must not
+   * be read for each other: taking the connection for the machine's liveness is the mistake
+   * behind the connect loop (#561). Always null for `local`, which needs no connection.
+   */
+  connection: { pid: number } | null;
+  /**
+   * The machine's API as last seen by this server's proxy — stamped by traffic passing
+   * through, never by a probe of its own. `answeredAt` when the last forwarded request got
+   * an HTTP answer (any status: a server that refuses is still answering); `failedAt` and
+   * the transport's own words when the connection had nowhere to deliver. Null until a first
+   * request flows, and only as fresh as the last one — no traffic, no measurement, which is
+   * honest: nothing burns ssh for a page nobody is looking at. Always null for `local`;
+   * this server answering the request that fetched this list is that measurement.
+   */
+  api: { answeredAt: string } | { failedAt: string; detail: string } | null;
+  /**
+   * What the last probe found over there, or null when none has been taken. Never filled in
+   * at list time: a probe costs an ssh round trip per machine, so the list reports the last
+   * answer and the page asks for a fresh one when it wants one — on a widening schedule,
+   * since each probe is an ssh round trip while the list is only the config's text.
+   */
+  status: MachineServerStatus | null;
+}
+
+/**
+ * One machine's server state. There is deliberately no separate "ssh" status: ssh is the
+ * transport, so a machine it cannot reach reads as `unreachable` with OpenSSH's own
+ * diagnostic in `detail` rather than as two statuses a reader has to combine.
+ */
+export interface MachineServerStatus {
+  state: "running" | "stopped" | "unreachable";
+  /** ISO timestamp of the probe this answer came from. */
+  checkedAt: string;
+  /** The port it is serving on (`running`). */
+  port?: number;
+  /** Why the machine could not be reached (`unreachable`) — ssh's own words. */
+  detail?: string;
+}
+
+/**
+ * The running or last job on a machine — an install, or a connect — polled by GET
+ * /api/machines while one runs. One at a time. `log` carries the far side's own words where
+ * there are any: ssh's diagnostics and the remote installer's output say more about a
+ * refused key or an unusable Node than a paraphrase would.
+ */
+export interface MachineJob {
+  kind: "install" | "connect" | "restart";
+  machineId: string;
+  alias: string;
+  running: boolean;
+  log: string[];
+  result:
+    | null
+    | { ok: true; installed: "installed" | "already-installed"; version: string | null }
+    | { ok: true; connected: true }
+    | {
+        ok: false;
+        step: string;
+        message: string;
+        /**
+         * The failure has a next step this side can take, and it needs saying yes to:
+         * installing the PROGRAM over there and restarting it. Set when a hot update could
+         * not be handed over — the machine's store holds no CLI this server can talk to, and
+         * installing is what replicates one. Offered rather than done, because it restarts a
+         * server this Project does not own alone.
+         */
+        canReplaceProgram?: true;
+      };
+}
+
+/** GET /api/machines, and the 202 body of POST /api/machines/:machineId/install. */
+export interface MachinesResponse {
+  machines: MachineInfo[];
+  /**
+   * The version an install would leave on the remote — the base release, plus a `+hmr.<sha>`
+   * suffix when this server carries a pushed version to replicate. Null for a development
+   * checkout, which stands on no release the remote could download.
+   */
+  imageVersion: string | null;
+  job: MachineJob | null;
 }

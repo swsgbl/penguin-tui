@@ -7,8 +7,17 @@
  * classifier and the "not launched via the CLI" early exit.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BUILD_DATE, VERSION } from "@prismshadow/penguin-core";
-import type { UpdateCheckResponse, UpdateRunResponse, VersionResponse } from "../src/api/types.js";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { VERSION } from "@prismshadow/penguin-core";
+import { versionReport } from "../src/version-report.js";
+import type {
+  RestartResponse,
+  UpdateCheckResponse,
+  UpdateJobStatus,
+  UpdateRunResponse,
+  VersionResponse,
+} from "../src/api/types.js";
 import {
   FAILURE_TTL_MS,
   SUCCESS_TTL_MS,
@@ -51,18 +60,53 @@ describe("GET /api/version", () => {
     await t.cleanup();
   });
 
-  it("requires auth and reports core's version identity (dev build: buildDate null)", async () => {
+  it("requires auth and serves the version report unchanged", async () => {
     expect((await t.app.request("/api/version")).status).toBe(401);
 
     const admin = await loginAdmin(t.app);
     const res = await apiClient(t.app, admin.cookie).get("/api/version");
     expect(res.status).toBe(200);
     const body = (await res.json()) as VersionResponse;
-    // Both values come from core's constants, which the release workflow STAMPS before it
-    // builds and tests (VERSION from the tag, BUILD_DATE with the run's UTC date). Asserting
-    // a literal null passed everywhere except the one job that matters — the npm publish —
-    // where it failed the release. Compare against the constants themselves.
-    expect(body).toEqual({ version: VERSION, buildDate: BUILD_DATE });
+    // Compared against the producer, never against literals. The release workflow STAMPS
+    // core's constants before it builds and tests, so a hardcoded null passes everywhere
+    // except the one job that matters — the npm publish — where it failed the release.
+    // This is also the contract that `penguin version --json` prints the same record: the
+    // route adds no field of its own and drops none.
+    expect(body).toEqual(await versionReport(t.root));
+    // Non-vacuous floor, in case the report itself ever comes back degenerate.
+    expect(body.version).toBe(VERSION);
+    // `v` and a digit is the whole guarantee: a tag description names the nearest reachable
+    // tag, which is the PREVIOUS version throughout release preparation (VERSION is bumped
+    // in its own commit, the tag follows), so pinning `v${VERSION}` would fail on exactly
+    // the branch that cuts a release.
+    expect(body.describe).toMatch(/^v\d/);
+    expect(["release", "source"]).toContain(body.channel);
+  });
+
+  it("reports no harness for a root with nothing pushed, and the store's once there is", async () => {
+    const admin = await loginAdmin(t.app);
+    const get = async () =>
+      (await (await apiClient(t.app, admin.cookie).get("/api/version")).json()) as VersionResponse;
+
+    // A fresh test root has an empty HMR store: the build is packaged, not hot-updated.
+    expect((await get()).harness).toBeNull();
+
+    const hmrDir = path.join(t.root, "hmr");
+    await fs.mkdir(hmrDir, { recursive: true });
+    await fs.writeFile(
+      path.join(hmrDir, "harness.json"),
+      JSON.stringify({
+        cli: { bundle: "store/cli/abc123.mjs" },
+        source: { repo: "https://example.com/penguin.git", revision: "v0.2.3-7-gabc1234" },
+        pushedAt: "2026-08-20T10:15:00.000Z",
+      }),
+    );
+
+    expect((await get()).harness).toEqual({
+      source: { repo: "https://example.com/penguin.git", revision: "v0.2.3-7-gabc1234" },
+      pushedAt: "2026-08-20T10:15:00.000Z",
+      bundles: { platform: null, cli: "store/cli/abc123.mjs", web: null },
+    });
   });
 });
 
@@ -260,13 +304,53 @@ describe("POST /api/version/update", () => {
     const admin = await loginAdmin(t.app);
     const res = await apiClient(t.app, admin.cookie).post("/api/version/update", {});
     expect(res.status).toBe(200);
-    const body = (await res.json()) as UpdateRunResponse;
-    expect(body).toEqual({
+    const body = (await res.json()) as UpdateJobStatus;
+    expect(body.state).toBe("done");
+    expect(body.result).toEqual({
       status: "unsupported",
       reason: "not_launched_via_cli",
       output: "",
       needsRestart: false,
+    } satisfies UpdateRunResponse);
+    // The finished status stays readable at GET until the next start.
+    const again = await apiClient(t.app, admin.cookie).get("/api/version/update");
+    expect(((await again.json()) as UpdateJobStatus).result?.status).toBe("unsupported");
+  });
+
+  it("GET /api/version/update is admin-only and idle before any run", async () => {
+    const user = await provisionUser(t.app, "regular_user");
+    expect((await apiClient(t.app, user.cookie).get("/api/version/update")).status).toBe(403);
+    const admin = await loginAdmin(t.app);
+    const res = await apiClient(t.app, admin.cookie).get("/api/version/update");
+    expect(res.status).toBe(200);
+    expect((await res.json()) as UpdateJobStatus).toEqual({
+      state: "idle",
+      targetVersion: null,
+      output: "",
     });
+  });
+});
+
+describe("POST /api/version/restart", () => {
+  it("is admin-only, and refuses when nothing supervises the process", async () => {
+    // Tests boot unsupervised (PENGUIN_SUPERVISED unset): exiting would stop a service nobody
+    // brings back, so the route says so instead of leaving.
+    const t = await createTestApp();
+    try {
+      const user = await provisionUser(t.app, "regular_user");
+      expect((await apiClient(t.app, user.cookie).post("/api/version/restart", {})).status).toBe(
+        403,
+      );
+      const admin = await loginAdmin(t.app);
+      const res = await apiClient(t.app, admin.cookie).post("/api/version/restart", {});
+      expect(res.status).toBe(200);
+      expect((await res.json()) as RestartResponse).toEqual({
+        restarting: false,
+        reason: "no_supervisor",
+      });
+    } finally {
+      await t.cleanup();
+    }
   });
 });
 

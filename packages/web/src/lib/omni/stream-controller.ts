@@ -36,6 +36,7 @@ import type {
   MessagesLiveTail,
   MessagesPageInfo,
   PendingFollowUpInfo,
+  SubagentRuntimeInfo,
   PendingSteeringInfo,
   ServerEvent,
   SessionStatus,
@@ -82,16 +83,16 @@ export type MessagesPageQuery =
 
 /**
  * Initial (tail) window size, in message-bearing units — one unit = one Task, opened by
- * a user prompt (the server's cut rule; see MessagesPageInfo). 200 covers the vast
- * majority of real sessions in a single request, so ordinary conversations still load
- * whole exactly as before — only the pathological long tail (months-long sessions,
- * agentic marathons) starts windowed, which is the point: their full-transcript reads
- * were the unbounded memory/disk cost this pagination removes.
+ * a user prompt (the server's cut rule; see MessagesPageInfo). 50 is what a reader
+ * actually looks at when a conversation opens: the rest of a long Session streams in on
+ * scroll (see loadOlder). Anything much larger stops being a window at all — at 200 the
+ * tail covered nearly every real Session, so every open still read, shipped and rendered
+ * the whole transcript, tool output included.
  */
-export const TAIL_UNITS = 200;
+export const TAIL_UNITS = 50;
 
-/** Scroll-up backfill window size: smaller than the tail so each prepend stays snappy. */
-export const OLDER_UNITS = 100;
+/** Scroll-up backfill window size: one more tail's worth per prepend, so each stays snappy. */
+export const OLDER_UNITS = 50;
 
 /**
  * Item-id space reserved per prepended window. The live model numbers its items upward
@@ -122,8 +123,12 @@ export interface StreamControllerDeps {
   onQueuedFollowUps?: (count: number) => void;
   /** Undelivered steering messages carried on task_state events (absent = none): keeps the composer's "steering queued" hint alive across reloads. */
   onPendingSteering?: (items: PendingSteeringInfo[]) => void;
+  /** Steering a finished run never delivered: the composer takes it back into its draft. */
+  onReturnedSteering?: (items: PendingSteeringInfo[]) => void;
   /** Queued follow-up tasks carried on task_state events (absent = none): each entry's content + recall handle, alongside the count. */
   onPendingFollowUps?: (items: PendingFollowUpInfo[]) => void;
+  /** Live subagent children carried on task_state events (absent = none): the panel's structural running marks — no tool-output text parsing for live sessions. */
+  onSubagents?: (items: SubagentRuntimeInfo[]) => void;
   onLoading: (loading: boolean) => void;
   /** History load failure message (null = clear). */
   onError: (message: string | null) => void;
@@ -245,10 +250,26 @@ export function createStreamController(deps: StreamControllerDeps): StreamContro
     outlineOffset = page.earlierTurns;
   };
 
+  /** Full clear (resync rebuilds): the server resends every still-pending approval_request on the same connection, child ones included. */
   const clearPending = (): void => {
     if (pending.size === 0) return;
     pending.clear();
     deps.onPendingChange();
+  };
+
+  // Main-session approvals only (the task-idle flip): an origin-tagged approval belongs to a
+  // subagent child that outlives the parent's task — the server keeps it pending across idle
+  // (see the registry's denyMain), so dropping its card here would hide a question that
+  // still blocks the child. Child cards leave via their approval_decision instead.
+  const clearMainPending = (): void => {
+    let dropped = false;
+    for (const [key, entry] of [...pending]) {
+      if (entry.origin === undefined || entry.origin.length === 0) {
+        pending.delete(key);
+        dropped = true;
+      }
+    }
+    if (dropped) deps.onPendingChange();
   };
 
   const feedOmni = (msg: OmniMessage, dedup: Set<string> | null): void => {
@@ -293,11 +314,15 @@ export function createStreamController(deps: StreamControllerDeps): StreamContro
         deps.onTaskState(ev.state);
         deps.onQueuedFollowUps?.(ev.queued ?? 0);
         deps.onPendingSteering?.(ev.pendingSteering ?? []);
+        deps.onReturnedSteering?.(ev.returnedSteering ?? []);
         deps.onPendingFollowUps?.(ev.pendingFollowUps ?? []);
+        deps.onSubagents?.(ev.subagents ?? []);
         if (ev.state === "idle") {
-          // Task ended (or the snapshot confirms idle): finalize the current Task's stats; pending approvals have already converged server-side.
+          // Task ended (or the snapshot confirms idle): finalize the current Task's stats.
+          // The main session's approvals converged server-side with the run; a subagent
+          // child's stay pending — and rendered — until the user decides.
           notifyTaskIdle(model);
-          clearPending();
+          clearMainPending();
           deps.onModelChange();
         }
         return;
@@ -307,16 +332,11 @@ export function createStreamController(deps: StreamControllerDeps): StreamContro
         void rebuild();
         return;
       }
-      case "credentials_updated": {
-        // The Project's model credentials changed (Models page save): the server has
-        // already invalidated cached runtimes, so any auth-dead state is stale — clear it
-        // and let the user simply continue (it re-arms if the new key fails too). Buffered
-        // during history load like other model-affecting events, so it replays AFTER the
-        // history that set the flag.
-        model.lastAuthFailureMs = null;
-        deps.onModelChange();
+      case "credentials_updated":
+        // The Project's model credentials changed (Models page save): the server already
+        // invalidated cached runtimes, so the next task simply runs with the new key —
+        // nothing to update client-side.
         return;
-      }
       case "hello":
         return;
     }
@@ -610,6 +630,7 @@ export function createStreamController(deps: StreamControllerDeps): StreamContro
           deps.onTaskState(ev.state);
           deps.onQueuedFollowUps?.(ev.queued ?? 0);
           deps.onPendingSteering?.(ev.pendingSteering ?? []);
+          deps.onReturnedSteering?.(ev.returnedSteering ?? []);
           deps.onPendingFollowUps?.(ev.pendingFollowUps ?? []);
         }
         buffer.push({ kind: "server", ev, id: eventId });

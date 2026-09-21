@@ -32,6 +32,10 @@ import * as api from "../../api/endpoints";
 import { S } from "../../lib/strings";
 import { apiErrorText } from "../../lib/api-error";
 import { useDocumentTitle } from "../../lib/use-document-title";
+import { useUpdateBadges } from "../../lib/use-update-badges";
+import { dismissTodo } from "../../lib/todo-dismissals";
+import { refreshProjectTodos } from "../../lib/use-project-todos";
+import { TodoNotice } from "../../components/ui/todo-notice";
 import { formatMoney, humanizeTokens } from "../../lib/format";
 import { catalogEntryFor } from "@prismshadow/penguin-core/model-catalog";
 import { useProject } from "../../state/project";
@@ -128,10 +132,24 @@ function ChartCard({
   );
 }
 
+/**
+ * The range the dashboard last read: the preset and the bounds it resolved to at load time —
+ * the two trailing presets add their instant pair (see `loaded` in the page).
+ */
+interface LoadedRange {
+  preset: RangePreset;
+  from: string;
+  to: string;
+  fromTs?: string;
+  toTs?: string;
+}
+
 export function UsagePage() {
   useDocumentTitle(S.usage.title);
   const { currency } = useTheme();
   const { currentProject } = useProject();
+  /** The Cost Center trail's raised badge, or undefined — the errors panel's notice clears it. */
+  const todo = useUpdateBadges().todos.errors;
   const projectId = currentProject?.projectId ?? null;
 
   // ?agentId= deep link (from the Agents page's "cost" entry point): the URL
@@ -163,6 +181,16 @@ export function UsagePage() {
     setTo(nextTo);
   };
   const [data, setData] = useState<UsageResponse | null>(null);
+  /**
+   * The range the dashboard actually READ, which is not always the one the picker holds. A
+   * trailing preset computes its window at load time and deliberately leaves `from`/`to` on
+   * whatever the last calendar preset put there, so the two diverge the moment "last hour" is
+   * chosen. The error panel pages against this range and, for an owner, DELETES against it —
+   * so it has to be the range whose rows are on screen, never the stale pair behind them. The
+   * memo below reads its primitives one by one so it holds its identity across a reload that
+   * changes nothing (the panel's fetch effect depends on that identity).
+   */
+  const [loaded, setLoaded] = useState<LoadedRange>(() => ({ preset, from, to }));
   const [error, setError] = useState<string | null>(null);
   // The legend / control state that lives in the card headers (ChartCard's
   // extra) while the marks live inside the cards, lifted to this level.
@@ -187,6 +215,7 @@ export function UsagePage() {
         ...(modelFilter ? { provider: modelFilter.provider, modelId: modelFilter.modelId } : {}),
       });
       setData(res);
+      setLoaded({ preset, ...range });
     } catch (e) {
       setError(apiErrorText(e));
     }
@@ -200,10 +229,19 @@ export function UsagePage() {
   // The error panel pages against this filter and depends on the object's identity, so it is
   // built once per filter value rather than fresh on every render — a new object each render
   // would refetch the current page on any unrelated state change (hovering a chart bucket).
-  // The model filter is deliberately absent: it never applied to errors.
+  // Built from the range the dashboard read (see `loaded`), not from the picker's state: the
+  // panel's rows, its later pages and its clear all have to name one same set. The model
+  // filter is deliberately absent: it never applied to errors.
   const errorFilters = useMemo(
-    () => ({ from, to, ...(agentFilter ? { agentId: agentFilter } : {}) }),
-    [from, to, agentFilter],
+    () => ({
+      from: loaded.from,
+      to: loaded.to,
+      ...(loaded.fromTs !== undefined && loaded.toTs !== undefined
+        ? { fromTs: loaded.fromTs, toTs: loaded.toTs }
+        : {}),
+      ...(agentFilter ? { agentId: agentFilter } : {}),
+    }),
+    [loaded.from, loaded.to, loaded.fromTs, loaded.toTs, agentFilter],
   );
 
   if (!projectId) return null;
@@ -331,6 +369,21 @@ export function UsagePage() {
           </div>
         </div>
 
+        {/* Last stop on the Cost Center trail, in the one shape all four dismissible trails
+            use: directly under the title, not down against the errors table. It counts the
+            probe's own trailing window (use-project-todos.ts), which is not the filters above
+            it, so it states what the badge is about rather than what any one panel is showing.
+            "Read", not "done" — nothing is being updated here, the user has simply looked, and
+            this is the one of the four that offers no bulk action: a past error cannot be
+            updated, so the block renders the dismiss control alone. */}
+        {todo && (
+          <TodoNotice
+            text={S.todo.unexpectedErrors(todo.count)}
+            dismissLabel={S.todo.markRead}
+            onDismiss={() => dismissTodo(projectId, "errors", todo.signature)}
+          />
+        )}
+
         {/* Summary cards (today / last 7 days / cumulative) */}
         {data ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -395,7 +448,22 @@ export function UsagePage() {
         {/* Errors (a single full-width panel: stats + a recent-errors table) */}
         {data && (
           <ChartCard title={S.usage.errors}>
-            <ErrorsPanel errors={data.errors} projectId={projectId} filters={errorFilters} />
+            <ErrorsPanel
+              errors={data.errors}
+              projectId={projectId}
+              filters={errorFilters}
+              preset={loaded.preset === "custom" ? undefined : loaded.preset}
+              // Clearing the log is a Project-level management operation, gated on the owner
+              // by the route; a member reads the panel without the action.
+              canClear={currentProject?.role === "owner"}
+              // The badge and the notice above are gated on a probe cached per Project for the
+              // browser session, not on this response — without the re-probe an emptied table
+              // would sit under a dot still pointing at the rows that just went.
+              onCleared={() => {
+                refreshProjectTodos(projectId);
+                void load();
+              }}
+            />
           </ChartCard>
         )}
 

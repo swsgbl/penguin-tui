@@ -19,10 +19,11 @@ stdin ──> SgrMouseFilter ──> PasteFilter ──> readline keypress event
        ^
  TranscriptBuffer (transcript.ts) <── TuiRenderer (tui-renderer.ts)
        ^                                     │ extends
-       └────────── runTask loop <── StreamRenderer (../render.ts)
+       └────────── runTurn <── StreamRenderer (../render.ts)
                     │
                     v
-             core Agent/Session (@prismshadow/penguin-core)
+       server transport (upstream v0.2.8+, shared with penguin chat):
+       ServerClient · SessionStream (SSE) · POST /tasks · watchTask · POST /steer
 ```
 
 | Module | Responsibility | Pure logic (unit-tested) |
@@ -36,7 +37,7 @@ stdin ──> SgrMouseFilter ──> PasteFilter ──> readline keypress event
 | `sgr-mouse.ts` | stray-SGR guard + fast bare-Escape report | yes |
 | `screen.ts` | terminal ownership (alt screen, modes) + full-repaint painter | enter/exit bytes unit-tested |
 | `tui-renderer.ts` | `StreamRenderer` subclass writing into the transcript | — |
-| `app.ts` | wiring, pickers, command handling, main loop | covered by PTY e2e |
+| `app.ts` | wiring, pickers, command handling, server-transport engine, main loop | covered by PTY e2e |
 
 ## Key decisions
 
@@ -74,10 +75,16 @@ skills wrap prompts in `[use_skills]` — the same persisted markers the Web com
 sends, so Traces render identically on both surfaces.
 
 **Persistence matches what a CLI user means.** `/model` writes the Project's default
-model via core's `setDefaultModel`; `/lang` writes the user environment (`setx` on
-Windows — the shell startup file is a bash-ism no PowerShell reads) or the shell startup
-file elsewhere, fire-and-forget with a timeout because `setx` can stall for many seconds
-inside the process.
+model through the server REST API (`PUT /api/projects/:p/models/default`); `/lang`
+writes the user environment (`setx` on Windows — the shell startup file is a bash-ism
+no PowerShell reads) or the shell startup file elsewhere, fire-and-forget with a
+timeout because `setx` can stall for many seconds inside the process.
+
+**Mid-run slash commands stay commands.** A task run does not own the keyboard: Enter
+while the status line spins posts plain text to `POST /steer`, but `/lang`, `/help`,
+`/exit` and `/quit` are intercepted and handled as commands even mid-run (before the
+fix they were fed to the model as steering text — caught by the PTY e2e, where the
+reply streams before the task settles and the next keystrokes land mid-run).
 
 **Escape latency.** A lone ESC is held 60 ms (in case an SGR sequence follows) and then
 reported directly as an event; forwarding it to readline would add readline's own 500 ms

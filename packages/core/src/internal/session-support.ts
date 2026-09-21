@@ -14,10 +14,32 @@ import type { SessionEnvironmentValues } from "../state/agent-state.js";
 import { modelVisiblePath } from "./model-visible-path.js";
 import { workspacesDir } from "../state/index.js";
 import { attachedImageLine, isWholeOriginBlock, userText } from "../omnimessage/index.js";
-import type { OmniMessage } from "../omnimessage/index.js";
+import type { McpServerConnectResult, OmniMessage } from "../omnimessage/index.js";
 
 /** Session runtime environment fields: the placeholder substitution values for `assembleSystemPrompt`; producer and consumer share the same type. */
 export type SessionEnvironment = SessionEnvironmentValues;
+
+/**
+ * The `mcp_connect_end` arguments for a finished connect phase, from the per-server outcomes:
+ * one failed server makes the phase `fatal`, with the unavailable names in the message. Shared
+ * by the two places a connect phase is bracketed — the Session's first-run bootstrap and the
+ * context a compaction opens — so both ends read the same.
+ */
+export function mcpConnectOutcome(results: McpServerConnectResult[]): {
+  status: "completed" | "fatal";
+  results: McpServerConnectResult[];
+  errorCode?: "connect_failed";
+  errorMessage?: string;
+} {
+  const failed = results.filter((r) => r.status !== "completed").map((r) => r.server);
+  return {
+    status: failed.length > 0 ? "fatal" : "completed",
+    results,
+    ...(failed.length > 0
+      ? { errorCode: "connect_failed" as const, errorMessage: `unavailable: ${failed.join(", ")}` }
+      : {}),
+  };
+}
 
 /** Generate a Session id of the form `session-YYYY-MM-DD-HH-mm-ss-<8-hex>` (local timezone, zero-padded: 4-digit year, 2 digits for the rest; hex from randomUUID). */
 export function formatSessionId(date: Date = new Date()): string {
@@ -51,8 +73,8 @@ export function sessionEnvironment(
     modelId: ids.modelId,
     platform: process.platform,
     osVersion: getOsVersion(),
-    // The shell exec_command actually runs (bash on POSIX; resolved on Windows): the model
-    // must know whether to write bash or PowerShell syntax.
+    // The shell exec_command actually runs, resolved once per process on every platform: the
+    // model must know whether to write bash, PowerShell or plain POSIX syntax.
     shell: sessionShell().name,
     date: formatLocalDate(date),
   };
@@ -131,7 +153,7 @@ const isImage = (m: OmniMessage): boolean => (m.payload as { type?: string }).ty
  * session scratchpad; http(s) URLs are referenced
  * as-is), and the path/URL is appended to the user text (an `[attached image: …]`
  * line); the image message itself is removed from the input — the model views it by
- * path via describe_image (read on its behalf by a vision model), and images never
+ * path via read_file (which has a vision model read it on its behalf), and images never
  * enter that session's history directly.
  * Returns the input unchanged when there are no images; an image that can't be
  * parsed is replaced with an explanatory line rather than silently dropped.

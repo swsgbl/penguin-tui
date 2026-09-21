@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { clipToWidth, displayWidth, stripAnsi, wrapLine } from "../src/tui/width.js";
+import {
+  clipToWidth,
+  displayWidth,
+  stripAnsi,
+  wrapLine,
+} from "../src/tui/width.js";
 import { TranscriptBuffer } from "../src/tui/transcript.js";
 import { InputEditor, wrapEditorView } from "../src/tui/editor.js";
 import { mapKey } from "../src/tui/keymap.js";
-import { SlashMenu, MAX_MENU_ROWS, type SlashCommand } from "../src/tui/slash-menu.js";
+import {
+  SlashMenu,
+  MAX_MENU_ROWS,
+  type SlashCommand,
+} from "../src/tui/slash-menu.js";
 import { pickModel, type PickerModelEntry } from "../src/tui/model-picker.js";
 import { Screen } from "../src/tui/screen.js";
 import { TuiRenderer } from "../src/tui/tui-renderer.js";
@@ -200,13 +209,19 @@ describe("tui keymap", () => {
   it("Ctrl-A/E jump, Ctrl-U/K delete to line edges, Ctrl-W kills a word", () => {
     expect(mapKey("\x01", { name: "a", ctrl: true }).type).toBe("home");
     expect(mapKey("\x05", { name: "e", ctrl: true }).type).toBe("end");
-    expect(mapKey("\x15", { name: "u", ctrl: true }).type).toBe("deleteToStart");
+    expect(mapKey("\x15", { name: "u", ctrl: true }).type).toBe(
+      "deleteToStart",
+    );
     expect(mapKey("\x0b", { name: "k", ctrl: true }).type).toBe("deleteToEnd");
     expect(mapKey("\x17", { name: "w", ctrl: true }).type).toBe("deleteWord");
   });
   it("Ctrl-P/N browse history — Up/Down belong to the transcript (wheel)", () => {
-    expect(mapKey("\x10", { name: "p", ctrl: true })).toEqual({ type: "historyPrev" });
-    expect(mapKey("\x0e", { name: "n", ctrl: true })).toEqual({ type: "historyNext" });
+    expect(mapKey("\x10", { name: "p", ctrl: true })).toEqual({
+      type: "historyPrev",
+    });
+    expect(mapKey("\x0e", { name: "n", ctrl: true })).toEqual({
+      type: "historyNext",
+    });
   });
 });
 
@@ -244,11 +259,23 @@ describe("tui i18n strings (en/zh parity)", () => {
 
 describe("tui SlashMenu", () => {
   const cmds: SlashCommand[] = [
-    { name: "/goal", argHint: "[:<budget>] <objective>", description: "run a goal to completion" },
+    {
+      name: "/goal",
+      argHint: "[:<budget>] <objective>",
+      description: "run a goal to completion",
+    },
     { name: "/compact", argHint: "", description: "compact the context now" },
     { name: "/clear", argHint: "", description: "start a fresh session" },
-    { name: "/thinking", argHint: "[<level>]", description: "show or set the thinking level" },
-    { name: "/lang", argHint: "<en|zh>", description: "switch the interface language" },
+    {
+      name: "/thinking",
+      argHint: "[<level>]",
+      description: "show or set the thinking level",
+    },
+    {
+      name: "/lang",
+      argHint: "<en|zh>",
+      description: "switch the interface language",
+    },
     { name: "/help", argHint: "", description: "command and key reference" },
     { name: "/exit", argHint: "", description: "exit the TUI" },
   ];
@@ -354,7 +381,10 @@ describe("tui SlashMenu", () => {
     ];
     const m = new SlashMenu();
     m.update("glm", items, "substring");
-    expect(m.list().map((c) => c.name)).toEqual(["zhipu/glm-5.2", "zhipu/glm-5.1"]);
+    expect(m.list().map((c) => c.name)).toEqual([
+      "zhipu/glm-5.2",
+      "zhipu/glm-5.1",
+    ]);
     m.update("flash", items, "substring");
     expect(m.list().map((c) => c.name)).toEqual(["deepseek/deepseek-v4-flash"]);
     m.update("", items, "substring");
@@ -396,7 +426,12 @@ describe("tui SlashMenu", () => {
 
 describe("tui TuiRenderer (thinking hidden)", () => {
   const asMsg = (payload: object) =>
-    ({ type: "model_msg", payload, origin: [], timestamp: new Date().toISOString() }) as never;
+    ({
+      type: "model_msg",
+      payload,
+      origin: [],
+      timestamp: new Date().toISOString(),
+    }) as never;
 
   it("drops partial_thinking from the transcript and reports the thinking phase", () => {
     const transcript = new TranscriptBuffer();
@@ -435,7 +470,12 @@ describe("tui TuiRenderer (thinking hidden)", () => {
       }),
     );
     renderer.handle(
-      asMsg({ type: "partial_thinking", role: "assistant", event_type: "stop", thinking: "" }),
+      asMsg({
+        type: "partial_thinking",
+        role: "assistant",
+        event_type: "stop",
+        thinking: "",
+      }),
     );
     expect(renderer.isThinking()).toBe(true); // until text or a tool call arrives
     expect(transcript.lines().join("")).toBe("");
@@ -460,12 +500,24 @@ describe("tui pickModel (/model argument)", () => {
       ok: true,
       entry: entries[1],
     });
-    expect(pickModel(entries, "zhipu/glm-5.2")).toEqual({ ok: true, entry: entries[2] });
+    expect(pickModel(entries, "zhipu/glm-5.2")).toEqual({
+      ok: true,
+      entry: entries[2],
+    });
   });
   it("an exact bare id still needs one provider; fragments must be unique", () => {
-    expect(pickModel(entries, "deepseek-v4-flash")).toEqual({ ok: false, reason: "ambiguous" });
-    expect(pickModel(entries, "GLM-5.2")).toEqual({ ok: true, entry: entries[2] });
-    expect(pickModel(entries, "glm")).toEqual({ ok: false, reason: "ambiguous" });
+    expect(pickModel(entries, "deepseek-v4-flash")).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
+    expect(pickModel(entries, "GLM-5.2")).toEqual({
+      ok: true,
+      entry: entries[2],
+    });
+    expect(pickModel(entries, "glm")).toEqual({
+      ok: false,
+      reason: "ambiguous",
+    });
     expect(pickModel(entries, "gpt-9")).toEqual({ ok: false, reason: "none" });
   });
 });
@@ -529,7 +581,9 @@ describe("tui SgrMouseFilter", () => {
   });
 
   it("drops mouse clicks (button 0/1/2)", async () => {
-    const { out, wheels } = await pump("\x1b[<0;5;10M\x1b[<1;5;10M\x1b[<2;5;10M");
+    const { out, wheels } = await pump(
+      "\x1b[<0;5;10M\x1b[<1;5;10M\x1b[<2;5;10M",
+    );
     expect(out).toBe("");
     expect(wheels).toEqual([]);
   });

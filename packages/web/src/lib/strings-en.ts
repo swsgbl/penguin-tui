@@ -14,8 +14,9 @@ export const en: Strings = {
     chat: "Chat",
     newChat: "New chat",
     agents: "Agents",
-    skills: "Skills",
+    plugins: "Plugin library",
     models: "Models",
+    machines: "Machines",
     usage: "Cost Center",
     traces: "Trajectories",
     benchmark: "Evaluation Center",
@@ -27,6 +28,38 @@ export const en: Strings = {
     expandGroup: "Expand",
     pinGroup: "Pin group",
     unpinGroup: "Unpin group",
+  },
+
+  /** Machines page: the server's own ssh hosts, and installing this build on one. */
+  machines: {
+    pageTitle: "Machines",
+    pageDesc:
+      "The hosts declared in this server's own ~/.ssh/config. Pick one to install this build of PenguinHarness on it: the machine is probed, a matching Node runtime rides along only if it needs one, and the image is copied over and installed there. The config is read, never written, and the install uses the server account's own ssh keys.",
+    /** Version line under the title; `version` is what would be pushed. */
+    imageVersion: (version: string) => `Installs version ${version}`,
+    noImage:
+      "This server has no install image to push. A packaged or tarball install carries one; a source checkout gets one from its first hot push.",
+    empty: "No hosts in ~/.ssh/config.",
+    /** The picker: an ssh config can declare hundreds of hosts, so the panel is a fuzzy search over aliases. */
+    pick: "Choose a machine\u2026",
+    search: "Search hosts\u2026",
+    noMatch: "No host matches that.",
+    /** How many matches the visible rows leave out — a silent truncation would read as "not in my config". */
+    more: (count: number) => `${count} more \u2014 keep typing to narrow it down.`,
+    /** Heading of the standing list of machines this server has installed on. */
+    installedTitle: (count: number) => `Installed machines (${count})`,
+    /** What the selected machine already carries, remembered on the server across restarts. */
+    installedAt: (version: string, when: string) => `${version} installed here on ${when}.`,
+    install: "Install",
+    installing: "Installing\u2026",
+    reinstall: "Reinstall",
+    /** Terminal states of a finished job. */
+    installed: (version: string) => `Installed ${version}.`,
+    alreadyInstalled: (version: string) => `Already on ${version} \u2014 nothing to install.`,
+    failedAt: (step: string) => `The install failed while trying to ${step}.`,
+    /** The progress log's own heading, so the block is not an unlabelled wall of text. */
+    output: "Install output",
+    adminOnly: "Only an admin can install on a machine.",
   },
 
   /** Server-side terminal (the in-app dock and the standalone /terminal page). */
@@ -67,6 +100,12 @@ export const en: Strings = {
     killConfirmTitle: "Close this terminal?",
     killConfirmBody: (name: string): string =>
       `This ends the shell "${name}" — it cannot be restored.`,
+    launcher: "Shortcuts",
+    launcherCaption: "Shortcuts",
+    launcherPending: "a subagent awaits approval",
+    launcherPanels: "Shortcuts",
+    launcherHide: "Hide launcher",
+    launcherHiddenToast: "Launcher hidden — turn it back on in Settings › Appearance",
   },
 
   tracePanel: {
@@ -87,10 +126,16 @@ export const en: Strings = {
     generalTitle: "General",
     appearanceTitle: "Appearance",
     accountTitle: "Account",
-    /** Sidebar Session list: also show CLI-created Sessions (default off — the list then never scans the Trace directories). */
-    showCliSessions: "Show CLI sessions",
-    showCliSessionsInfo:
-      "Off, the conversation list holds only Sessions created in the Web App and is served straight from the database. On, the Trace directories are scanned too and CLI-created Sessions are listed alongside them. Applies to this account only.",
+    /** Trace import: the two pickers' accessible names, the pick-a-file action, and its outcomes. */
+    importTrace: "Import Trace",
+    importTraceInfo:
+      "Upload a .jsonl Trace exported from another install and it becomes a conversation of the chosen Agent. Both halves of the destination are picked here: the endpoint is per-Agent — a Trace file's own session_meta cannot name a local Agent, since its agent_state path belongs to the machine that exported it — and the Project is asked for because this dialog does not show which one is open, which also means a Trace can go to a Project other than the open one. Exporting happens in a conversation's Trace panel.",
+    importTraceProject: "Import into project",
+    importTraceAgent: "Import into agent",
+    importTracePick: "Choose file",
+    importTraceRunning: "Importing…",
+    importTraceDone: (target: string) => `Trace imported into ${target}`,
+    importTraceTooLarge: "The file exceeds the 14MB limit.",
     /** Admin-only sub-page (server-global); its explanation is disclosed at the pane heading. */
     proxyTitle: "Proxy options",
     proxyInfo:
@@ -133,6 +178,9 @@ export const en: Strings = {
     fontLarge: "L",
     accent: "Accent",
     accentInfo: "Interface accent color.",
+    launcher: "Shortcuts launcher",
+    launcherInfo:
+      "The round button floating on the conversation's right edge that fans out shortcuts to the workbench's panels and the terminal. Turning it off here removes it; the fan's \"Hide launcher\" entry does the same.",
     currencyInfo: "Display currency for prices; storage is always USD.",
     changePasswordInfo: "Change this account's sign-in password.",
     accentNames: {
@@ -145,72 +193,141 @@ export const en: Strings = {
     } as Record<string, string>,
   },
 
-  /** Version footer, update reminder, and admin self-update in the sidebar user menu. */
+  /**
+   * The software-update flow (lib/update-flow.ts): the one modal for both the server release
+   * and the desktop client, the account-menu row, the version-line badge, and the toasts for
+   * outcomes that land while the modal is closed. Null version = the backend named none.
+   */
   update: {
     /** Version-line date label; `date` is formatMonthDay output, e.g. "Last updated Jul 26". */
     lastUpdated: (date: string) => `Last updated ${date}`,
-    /** Superscript badge on the version lines when the update check found a newer release. */
+    /** The version line's superscript, a button into the modal; the other two follow the flow. */
     newVersionBadge: "New version available",
+    badgeDownloading: "Downloading update",
+    badgeReady: "Restart to update",
+    /** A release offered: the row's label and the avatar badges' sentence. */
     newVersion: (v: string) => `New version v${v} available`,
-    /**
-     * The sidebar user menu's SINGLE update row: it reads "Check for updates" until a newer
-     * release is known and runs the manual check; once one is known it reads newVersion() and
-     * opens the update dialog instead (which carries the release-notes link and, for admins,
-     * the self-update action).
-     */
+    /** A release downloaded / installed and waiting for the restart: the row's label and the badges' sentence. */
+    restartToUpdate: (v: string | null) =>
+      v !== null ? `Restart to update to v${v}` : "Restart to finish updating",
+    /** The combined wording for an anchor covering several update trails at once. */
+    updatesAvailable: "Updates available",
+    // —— the account-menu row ——
     checkNow: "Check for updates",
     checking: "Checking…",
-    /** Success toast when the manual check finds a newer release; the row itself turns into the update entry. */
-    foundNew: (v: string) => `New version v${v} found — use the update entry to install`,
+    rowDownloading: (v: string | null, percent: number | null) =>
+      `Downloading${v !== null ? ` v${v}` : " update"}${percent !== null ? ` ${percent}%` : "…"}`,
+    rowRestarting: "Restarting…",
+    rowUnsupported: "Cannot update from here",
+    // —— the modal ——
+    title: "Software Update",
+    currentVersion: (v: string) => `Current version v${v}`,
+    checkingBody: "Checking for updates…",
     upToDate: "You're on the latest version",
     checkFailed: "Update check failed — try again later",
     checkDisabled: "Update checks are disabled (PENGUIN_UPDATE_CHECK=off)",
     releaseNotes: "Release notes",
-    updateNow: "Update now",
-    updating: "Updating…",
-    updated: "Update complete — restart the service to apply",
-    restartHint: "Restart by re-running penguin web (or penguin server) in a terminal",
-    failed: "Update failed",
-    unsupported: "This install cannot be updated from the web UI",
-    confirmBody:
-      "Downloads the latest release and installs it into the install directory on the server (the data directory is not touched). Restart the service afterwards for the update to take effect.",
-    /** Shown in place of confirmBody to non-admins, who can read the release notes but cannot run the update. */
+    openReleases: "Open the Releases page",
+    /** What "download and update" does, per backend. */
+    availableBodyRelease:
+      "Downloads the latest release and installs it into the install directory on the server (the data directory is not touched). You can close this window while it downloads; restart the service afterwards to run it.",
+    availableBodyClient:
+      "Downloads the new version. You can close this window and keep working while it downloads; restart the app once it is ready to finish updating.",
+    /** Shown to non-admins in place of the body above (they can read the notes but cannot run the update). */
     adminOnly: "Only an administrator can run the update from here.",
-    /**
-     * Desktop client-update row in the sidebar user menu (shell window only): check →
-     * download progress → restart-to-install, driven by the shell's updater snapshot.
-     * It stands in for the server update surface, which desktop mode hides entirely.
-     * Null version/percent = the shell didn't name one.
-     */
-    clientCheckNow: "Check for updates",
-    /** Success toast when a row-initiated check finds a release (the download starts by itself). */
-    clientFoundNew: (v: string | null) =>
-      v !== null
-        ? `Version v${v} found — downloading in the background…`
-        : "New version found — downloading in the background…",
-    clientDownloading: (v: string | null, percent: number | null) =>
-      `Downloading${v !== null ? ` v${v}` : ""}…${percent !== null ? ` ${percent}%` : ""}`,
-    clientRestartToInstall: (v: string | null) =>
-      v !== null ? `Restart to install v${v}` : "Restart to install the update",
-    /** Success toast when a row-initiated check lands on a build already downloaded and waiting. */
-    clientDownloadReady: (v: string | null) =>
-      v !== null
-        ? `Version v${v} is ready — restart to install`
-        : "The update is ready — restart to install",
-    /** Error toast carrying the shell's own updater failure text — a failed download or signature check, not only a failed lookup. */
-    clientUpdateFailed: (detail: string) => `Client update failed: ${detail}`,
-    /** Install POST failed before the shell could act; `detail` is apiErrorText output. */
-    clientInstallFailed: (detail: string) => `Could not start the install: ${detail}`,
-    clientInstallConfirmTitle: "Restart and install the update",
+    downloadAndInstall: "Download and update",
+    later: "Later",
+    background: "Continue in background",
+    downloading: (v: string | null) =>
+      v !== null ? `Downloading v${v}…` : "Downloading the update…",
+    /** The progress bar's accessible name. */
+    downloadProgress: "Download progress",
+    /** The server job's stages, shown under the bar while it carries no percentage. */
+    phaseResolving: "Resolving the release…",
+    phaseDownloading: "Downloading the package…",
+    phaseInstalling: "Verifying and installing…",
+    ready: (v: string | null) => (v !== null ? `v${v} is ready` : "The update is ready"),
+    readyBodyRelease:
+      "Restart the service to run the new version. Running tasks will be interrupted; this page reloads once the service is back.",
     /** Mirrors the shell's native restart prompt: the interruption warning must not disappear on the web path. */
-    clientInstallConfirmBody:
+    readyBodyClient:
       "PenguinHarness will restart to finish updating. Running tasks will be interrupted.",
-    clientInstallConfirmAction: "Restart now",
-    /** Tooltip on the disabled row in a dev (unpackaged) run. */
-    clientUnsupportedDev: "A dev run does not update itself",
-    /** Tooltip on the disabled row for installs owned by the system package manager (e.g. .deb). */
-    clientUnsupportedPackage:
-      "This install is managed by the system package manager — update it there",
+    /** Nothing supervises the server process (not started through penguin web / penguin server), so the restart is the user's. */
+    readyBodyManual:
+      "The new version is installed. This service is not supervised by penguin web or penguin server, so it cannot be restarted from here: re-run penguin web (or penguin server) in a terminal.",
+    restartNow: "Restart and update",
+    restarting: "Restarting…",
+    restartingBodyRelease: "This page reloads once the service is back.",
+    restartingBodyClient: "The app is about to restart.",
+    failed: "Update failed",
+    retry: "Retry",
+    /** Why this install cannot update itself. */
+    unsupportedDev: "A dev run does not update itself",
+    unsupportedNonAppImage:
+      "Only the AppImage build updates itself on Linux — update a package install through your package manager",
+    unsupportedNotViaCli:
+      "This service was not started through penguin web or penguin server, so it cannot be updated from here",
+    unsupportedCli: "This install cannot be updated from the web UI",
+    // —— toasts: outcomes that land while the modal is closed ——
+    foundNew: (v: string) => `New version v${v} found — open the update entry to download it`,
+    foundNewUnnamed: "New version found — open the update entry to download it",
+    readyToast: (v: string | null) =>
+      v !== null ? `v${v} is ready — restart to update` : "The update is ready — restart to update",
+    failedToast: "Update failed — open the update entry for details",
+    unsupportedToast: "This install cannot be updated from the web UI",
+    /** The shell's own updater failure text — a failed download or signature check, not only a failed lookup. */
+    clientUpdateFailed: (detail: string) => `Client update failed: ${detail}`,
+    /** A download / restart request failed before the backend could act; `detail` is apiErrorText output. */
+    requestFailed: (detail: string) => `Could not run the update action: ${detail}`,
+    restartTimedOut:
+      "The service has not come back — check penguin web's output in the terminal, then reload this page",
+  },
+
+  /**
+   * The four DISMISSIBLE badge trails (Agents / Skill library / model library / cost center),
+   * the controls that clear them and the control that acts on all of one at once. The tooltip
+   * sentences below are what each dot says; the page notice restates the same count in its own
+   * `changes*` wording, since a block that can act needs to say what it would act on.
+   */
+  todo: {
+    pluginUpdates: (n: number) => (n === 1 ? "1 plugin update" : `${n} plugin updates`),
+    presetUpdates: (n: number) =>
+      n === 1 ? "1 preset model to sync" : `${n} preset models to sync`,
+    unexpectedErrors: (n: number) => (n === 1 ? "1 unexpected error" : `${n} unexpected errors`),
+    /** Combined anchor whose trails are not all updates — an unexpected error is not one. */
+    pending: "Something needs attention",
+    /** Clears an update the user has decided not to take now (a later one raises the badge again). */
+    dismiss: "Dismiss",
+    /** The cost center's wording: nothing is being updated there, the errors are simply read. */
+    markRead: "Mark as read",
+
+    // —— The page notice's own line and its bulk action (components/ui/todo-notice.tsx) ——
+
+    /** The notice line where the trail can separate genuinely new things from upgradable ones (Models only). */
+    changesWithAdded: (added: number, updated: number): string =>
+      `Changes detected: ${added} new, ${updated} to upgrade`,
+    /** The same line where the trail has only one honest count — no padded zero (Agents, Plugins). */
+    changesUpgradable: (updated: number): string => `Changes detected: ${updated} to upgrade`,
+    /** Updates every object the notice counts, behind the page's own confirmation. */
+    updateNow: "Update now",
+    /** Heading of the confirmation's list of exactly what the batch would write to. */
+    willTouch: "This will touch:",
+    /** Bulk kernel update confirmation; the body reuses agent.kernelUpdateConfirmBody verbatim. */
+    agentsConfirmTitle: (n: number): string => `Update the kernel of ${n} agent(s)`,
+    /** Bulk plugin update confirmation. Same warning as the per-plugin confirm, with no single subject. */
+    pluginsConfirmTitle: (n: number): string => `Update ${n} plugin(s)`,
+    pluginsConfirmBody:
+      "Updating reinstalls the library copy over each agent's installed skill and hook files — any local edits are lost. Export a backup first if you need them.",
+    /** Bulk preset sync confirmation; the body reuses models.syncCatalogHint verbatim. */
+    modelsConfirmTitle: (n: number): string => `Sync ${n} preset model(s)`,
+    /** Every target of the batch was written. Counted in agents: both pages that use this
+     * send one request per agent, and the partial-failure line below names agents too. */
+    bulkDone: (ok: number): string => `${ok} agent${ok === 1 ? "" : "s"} updated`,
+    /** Some targets were written and some were not — the failed ones are named, never just counted. */
+    bulkPartial: (ok: number, failed: string): string =>
+      `${ok} agent${ok === 1 ? "" : "s"} updated; these did not: ${failed}`,
+    /** Separator between named targets in the two strings above. */
+    listSeparator: ", ",
   },
 
   /** Desktop task-completion notifications (window unfocused; desktop-shell sessions only). */
@@ -267,7 +384,7 @@ export const en: Strings = {
     logout: "Sign out",
     admin: "Admin",
     defaultAdminNote:
-      "First run: sign in as the built-in admin “admin” with the initial password printed in the server startup output (looks like penguin-1234), then change it soon",
+      "First run: the server prints a first-login link in its startup output — open it to claim the built-in admin “admin” and set a password. No initial password exists to type here",
     /** Login footer line 2: the offline rescue for a forgotten admin password (other users ask the admin instead). */
     forgotAdminNote:
       "Forgot the admin password? Stop the server and run penguin server reset-admin-password to issue a fresh initial one",
@@ -277,7 +394,7 @@ export const en: Strings = {
     changePassword: "Change password",
     oldPassword: "Current password",
     oldPasswordHint:
-      "The built-in admin's initial password is printed in the server startup output (looks like penguin-1234)",
+      "The password this account currently signs in with — checked before the new one takes effect",
     newPassword: "New password",
     confirmPassword: "Confirm new password",
     passwordMismatch: "New passwords do not match",
@@ -367,7 +484,29 @@ export const en: Strings = {
     later: "Later",
   },
 
+  /** The "Create with AI" kit (features/ai-create): the pair of create buttons, the prompt panel and the bridge into a new conversation with the Project's default agent. */
+  aiCreate: {
+    withAi: "Create with AI",
+    manual: "Create manually",
+    editInChat: "Edit in a new conversation",
+    copyPrompt: "Copy prompt",
+    examplesTitle: "Try an example",
+    fullPrompt: "Full prompt",
+    /** Who does the work, and where: the panel's lead line. */
+    byAgent: (name: string): string => `Done by ${name} in a new conversation`,
+    chooseAgent: "Agent that does the work",
+    placeholder: "Describe what you want — the more specific, the better",
+    /** Accessible name of the prompt box (it has no visible label). */
+    promptLabel: "Prompt",
+    noAgent: "This Project has no agent yet",
+  },
+
   agent: {
+    savedTakesEffect:
+      "Saved. New conversations pick it up right away; running ones after their next compaction.",
+    savedTakesEffectNow: "Saved. It takes effect immediately, including running conversations.",
+    takesEffectSuffix:
+      " — new conversations pick it up right away, running ones after their next compaction",
     listTitle: "Agents",
     create: "Create agent",
     createTitle: "Create agent",
@@ -376,6 +515,30 @@ export const en: Strings = {
       "2–64 chars: starts with a lowercase letter; lowercase letters, digits and underscores only. Cannot be changed later.",
     nameHint: "Leave empty to use the agent id as the name",
     description: "Description",
+    createPlugins: "Plugins",
+    createPluginsPlaceholder: "No plugins selected",
+    createPluginsPicked: (n: number): string => `${n} plugin${n === 1 ? "" : "s"} selected`,
+    createPluginsHint:
+      "Installed into the agent at creation (skills and hook packages); add or remove them later in its Skills and Hooks tabs.",
+    createPluginsEmpty: "The plugin library has nothing to install.",
+    /** The directory-skills picker's trigger (the field's own label is createDirSkills). */
+    createSkillsPlaceholder: "No skills selected",
+    createSkillsPicked: (n: number): string => `${n} skill${n === 1 ? "" : "s"} selected`,
+    createDirSkills: "Import Skills from a project directory",
+    createDirSkillsPick: "No directory selected",
+    createDirSkillsHint:
+      "Pick a project directory to read the Skills under its .agents/skills and .claude/skills",
+    createDirSkillsEmpty: "This directory carries no installable Skills",
+    createDirSkillsFound: (n: number): string =>
+      `${n} skill${n === 1 ? "" : "s"} found in this directory`,
+    createDirSkillsClear: "Clear the selected directory",
+    createSnapshot: "Initialize from a snapshot",
+    createSnapshotPick: "Choose a snapshot package",
+    createSnapshotHint:
+      "Pick an exported Agent State snapshot package (.tar.gz) to start the new agent from its state; name and description left empty keep the package's values.",
+    createSnapshotSkillsOff:
+      "The snapshot package carries its own skills and hooks, so plugin seeding is unavailable.",
+    createSnapshotClear: "Remove the selected package",
     sessionCount: (n: number): string => `${n} session${n === 1 ? "" : "s"}`,
     toolCount: (n: number): string => `${n} tool${n === 1 ? "" : "s"}`,
     vaultKeyCount: (n: number): string => `${n} vault key${n === 1 ? "" : "s"}`,
@@ -391,6 +554,7 @@ export const en: Strings = {
     tabRuntime: "Runtime",
     tabTools: "Tools",
     tabSkills: "Skills",
+    tabHooks: "Hooks",
     tabVault: "Vault",
     tabSchedules: "Schedules",
     stateDir: "State path",
@@ -455,7 +619,7 @@ export const en: Strings = {
     thinkingLevelNoneKept:
       "Stored legacy tier: new selections no longer offer the off tier (many models cannot disable thinking).",
     timeoutMs: "model.timeoutMs",
-    timeoutMsHint: "Per-request timeout, ms",
+    timeoutMsHint: "Idle budget between upstream events, ms — not a cap on the whole request",
     compaction: "Context compaction",
     maxContextLength: "max_context_length",
     maxContextLengthHint: "Context threshold that triggers compaction",
@@ -575,40 +739,20 @@ export const en: Strings = {
     kernelTitle: "Kernel",
     kernelLegacy: "predates kernel versioning",
     kernelOutdatedHint: "Kernel update available",
+    kernelUpdateNeeded: "Kernel update needed",
     kernelUpToDate: "Up to date",
     kernelUpdateTitle: "Update kernel",
     kernelCurrent: "current",
     kernelLatest: "latest",
     kernelUpdateAction: "Update kernel",
     kernelUpdateConfirmBody:
-      "Fields you have not customized will be updated to the current built-in defaults; customized fields stay unchanged and are listed in the result. Name, description, the State version and MCP servers are unaffected. Continue?",
+      "Settings tabs you have not customized will be updated to the current built-in defaults; a tab you have edited stays unchanged in full and is listed in the result. Name, description, the State version and MCP servers are unaffected. Continue?",
     kernelUpdateDone: (version: string, advanced: number): string =>
       advanced > 0
-        ? `Kernel updated to ${version}; ${advanced} field(s) now follow the new defaults`
-        : `Kernel updated to ${version}; every field was already current or kept as customized`,
-    kernelUpdateKeptIntro: "Kept because customized:",
+        ? `Kernel updated to ${version}; ${advanced} tab(s) now follow the new defaults`
+        : `Kernel updated to ${version}; every tab was already current or kept as customized`,
+    kernelUpdateKeptIntro: "Kept whole because customized:",
     kernelListSeparator: ", ",
-    kernelFieldTool: (name: string): string => `tool ${name}`,
-    kernelFields: {
-      system_prompt: "system prompt template",
-      max_turns: "max turns per task",
-      "model.max_tokens": "model max output tokens",
-      "model.thinking_level": "thinking level",
-      "model.timeoutMs": "request timeout",
-      "compaction.max_context_length": "compaction context threshold",
-      "compaction.max_session_turns": "compaction session-turn threshold",
-      "compaction.mode": "compaction mode",
-      "compaction.prompt": "compaction prompt",
-      "memory.enabled": "memory switch",
-      "memory.prompt": "memory prompt",
-      "memory.workspace_prompt": "workspace memory prompt",
-      "vault.enabled": "Vault section switch",
-      "vault.prompt": "Vault prompt",
-      "skills.enabled": "Skills section switch",
-      "skills.prompt": "Skills prompt",
-      "schedules.enabled": "Schedules section switch",
-      "schedules.prompt": "Schedules prompt",
-    } as Record<string, string>,
   },
 
   models: {
@@ -622,6 +766,8 @@ export const en: Strings = {
       "New models use the OpenAI Chat Completions protocol; set the base URL to a compatible endpoint",
     vendorProtocolHint: (vendor: string): string =>
       `Only ${vendor}'s official API protocol is supported; use a custom model group for OpenAI-compatible endpoints.`,
+    addProtocolHintPinned: (protocol: string): string =>
+      `Models in this group always use the ${protocol} protocol; set the base URL to your own server`,
     autoRouteNone:
       "This model ID cannot be routed with the current provider protocol. If it uses an OpenAI-compatible endpoint, move it to Custom.",
     useCustomGroup: "Move to Custom",
@@ -731,9 +877,21 @@ export const en: Strings = {
     fastModeBadge: "Fast",
     visionBadge: "Vision",
     freeBadge: "Free",
+    /**
+     * Rides the group's own collapse bar, which on this group carries five actions — the most
+     * crowded row on the page. One word, because the vendor name beside it is what a reader
+     * needs first and is the element that truncates.
+     */
+    recommendedGroup: "Recommended",
+    discountBadge: (pct: number): string => `${pct}% off`,
+    discountTitle: (pct: number): string => `Promotion: ${pct}% off the list price`,
+    offPeakTitle: (pct: number): string =>
+      `Off-peak rate: ${pct}% off list. Peak hours bill at list price — 09:00–12:00 and 14:00–18:00 Beijing time, Monday to Friday`,
     visionModelBadge: "Proxy vision",
+    usedTokens: (v: string) => `${v} toks`,
+    usedTokensTitle: "Tokens this model has used, all time",
     setVisionModel: "Set as proxy vision model",
-    visionModelHint: "Describes images via describe_image for models without vision",
+    visionModelHint: "Describes images for models without vision when they read one with read_file",
     priceUnitShort: "/M tok",
     testConnection: "Test connection",
     testing: "Testing…",
@@ -759,13 +917,42 @@ export const en: Strings = {
     confirmDeleteTitle: "Delete model",
     confirmDelete: (name: string): string =>
       `Delete "${name}"? Its configuration and API key will be removed.`,
-    groupApiKey: "Set API key for group",
+    groupApiKey: "Set key",
     groupApiKeyTitle: (label: string): string => `Set the API key for ${label}`,
     groupApiKeyHint: (n: number): string =>
       `Applies to all ${n} models in this group; leave empty to keep them unchanged.`,
-    getApiKey: "Get API key",
+    getApiKey: "Manage keys",
     getModelIds: "Get model IDs",
     groupKeyApplied: (n: number): string => `API key set for ${n} models`,
+    oauthKey: "Authorize key",
+    oauthTitle: (label: string): string => `Authorize a new ${label} API key`,
+    oauthIntro: (label: string, n: number): string =>
+      `A new API key will be created on your ${label} account and written to all ${n} models in this group, replacing the key they use now.`,
+    oauthAuthorize: "Open authorization page",
+    oauthWaiting: "Waiting for the authorization to finish in the other tab…",
+    /**
+     * The dialog's own report once the key has landed. It names the provider as well as the
+     * count, because the user is reading it after a trip to another tab and may not remember
+     * which authorization they just finished.
+     */
+    oauthAppliedBody: (provider: string, n: number): string =>
+      `Authorized. ${provider}'s API key is set on ${n} model${n === 1 ? "" : "s"} and ready to use.`,
+    oauthManualSwitch: "Page can't redirect back? Enter the code by hand",
+    oauthCallbackSwitch: "Go back to the automatic redirect",
+    oauthManualHint: "Open the authorization page, then paste the one-time code it shows you here.",
+    oauthCodeLabel: "Authorization code",
+    oauthSubmitCode: "Submit code",
+    oauthTimedOut: "The authorization never came back. Enter the code by hand, or start again.",
+    oauthRetry: "Start again",
+    oauthErrors: {
+      invalid_request: "The authorization request was rejected. Start again.",
+      code_rejected:
+        "That authorization is no longer valid: it expired or was already used. Start again.",
+      upstream_failed: "The provider returned no usable key. Start again.",
+      unreachable: "The provider could not be reached. Check the network and start again.",
+      apply_failed:
+        "A key was created but could not be saved. Authorize again, then delete the unused key in the provider's console.",
+    },
     providerEnvNotes: {
       zhipu:
         "Defaults to the Z.AI global endpoint (api.z.ai); keys from bigmodel.cn need base URL https://open.bigmodel.cn/api/paas/v4",
@@ -774,7 +961,7 @@ export const en: Strings = {
     },
     confirmVisionModelTitle: "Set as proxy vision model",
     confirmVisionModel: (name: string): string =>
-      `Make "${name}" the proxy vision model? Models without vision will read images through it via describe_image.`,
+      `Make "${name}" the proxy vision model? Models without vision will read images through it when they call read_file.`,
     confirmSaveTitle: "Save model settings",
     confirmSave: (name: string): string => `Save the changes to "${name}"?`,
     confirmDefaultTitle: "Set as default model",
@@ -833,6 +1020,7 @@ export const en: Strings = {
       "No memories for this Workspace yet — the agent saves what is worth keeping as it works",
     emptyUserScope: 'No user memories yet — say "remember …" in a chat and the agent will save it',
     add: "Add",
+    addScopeLabel: (scope: string): string => `Add to ${scope}`,
     addTitle: "Add memory",
     addWhy:
       "The agent organizes and saves memories in a chat: fill in the content, open a new conversation, and the agent does the rest.",
@@ -980,6 +1168,102 @@ export const en: Strings = {
     modelDefault: "Project default",
     deleteTitle: "Delete scheduled task",
     deleteConfirm: (name: string): string => `Delete scheduled task "${name}"?`,
+    /** Toasts after a write. A schedule fires on its own clock, so none of them mentions when a conversation picks the change up: there is nothing to pick up. */
+    toastSaved: "Scheduled task saved",
+    toastEnabled: "Scheduled task enabled",
+    toastDisabled: "Scheduled task disabled",
+    /** The form's target line when it is pinned to one Session (the chat dock panel). */
+    targetThisSession: "This conversation",
+    /** The chat dock's scheduled-tasks panel (features/schedules/schedule-panel.tsx): the current Session's tasks. */
+    panelTitle: "Scheduled tasks",
+    panelSubtitle:
+      "Ask the agent to run tasks, send reminders or monitor for updates on a schedule",
+    panelSearchPlaceholder: "Search scheduled tasks",
+    filterAll: "All",
+    filterActive: "Active",
+    filterPaused: "Paused",
+    filterCompleted: "Completed",
+    panelEmpty: "No scheduled tasks in this conversation yet",
+    panelNoMatch: "No matching scheduled tasks",
+    /** The panel's body on the draft page, where no Session exists yet. */
+    panelDraftEmpty: "Send the first message, then schedule tasks for this conversation",
+    /** Accessible name of a row's overflow menu (edit / delete). */
+    rowActions: "More actions",
+    /** The human schedule line under a task's name (schedule-describe.ts). */
+    human: {
+      everyDay: (time: string): string => `Every day at ${time}`,
+      /** `weekday` is the locale's short weekday name (周一 / Monday). */
+      everyWeek: (weekday: string, time: string): string => `Every ${weekday} at ${time}`,
+      everyDays: (n: number, time: string): string => `Every ${n} days at ${time}`,
+      everyHours: (n: number): string => (n === 1 ? "Every hour" : `Every ${n} hours`),
+      everyMinutes: (n: number): string => `Every ${n} minutes`,
+      /** A one-off task and when it fires. */
+      once: (when: string): string => `One-off · ${when}`,
+      next: (when: string): string => `Next: ${when}`,
+      today: (time: string): string => `today ${time}`,
+      tomorrow: (time: string): string => `tomorrow ${time}`,
+      /** `monthDay` is formatMonthDay's output (9 月 3 日 / Sep 3). */
+      onDate: (monthDay: string, time: string): string => `${monthDay}, ${time}`,
+      onDateWithYear: (year: number, monthDay: string, time: string): string =>
+        `${monthDay}, ${year}, ${time}`,
+    },
+    /** The "Create with AI" surfaces: the dock panel prefills this conversation's composer, the settings tab a new conversation's. */
+    aiCreateTitle: "Create a scheduled task with AI",
+    aiCreateInSessionDesc:
+      "Describe what to schedule; the agent creates it in this conversation and confirms the time it set.",
+    aiCreateDesc:
+      "Describe what to schedule; the agent creates it for this agent in a new conversation and confirms the time it set.",
+    /** The in-Session dialog's lead line (replaces the kit's "in a new conversation" wording). */
+    byAgentInSession: (name: string): string => `Done by "${name}" in this conversation`,
+    /** The in-Session dialog's one exit (the kit's aiCreate.editInChat opens a NEW conversation; this one fills the composer already on screen). */
+    editInSession: "Edit in this conversation",
+    /** Instruction tail appended to the in-Session dialog's draft (composeAiPrompt); the model binds the task to this Session. */
+    aiCreateInSessionTail:
+      "Create the request above as a scheduled task bound to this Session: write a TOML file under agent_state/schedule/ with `session_id` set to this Session's id (see the Environment section), a semantic file name and `start_at`; add `period` when it repeats and `end_at` when the request has a natural end. Then confirm the schedule you set in one line.",
+    /**
+     * Instruction tail of the settings tab's dialog: the task is created for one agent, in a
+     * new Session unless the user names one. The CLI form spells every flag, `--agent-id`
+     * above all: the prompt runs in a conversation with the Project's default agent, so the
+     * server injects THAT agent into PENGUIN_AGENT_ID, and an `add` without the flag writes
+     * the task into the wrong agent's schedule directory. The TOML keys are named only in
+     * the file branch, so they are never read as flags of the command beside them.
+     */
+    aiCreateTail: (agentId: string): string =>
+      `Create this scheduled task for agent \`${agentId}\`. Either run \`penguin schedule add <name> --agent-id ${agentId} --prompt "<the request>" --start-at <ISO 8601 or now>\`, adding \`--period <30m | 12h | 7d>\` when it repeats and \`--end-at <ISO 8601>\` when the request has a natural end — without \`--agent-id\` the task lands on whichever agent is running this conversation rather than on that one; or write the TOML file under that agent's agent_state/schedule/ yourself, with a semantic file name and the \`start_at\`, \`period\` and \`end_at\` keys. Use the new-Session mode unless the user names a Session. Then confirm the schedule you set in one line.`,
+    /** The suggestion rows (name / schedule hint / one-line description) and the prompt each prefills — one phrased for this conversation, one for an agent as a whole. */
+    suggestionsTitle: "Suggestions",
+    suggestions: {
+      dailyBrief: {
+        name: "Daily brief",
+        hint: "Weekdays at 08:00",
+        description: "Yesterday's progress and today's to-dos, summarized",
+        prompt:
+          "Every weekday at 8:00 AM, give me a brief: yesterday's progress in this conversation and today's to-dos",
+        agentPrompt:
+          "Every weekday at 8:00 AM, produce a brief: yesterday's progress and today's to-dos",
+      },
+      weeklyReview: {
+        name: "Weekly review",
+        hint: "Fridays at 16:00",
+        description: "Turn the week's work into a status update",
+        prompt: "Every Friday at 16:00, turn this week's work into a status update",
+        agentPrompt: "Every Friday at 16:00, turn this week's work into a status update",
+      },
+      followUp: {
+        name: "Follow-up reminder",
+        hint: "One-off",
+        description: "A reminder to follow up on something, at the time you name",
+        prompt: "Tomorrow at 10:00, remind me to follow up on X",
+        agentPrompt: "Tomorrow at 10:00, remind me to follow up on X",
+      },
+      monitor: {
+        name: "Monitor for updates",
+        hint: "Every 6 hours",
+        description: "Check a page or data source for changes on a schedule",
+        prompt: "Every 6 hours, check <url> for updates and tell me what changed",
+        agentPrompt: "Every 6 hours, check <url> for updates and report what changed",
+      },
+    },
     /** Prompt-injection controls (toggle card / template alert / prompt editor), mirroring the memory tab's set. */
     injection: {
       enable: "Enable schedules",
@@ -999,29 +1283,108 @@ export const en: Strings = {
     },
   },
 
+  /** Plugin library page (features/plugins/plugins-page.tsx): one card per library plugin, installed on agents as a whole. */
+  plugins: {
+    pageTitle: "Plugin library",
+    pageDesc:
+      "Built-in plugin library: each plugin ships skills and/or a hook package — browse, quick-start a chat, or install to agents.",
+    pluginCount: (n: number): string => (n === 1 ? "1 plugin" : `${n} plugins`),
+    searchPlaceholder: "Search plugins",
+    /** Section labels of the plugin detail Modal. */
+    detailSkills: "Skills",
+    detailHooks: "Hooks",
+    usedByAgents: (n: number): string =>
+      n === 0 ? "not used yet" : n === 1 ? "used by 1 agent" : `used by ${n} agents`,
+    /** Title on a disabled quick-start button: it pre-selects one of the plugin's skills on the currently selected agent, so the plugin has to be installed there first. */
+    quickInvokeNeedsInstall: "Install this plugin on the current agent first to quick-start",
+    installedToast: (plugin: string, agent: string): string => `Installed ${plugin} to ${agent}`,
+    uninstalledToast: (plugin: string, agent: string): string =>
+      `Uninstalled ${plugin} from ${agent}`,
+    updateOutdated: (n: number): string => `Update available: update ${n} agent install(s)`,
+    updateConfirmTitle: (name: string): string => `Update ${name}`,
+    updateConfirmWarning: (name: string): string =>
+      `Updating ${name} reinstalls the library copy over each agent's installed skill and hook files — any local edits are lost. Export a backup first if you need them.`,
+    updatedToast: (plugin: string, n: number): string =>
+      `Updated ${plugin} to the latest version (${n} agent(s))`,
+    /** Uninstall confirmation: removing the installed copy deletes its files (local edits included). */
+    uninstallConfirmTitle: (name: string): string => `Uninstall ${name}`,
+    uninstallConfirmBody: (plugin: string, agent: string): string =>
+      `Uninstall ${plugin} from ${agent}? Its installed skill and hook files (local edits included) will be deleted.`,
+  },
+
+  /** Agent settings "Hooks" tab (features/agents/hooks-tab.tsx): the hook packages installed on one agent — the list with its enable switch, the import modal (chat import / zip upload) and the export. The hook-point chips carry the bare point name (`stop`, `user_prompt`) and need no string. */
+  hooks: {
+    agentTabDesc:
+      "Hook packages installed on this agent (agent_state/hooks/) — scripts the harness runs at the loop's hook points, e.g. after every Task. Uninstalling deletes the whole package directory.",
+    agentTabEmpty: "No hook packages installed yet",
+    /** Members see the switch state but cannot flip it (appended to the tab description). */
+    readOnlyHint: "Only the Project owner can switch hooks on or off.",
+    /** The agents page's hook-count stat (hover title / accessible name). */
+    hookCount: (n: number): string => (n === 1 ? "1 hook package" : `${n} hook packages`),
+    exportHook: "Export",
+    importHook: "Import hook",
+    importChatTitle: "Recommended: import it by chatting with the agent",
+    importChatWhy:
+      "The agent reads the source in full, reviews every script and installs the package on this agent — more reliable than a bare upload.",
+    importSourceLabel: "Hook source",
+    importSourceHint:
+      "A URL, a GitHub repository, a local path, a description, or another tool's hook config (such as the hooks block of a Claude Code settings.json)",
+    importSourcePlaceholder:
+      'https://…, /path/to/hooks, or "write a stop hook that runs after every task…"',
+    /** Preview placeholder shown in the generated prompt before a source is entered. */
+    importSourceToken: "<source>",
+    importPromptLabel: "Prompt to send to the agent (preview)",
+    /** Lead sentence for a URL / repo / path source; free text (a description, a pasted hooks config) is used verbatim as the lead instead. Composed with importPromptTail by buildHookImportPrompt (features/agents/hook-import.ts). */
+    importPromptLead: (s: string): string => `Import ${s} as a hook package.`,
+    importCopyPrompt: "Copy prompt",
+    importOpenChat: "Open a new chat",
+    importUploadTitle: "Upload a hook package zip",
+    importUploadDesc:
+      "hooks.json and the scripts at the zip root, or exactly one top-level directory containing them. An import takes effect at once: while this agent has hooks on, its scripts run on this machine at every hook point, so import only what you trust.",
+    importUploadAction: "Choose zip file",
+    importUploading: "Uploading…",
+    importDoneToast: "Hook package installed",
+    importOverwriteTitle: "Overwrite installed hook package",
+    importOverwriteBody: (name: string): string =>
+      `The hook package "${name}" is already installed. Overwriting replaces all of its files (local edits included) and cannot be undone. Continue?`,
+    importOverwriteAction: "Overwrite",
+    /** The fixed tail joined after the lead (features/agents/hook-import.ts): the review step, the package format, the script contract and the install target, named by Project and Agent id. */
+    importPromptTail: (projectId: string, agentId: string): string =>
+      [
+        "Read the source in full first and review every script for malicious behavior (exfiltrating data, touching files outside its source, running unknown commands); continue only once it is safe.",
+        'Then produce a PenguinHarness hook package: a hooks.json (name, description, description_zh, version in the YYYY.MM.DD.N format, and one command list per hook point — stop / pre_tool_use / user_prompt — each entry { "command": "<script path relative to the package>", "timeout": <seconds> }) plus plain Node .mjs scripts using builtin modules only.',
+        'Script contract: stdin carries one JSON object — at the stop point { "hook": "stop", "session_id", "trace_path" } (trace_path is the Trace file the Session is writing, absent without a Trace); the pre_tool_use point adds tool_name, tool_call_id and arguments (the raw argument JSON string); the user_prompt point carries scratchpad_dir and prompt instead. Empty stdout means no opinion; otherwise stdout is one JSON answer — stop: { "decision": "continue" | "stop", "input", "reason", "output", "subagent"? }, pre_tool_use: { "decision": "allow" | "deny", "reason", "output" }, user_prompt: { "context" }. A non-zero exit, non-JSON stdout or a timeout is recorded as a failure and ignored.',
+        `Install it into agent_state/hooks/<name>/ of agent "${agentId}" in Project "${projectId}" (the directory name is the package name and must match ^[A-Za-z0-9_-]+$), then tell me what it does and at which hook point it fires.`,
+      ].join("\n"),
+    uninstallConfirmTitle: (name: string): string => `Uninstall ${name}`,
+    uninstallConfirmBody: (name: string, agent: string): string =>
+      `Uninstall the ${name} hook package from ${agent}? All of its scripts (local edits included) will be deleted.`,
+    uninstalledToast: (name: string, agent: string): string =>
+      `Uninstalled the ${name} hook package from ${agent}`,
+    /** The Agent-level switch card at the top of the tab (usePromptInjection); hooks have no prompt half. */
+    injection: {
+      enable: "Enable hooks",
+      enableHint:
+        "With it on, every Session this agent starts runs all installed hook packages at the loop's hook points. With it off, a new Session runs no hooks at all and the installed packages stay on disk. A Task already running keeps the setting it started with.",
+      savedToast: "Saved — takes effect from the next turn",
+    },
+  },
+
   skills: {
-    pageTitle: "Skill library",
-    pageDesc: "Built-in skill library: browse, quick-start a chat, or install to agents.",
     quickInvoke: "Quick start",
     quickInvokeText: (name: string): string => `use the ${name} skill`,
-    /** Title on a disabled quick-start button: quick start opens a draft on the currently selected agent, so a skill it hasn't installed (e.g. a preinstall:false skill like remote-claude-code) can't be quick-started until it's installed on that agent. */
-    quickInvokeNeedsInstall: "Install this skill on the current agent first to quick-start",
+    selectAll: "Select all",
+    selectNone: "Select none",
+    selectedCount: (n: number): string => `${n} selected`,
     manageInstall: "Manage installs",
     manageInstallTitle: (name: string): string => `Manage installs: ${name}`,
     install: "Install",
     installed: "Installed",
     uninstall: "Uninstall",
     skillCount: (n: number): string => (n === 1 ? "1 skill" : `${n} skills`),
-    usedByAgents: (n: number): string =>
-      n === 0 ? "not used yet" : n === 1 ? "used by 1 agent" : `used by ${n} agents`,
-    installedToast: (skill: string, agent: string): string => `Installed ${skill} to ${agent}`,
-    updateOutdated: (n: number): string => `Update available: update ${n} agent install(s)`,
+    /** The plugin library's per-agent update button, and the confirm buttons of every update dialog. */
     updateAction: "Update",
-    updateConfirmTitle: (name: string): string => `Update ${name}`,
-    updateConfirmWarning: (name: string): string =>
-      `Updating ${name} reinstalls the library copy over each agent's installed files — any local edits to the installed skill are lost. Export a backup first if you need them.`,
-    updatedToast: (skill: string, n: number): string =>
-      `Updated ${skill} to the latest version (${n} agent(s))`,
+    /** Settings Skills tab: toast after uninstalling one skill. */
     uninstalledToast: (skill: string, agent: string): string =>
       `Uninstalled ${skill} from ${agent}`,
     /** Uninstall confirmation: removing the installed copy deletes its files (local edits included). */
@@ -1095,6 +1458,8 @@ export const en: Strings = {
   },
 
   chat: {
+    thinkingLevelChangeNote:
+      "Applies right away. Changing it invalidates the model's cached context — compacting first is recommended.",
     newSessionMenu: "New chat",
     chooseAgent: "Choose agent",
     chooseModel: "Choose model",
@@ -1373,6 +1738,12 @@ Scenarios:
     statusCompacting: "Compacting",
     /** Settled Session that finished since the user last opened it (the unread dot; a Session already read shows no glyph, so it needs no label). */
     statusCompletedUnread: "Done, unread",
+    /** The background-task mark on a session row and the chat header's count: background processes plus background subagents still running. */
+    backgroundTasks: (n: number) => (n === 1 ? "1 background task" : `${n} background tasks`),
+    /** The session row's alarm clock: at least one enabled scheduled task is bound to this conversation (a paused one draws no mark). */
+    sessionScheduled: "Has a scheduled task still to fire",
+    /** The same mark on a tool row, where it stands for the ONE call made with `run_in_background` rather than for a count. */
+    backgroundCall: "Runs in the background",
     pendingApprovals: (n: number) => `${n} pending approval${n > 1 ? "s" : ""}`,
     jumpToLatest: "Jump to latest",
     /** Top-of-stream affordance while the previous history window is being fetched (scroll-up backfill). */
@@ -1435,34 +1806,52 @@ Scenarios:
     thinking: "Thinking",
     subagent: "Subagent",
     subagentRunning: "Running",
-    aborted: (reason?: string) => `[Aborted]${reason ? `: ${reason}` : ""}`,
-    /** Auth-dead notice (request_end status "auth"): action-only copy — updating the key on the Models page auto-unlocks this Session. */
-    modelAuthDead:
-      "Model API authentication failed: update this model's API key on the Models page, or start a new Session.",
-    modelAuthDeadOpenModels: "Open Models page",
-    modelAuthDeadRetry: "Retry",
-    modelAuthDeadCta: "New Session",
-    modelAuthDeadPlaceholder: "Model authentication failed — update the API key first",
+    /**
+     * Abort banner (user interruptions only). The cause localizes from `errorCode`;
+     * `errorMessage` (raw, untranslatable) rides verbatim. A legacy Trace without a code
+     * renders its English `reason` prose as-is.
+     */
+    aborted: (item?: { errorCode?: string; errorMessage?: string; reason?: string }) => {
+      const cause =
+        item?.errorCode === "user_abort"
+          ? "aborted by user"
+          : item?.errorCode === "backoff_interrupted"
+            ? "aborted during reconnect backoff"
+            : item?.errorCode === "compaction_interrupted"
+              ? "aborted during compaction"
+              : (item?.errorCode ?? item?.reason ?? "");
+      const text = cause ? `${cause}${item?.errorMessage ? `: ${item.errorMessage}` : ""}` : "";
+      return `[Aborted]${text ? `: ${text}` : ""}`;
+    },
     /**
      * Reconnect hint line; `secondsLeft` (waiting state only) switches to the live-countdown
-     * wording. `failed` is in the union because the engine retries it like the other two —
-     * its cause names the provider rather than the transport, since that is where it came from.
+     * wording. `retryable` is the live status; the finer spellings only appear when
+     * replaying Traces written before the stop-reason convergence.
      */
     reconnect: (
-      status: "failed" | "timeout" | "malformed",
+      status: "retryable" | "failed" | "timeout" | "malformed",
       state: "waiting" | "retried" | "gaveUp",
       attempt: number,
       secondsLeft?: number,
+      errorMessage?: string,
+      errorCode?: string,
     ) => {
+      // The live protocol carries the classified cause on error_code; the legacy status
+      // spellings (failed/timeout/malformed) say the same thing for pre-convergence Traces.
+      const kind = errorCode ?? status;
       const cause =
-        status === "timeout"
+        kind === "timeout"
           ? "Connection timed out"
-          : status === "malformed"
+          : kind === "malformed"
             ? "Response incomplete or unparseable"
-            : "The model provider returned an error";
+            : kind === "network"
+              ? "Network or service temporarily unavailable"
+              : kind === "failed"
+                ? "The model provider returned an error"
+                : "The request failed";
       const action =
         state === "gaveUp"
-          ? "no further retries"
+          ? `giving up after attempt ${attempt}${errorMessage ? `: ${errorMessage}` : ""}`
           : state === "retried"
             ? `retry #${attempt} sent`
             : secondsLeft !== undefined
@@ -1470,6 +1859,9 @@ Scenarios:
               : `starting retry #${attempt}…`;
       return `[Retry] ${cause}; ${action}`;
     },
+    /** Run-ending LLM failure banner (request_end status fatal); the provider's error text rides verbatim. */
+    llmError: (errorMessage?: string) =>
+      `[Error]: llm request error${errorMessage ? `: ${errorMessage}` : ""}`,
     /** "Retry now" on the reconnect countdown (skips the remaining backoff wait). */
     reconnectRetryNow: "Retry now",
     /** "Give up" on the reconnect countdown (the ordinary session abort). */
@@ -1477,15 +1869,12 @@ Scenarios:
     imageAlt: "Image uploaded by user",
     toolImageAlt: "Image from tool output",
     imagesAsPathHint:
-      "This model cannot view images directly: on send, images are saved to the session scratchpad and passed as file paths (viewed via describe_image)",
+      "This model cannot view images directly: on send, images are saved to the session scratchpad and passed as file paths (viewed via read_file)",
     infoPanel: "Session info",
     sessionStats: "Stats",
     /** Info-dropdown Session id row: the id itself is a click-to-copy button. */
     sessionIdLabel: "Session id",
-    copySessionId: "Copy Session id",
-    /** Info-dropdown trace row: labels the Session's trace file, shown as its NAME (clicking deep-links to the Trace page; the button beside it copies the full path). */
-    traceFile: "Trace file",
-    copyTracePath: "Copy full path",
+    copySessionId: "Copy Session ID",
     /** Info-dropdown list of background processes the conversation started, and its per-row actions (Stop on running rows, Remove on exited ones). */
     processList: "Processes",
     processStop: "Stop",
@@ -1493,13 +1882,12 @@ Scenarios:
     processRemove: "Remove",
     /** Remove button tooltip: removal also drops the output captured from that process. */
     processRemoveHint: "Remove this entry — the output captured from it is discarded too",
-    /** Header chip title: count of the conversation's still-running background processes. */
-    runningServices: (n: number) => (n === 1 ? "1 running service" : `${n} running services`),
     statTokens: "Total Tokens",
     /** Info-dropdown stats list: the tokens bullet's label and its cache-hit-rate parenthetical (rate = cacheRead ÷ all input, e.g. "68%"). */
     statTotalTokens: "Total Tokens",
     statCacheHit: (pct: string) => `cache hit rate ${pct}`,
     statElapsed: "Elapsed",
+    statElapsedSplit: (apiMs: string, toolMs: string): string => `API ${apiMs}, tools ${toolMs}`,
     statInput: "Input tokens",
     statCached: "cached",
     statOutput: "Output tokens",
@@ -1533,10 +1921,49 @@ Scenarios:
     /** Visible label on the Memory panel's header link (not a tooltip-only glyph): says what the click does and where it lands. */
     openAgentMemory: "Manage in agent settings",
     memoryShowMore: (n: number) => `Show ${n} more`,
-    /** Reveal the next page of sidebar groups (#139); n = groups still hidden. */
-    moreGroups: (n: number) => `More groups (${n})`,
+    /** Sidebar group pagination (#139): the pager's step buttons and the "2/5" readout's accessible name. */
+    prevGroupPage: "Previous groups",
+    nextGroupPage: "Next groups",
+    groupPagePosition: (page: number, total: number) => `Page ${page} of ${total}`,
     contextUsage: "Context usage",
     contextUnknown: "Context usage: unknown until the next request reports it",
+    contextComposition: "Context composition",
+    contextPartSystemPrompt: "System prompt",
+    contextPartToolDefs: "Tool definitions",
+    contextPartUserMessages: "User messages",
+    contextPartAssistantMessages: "Model messages",
+    contextPartToolRequests: "Tool requests",
+    contextPartToolResults: "Tool results",
+    contextTopTools: "Top 5 tools",
+    contextWindowIs: (n: string): string => `Max context ${n}`,
+    contextTopToolsHint:
+      "Ranked by the context each tool's calls and results occupy (definitions count under “Tool definitions”)",
+    contextTopFiles: "Top 5 files",
+    contextTopFilesHint:
+      "Ranked by the context each file's read_file / edit_file / write_file calls and results occupy; hover a row for the full path",
+    contextRankLabel: "Ranking",
+    contextRankTools: "Tools",
+    contextRankFiles: "Files",
+    contextNoFileTraffic: "No file traffic in this context",
+    contextUnknownHint:
+      "Just compacted — the next request reports the usage, and the composition with it",
+    contextBreakdownEmpty: "Nothing in the current context to break down yet",
+    contextBreakdownFailed: "Could not read the context composition",
+    contextThresholdCutter: "Compaction threshold",
+    contextThresholdHover: (n: string): string => `Compaction threshold ${n} (drag to adjust)`,
+    contextThresholdTitle: "Change the compaction threshold",
+    contextThresholdBody: (agentName: string, old: string): string =>
+      `Change ${agentName}'s compaction threshold from ${old} to the value below? It takes effect immediately, including the running conversation.`,
+    contextThresholdField: "Compaction threshold (tokens)",
+    contextThresholdInvalid: "Must be a whole number above 0",
+    contextThresholdCapped: (n: string): string =>
+      `Above the model window — the threshold in force will be ${n}`,
+    contextThresholdSaved: (n: string): string =>
+      `Compaction threshold changed to ${n}; it applies immediately`,
+    contextWindowUnderThreshold: (n: string, m: string): string =>
+      `This model's context window ${n} is smaller than this agent's compaction threshold ${m}, so compaction actually fires at the edge of the window. Drag the dashed mark in the context panel, or set the threshold below the window in the agent settings — it applies immediately.`,
+    contextWindowUnderThresholdAction: "Open agent settings",
+    contextWindowUnderThresholdDismiss: "Dismiss",
     slashHint: "Type / for commands",
     switchAgent: "Hand off to another agent — opens a new session on send",
     switchAgentTitle: "Choose agent",
@@ -1569,14 +1996,11 @@ Scenarios:
     modelLockedHint: "Type /model to switch models",
     scheduledFrom: (name: string) => `Triggered by scheduled task "${name}"`,
     /** One-line notice of a `[background_task_done]` harness message (run_in_background completion): the collapsed row's whole label. */
-    backgroundDone: (kind: "command" | "subagent", ok: boolean) =>
-      kind === "command"
-        ? ok
-          ? "Background command finished"
-          : "Background command failed"
-        : ok
-          ? "Background task finished"
-          : "Background task failed",
+    backgroundDone: (kind: "command" | "subagent", status: "completed" | "failed" | "stopped") => {
+      const what = kind === "command" ? "Background command" : "Background task";
+      if (status === "stopped") return `${what} stopped`;
+      return status === "completed" ? `${what} finished` : `${what} failed`;
+    },
     emptyGreeting: "Start a new conversation",
     /** Unified step-row titles (same header idiom as workRunning/workDone). */
     mcpConnectTitle: "MCP connect",
@@ -1595,11 +2019,21 @@ Scenarios:
     mcpServerFailed: "connection failed",
     mcpConnectAborted: "interrupted — reconnects on the next send",
     compactionTitle: (mode: string): string => (mode === "discard" ? "Clear" : "Compaction"),
+    compactionRunning: (mode: string): string => (mode === "discard" ? "Clearing" : "Compacting"),
+    compactionDone: (mode: string): string => (mode === "discard" ? "Cleared" : "Compacted"),
+    compactionResult: "Result",
     compactionFailed: (status: string, errorMessage?: string): string => {
       if (status === "aborted") return "aborted, keeping current context";
-      return errorMessage !== undefined
-        ? `failed (${errorMessage}), keeping current context`
-        : "failed, keeping current context";
+      const detail = errorMessage !== undefined ? ` (${errorMessage})` : "";
+      // retryable = abandoned this time, the standing trigger retries it; fatal = a config
+      // or credential change has to come first. Legacy Traces spell both "failed".
+      if (status === "retryable") {
+        return `failed${detail}, keeping current context; retries at the next trigger`;
+      }
+      if (status === "fatal") {
+        return `failed${detail}, keeping current context; fix the model configuration to retry`;
+      }
+      return `failed${detail}, keeping current context`;
     },
     unknownTool: "(unknown tool)",
     workRunning: "Running",
@@ -1631,8 +2065,12 @@ Scenarios:
     pinSession: "Pin",
     unpinSession: "Unpin",
     pinnedSession: "Pinned",
+    /** The hover ellipsis button that opens the row's full context menu. */
+    moreActions: "More",
     /** Sidebar group "reveal/load next page" row (display cap + server paging). */
     loadMore: "More",
+    /** Per-group reveal row: n = conversations THIS group still hides (one click reveals/loads one page more). */
+    expandRestSessions: (n: number) => `Show ${n} more ${n === 1 ? "chat" : "chats"}`,
     /** Time mode's whole-list paging row: its buckets span every Agent, so one row below them fetches the next page rather than each bucket claiming to. */
     loadMoreSessions: "Load more chats",
     /** Collapsed sidebar folders inside a group (lazy-loaded); the count is the group's exact server share. */
@@ -1670,10 +2108,8 @@ Scenarios:
       "Invalid budget: use a positive number with an optional k/m suffix (500k, 2m)",
     goalBudgetSave: "Save budget",
     goalRemove: "Exit goal mode",
-    goalRoundBanner: (round: number): string => `Goal · round ${round}`,
-    /** Later rounds collapse the objective's images into this chip (round 1 shows them in full). */
-    goalRoundImages: (count: number): string =>
-      count === 1 ? "1 attached image" : `${count} attached images`,
+    /** Label of the collapsed card a harness-injected user message renders as (a stop hook's continue, a goal round's protocol, a user_prompt hook's expansion). */
+    harnessInjected: "Injected by the harness",
     goalProgress: (rounds: number, tokens: string): string => `round ${rounds} · tokens ${tokens}`,
     goalStatus: {
       active: "running",
@@ -1684,6 +2120,322 @@ Scenarios:
     } as Record<string, string>,
   },
 
+  /** Feishu-channel strings of the messaging binding editor (channel-neutral ones live under `messaging`). */
+  feishu: {
+    /** The what-binding-does FAQ fold's body (this channel's flavor). */
+    intro:
+      "Once bound, messages sent to the Feishu bot flow into this conversation, and the AI's replies are sent back to Feishu as plain text. You need a self-built Feishu app with the bot capability and the message-receive event subscribed in long-connection mode.",
+    appId: "App ID",
+    appSecret: "App Secret",
+    /** Shown while a saved secret exists: submitting an empty field keeps it. */
+    appSecretKeepHint: "Leave empty to keep the saved App Secret",
+    /** The stored-secret row's clear checkbox (the models-page clear idiom). */
+    clearSecret: "Clear stored App Secret",
+    baseDomain: "API domain",
+    baseDomainHint: "https://open.feishu.cn for Feishu, https://open.larksuite.com for Lark",
+    invalidDomain: "The domain must be an http(s) URL",
+    /** Why "send test message" is disabled before the bot has ever been messaged. */
+    testMessageNoChat: "Message the bot once in Feishu first, so it knows which chat to send to",
+    /** The setup FAQ fold's steps. */
+    setupSteps: [
+      "Create a self-built app in the Feishu developer console",
+      "Enable the bot capability for the app",
+      "Subscribe to the message-receive event, with the subscription mode set to long connection",
+      "Copy the App ID and App Secret from the credentials page into the form above",
+      "Publish an app version, get it approved, then message the bot once in Feishu",
+    ],
+  },
+
+  /** Telegram-channel strings of the messaging binding editor (channel-neutral ones live under `messaging`). */
+  telegram: {
+    /** The what-binding-does FAQ fold's body (this channel's flavor). */
+    intro:
+      "Once bound, messages sent to the Telegram bot flow into this conversation, and the AI's replies are sent back to Telegram as plain text. Create a bot with @BotFather and paste its Bot Token — no public URL is needed.",
+    botToken: "Bot Token",
+    /** Shown while a saved token exists: submitting an empty field keeps it. */
+    botTokenKeepHint: "Leave empty to keep the saved Bot Token",
+    /** The stored-token row's clear checkbox (the models-page clear idiom). */
+    clearToken: "Clear stored Bot Token",
+    /**
+     * The Bot Token field's corner link. Telegram has no developer console — the token is
+     * issued by @BotFather inside the app — so this channel names the destination instead
+     * of borrowing the shared "open developer console" label.
+     */
+    openBotFather: "Open @BotFather",
+    invalidToken: "The Bot Token looks like <digits>:<secret>, as issued by @BotFather",
+    /** Why "send test message" is disabled before the bot has ever been messaged. */
+    testMessageNoChat: "Message the bot once in Telegram first, so it knows which chat to send to",
+    /** The setup FAQ fold's steps. */
+    setupSteps: [
+      "Open @BotFather in Telegram and send /newbot to create a bot",
+      "Name it as prompted, then copy the Bot Token @BotFather returns into the form above",
+      "Find the bot in Telegram and send it one message",
+    ],
+  },
+
+  /** QQ-channel strings of the messaging binding editor (channel-neutral ones live under `messaging`). */
+  qq: {
+    /** The what-binding-does FAQ fold's body (this channel's flavor). */
+    intro:
+      "Once bound, messages sent to the bot in QQ flow into this conversation, and the AI's replies are sent back to QQ. Create a bot on the QQ open platform and set its event subscription to WebSocket — no public URL is needed.",
+    appId: "App ID",
+    appSecret: "App Secret",
+    /** Shown while a saved secret exists: submitting an empty field keeps it. */
+    appSecretKeepHint: "Leave empty to keep the saved App Secret",
+    /** The stored-secret row's clear checkbox (the models-page clear idiom). */
+    clearSecret: "Clear stored App Secret",
+    /** Why "send test message" is disabled before the bot has ever been messaged. */
+    testMessageNoChat: "Message the bot once in QQ first, so it knows which chat to send to",
+    /**
+     * The rule that shapes this whole channel, stated where it is first needed rather than
+     * left for the user to infer from a reply that never arrives.
+     */
+    repliesOnly:
+      "QQ only lets a bot reply to a message you just sent it — it cannot start one. So a turn you begin in the web app is not mirrored to QQ, and once a few minutes have passed since your last QQ message, replies can no longer be delivered either. Send the bot another message in QQ to continue.",
+    /** The passive-reply budget, in the terms a user experiences it. */
+    replyBudget:
+      "One QQ message can receive at most 4 replies (5 in a group). When a run produces more than that, the last one carries the rest combined — nothing is lost, it just arrives as a single message.",
+    /** Scan-to-connect: the button, and the states it moves through. */
+    scanStart: "Connect by QR",
+    scanStarting: "Generating code…",
+    /** In the setup fold: what scanning saves the user, in one line. */
+    scanHint:
+      "Or connect by QR: authorize in QQ by scanning, with no App ID or App Secret to copy by hand.",
+    scanQrLabel: "QQ bot authorization QR code",
+    scanWaiting: "Waiting to be scanned in QQ…",
+    scanSteps:
+      "Scan the code with QQ on your phone, then pick the bot to authorize on the page it opens and confirm.",
+    /** Shown only after a code has actually lapsed and been replaced. */
+    scanRefreshed: "The previous code expired; this is a new one.",
+    /** Why the secret is safe to obtain this way — the question a careful user will ask. */
+    scanPrivacy:
+      "The credentials are received and stored by the server; the decryption key never reaches this browser.",
+    scanDone: (appId: string): string =>
+      `Saved the credentials for bot ${appId} — the connection can be enabled now`,
+    scanFailed: (reason: string): string => `Scan-to-connect failed: ${reason}`,
+    /** Shown when replacing lapsed codes stopped being worth another round trip. */
+    scanExpiredRepeatedly:
+      "The code kept expiring before it could be scanned. Try starting a new scan in a moment.",
+    /** Why the scan button is gated while this channel holds the connection. */
+    scanDisableFirst: "Disable the connection before rebinding by scan",
+    /** Separates the scan path from the manual one; the fields below are the fallback, not the default. */
+    scanOrManual: "Or enter them by hand",
+    /** The setup FAQ fold's steps. */
+    setupSteps: [
+      "Register as a developer on the QQ open platform and create a bot",
+      "Copy the App ID and App Secret from the development settings page into the form above",
+      "Set the event subscription mode to WebSocket — leave the callback URL empty",
+      "Add your own QQ account or a test group to the sandbox allowlist",
+      "Find the bot in QQ and send it one message",
+    ],
+  },
+
+  /** WeChat-channel strings of the messaging binding editor (channel-neutral ones live under `messaging`). */
+  wechat: {
+    /** The what-binding-does FAQ fold's body (this channel's flavor). */
+    intro:
+      "Once bound, messages sent to the bot in WeChat arrive in this conversation and the AI's replies go back to WeChat. Binding is a QR code scanned in WeChat — no public address, and no credential to apply for in any console.",
+    /** The stored-token row's clear checkbox (the models-page clear idiom). */
+    clearToken: "Clear stored Bot Token",
+    /** Why this channel's form has no credential fields at all. */
+    scanOnly:
+      "A WeChat bot's credential comes only from scanning: there is no App ID or secret to fill in by hand.",
+    /** Why "send test message" is disabled before the bot has ever been messaged. */
+    testMessageNoChat:
+      "Send the bot a message in WeChat first, so it knows which conversation to reply to",
+    /**
+     * The channel's shape, stated below its controls rather than left in a collapsed fold:
+     * a user who binds it and then writes in a group sees nothing arrive.
+     */
+    directOnly:
+      "This channel carries direct chats with the bot only; group messages never reach it.",
+    /** What travels, and the one inbound kind that does not. */
+    media:
+      "Text, images and files travel in both directions. A voice message arrives as WeChat's own transcription of it; a recording WeChat could not transcribe cannot be read.",
+    /** Scan-to-connect: the button, and the states it moves through. */
+    scanStart: "Connect by scanning",
+    /** The same control once a binding exists: scanning again replaces the stored credential. */
+    scanRescan: "Scan again",
+    scanStarting: "Generating the code…",
+    scanQrLabel: "WeChat bot authorization QR code",
+    scanWaiting: "Waiting for the code to be scanned in WeChat…",
+    scanSteps: "Scan the code with WeChat on your phone, then confirm the authorization there.",
+    /** Scanned but not yet confirmed: the phone is waiting, not this panel. */
+    scanScanned: "Scanned — confirm the authorization on your phone.",
+    /** Shown only after a code has actually lapsed and been replaced. */
+    scanRefreshed: "The previous code lapsed; this one is new.",
+    /** Why the credential is safe to obtain this way — the question a careful user will ask. */
+    scanPrivacy:
+      "The credential is received and stored by the server; it never reaches the browser.",
+    scanDone: (botId: string): string =>
+      `Saved the credential for bot ${botId} — the connection can be enabled now`,
+    scanFailed: (reason: string): string => `Connecting by scan failed: ${reason}`,
+    /** Shown when replacing lapsed codes stopped being worth another round trip. */
+    scanExpiredRepeatedly:
+      "The code lapsed before it was scanned several times over. Try again later.",
+    /** The platform stopped accepting pairing codes for this scan. */
+    scanBlocked:
+      "Too many wrong pairing codes, so this scan is spent. Start a new one in a little while.",
+    /** Not a failure: the bot is already bound here, so no new credential was issued. */
+    scanAlreadyBound:
+      "This bot is already bound, here or somewhere else, so no new token was issued. If this conversation is the one that should have it, unbind the bot where it is in use and scan again.",
+    /** Why the scan button is gated while this channel holds the connection. */
+    scanDisableFirst: "Disable the connection before rebinding it by scan",
+    /** The pairing-code step: WeChat shows digits on the phone that must be typed here. */
+    verifyPrompt: "Your phone is showing a number. Enter it to continue:",
+    verifyLabel: "Pairing code",
+    verifySubmit: "Confirm",
+    verifySubmitting: "Submitting…",
+    /** The setup FAQ fold's steps. */
+    setupSteps: [
+      "Press “Connect by scanning” above to generate the code",
+      "Scan it with WeChat on your phone",
+      "If your phone shows a number, type it into the panel",
+      "Confirm the authorization on your phone; the credential is saved automatically",
+      "Find the bot in WeChat and send it one message",
+    ],
+  },
+
+  /**
+   * Session ↔ messaging-bot binding: the dock panel, the row action + dialog, and the
+   * channel-neutral editor strings (per-channel fields live under `feishu` / `telegram` /
+   * `qq`).
+   */
+  messaging: {
+    panelTitle: "Remote control",
+    /** Session-row context-menu action. */
+    bindAction: "Remote control",
+    dialogTitle: "Remote control",
+    /** The channel selector (always live: each channel's config is saved independently). */
+    channelLabel: "Channel",
+    channelName: {
+      feishu: "Feishu",
+      telegram: "Telegram",
+      qq: "QQ",
+      wechat: "WeChat",
+    },
+    /**
+     * Shared link labels: the tutorial (in the setup FAQ fold) and, at the credential field's
+     * corner, the developer console — the latter only for the channels that have one. A
+     * channel whose credential is issued elsewhere names that destination itself (Telegram's
+     * `telegram.openBotFather`).
+     */
+    tutorial: "Open tutorial",
+    console: "Open developer console",
+    /** The connection toggle (flips immediately, using the stored credentials). */
+    enabled: "Enable connection",
+    /** The toggle's own tooltip: the switch IS the bind/unbind control, which a label reading "enable" does not say. */
+    bindByEnableHint:
+      "Enabling binds this bot to this conversation; turning it off releases it. The credentials stay saved either way.",
+    /** Why the toggle is gated while the form has unsaved edits. */
+    saveBeforeEnable: "Save the credentials first, then enable the connection",
+    test: "Test connection",
+    testing: "Testing…",
+    testOk: (ms: number): string => `Connected (${ms}ms)`,
+    /** Success feedback naming the account the credentials sign in as (Telegram: the bot's @username). */
+    testOkAs: (account: string, ms: number): string => `Connected as ${account} (${ms}ms)`,
+    testFail: (reason: string): string => `Connection failed: ${reason}`,
+    /** Second line on a successful Telegram test whose bot still has Group Privacy on; the remedies live in the troubleshooting fold, which outlasts a toast. */
+    testPrivacyOn:
+      "Group Privacy is on for this bot: it receives no ordinary messages in any group where it is not an administrator. See Troubleshooting below.",
+    sendTestMessage: "Send test message",
+    sendingTestMessage: "Sending…",
+    testMessageSent: "Test message sent",
+    statusLabel: "Connection status",
+    status: {
+      disconnected: "Not connected",
+      connecting: "Connecting",
+      connected: "Connected",
+      error: "Connection error",
+    },
+    /** Why the enable switch is gated while the OTHER channel holds the connection. */
+    otherEnabledHint: (other: string): string =>
+      `Only one channel can be enabled per conversation: turn off the ${other} connection first`,
+    /** Why the enable switch is gated while the selected channel has no stored credential. */
+    credentialMissingHint: "Enter and save the credential first, then enable the connection",
+    /** Why the clear checkbox is gated while the channel's connection is enabled. */
+    disableBeforeClearHint: "Disable the connection before clearing the credential",
+    /** The saved delivery option: render a reply's Markdown in the channel's own markup. */
+    renderMarkdown: "Render Markdown",
+    /**
+     * Its disclosure, beside the label. One per channel, because what a channel can show is
+     * the whole of what the reader needs to know here — a shared sentence would have to say
+     * "depending on the channel", which answers nothing.
+     */
+    renderMarkdownHelpFeishu:
+      "A reply's Markdown arrives as formatting instead of as `**characters**`. Feishu renders it as a card: headings, bold, italic, strikethrough, code and fenced code blocks, lists, quotes, rules, links and tables. A table longer than five rows arrives as a code block so no row is hidden. If Feishu refuses the card, the reply is sent as plain text rather than lost.",
+    renderMarkdownHelpTelegram:
+      "A reply's Markdown arrives as formatting instead of as `**characters**`. Telegram shows bold, italic, strikethrough, links, inline code and code blocks; it has no headings, lists or tables, so a heading becomes a bold line, list markers become part of the text, and a table arrives as a code block. If Telegram refuses the formatting, the reply is sent as plain text rather than lost.",
+    renderMarkdownHelpQQ:
+      "A reply's Markdown arrives as formatting instead of as `**characters**`. QQ shows headings, bold, italic, strikethrough, lists, quotes, rules and links; it has no code formatting and no tables, so a code block arrives as plain lines and a table as its rows. If QQ refuses the formatting, the reply is sent as plain text — which costs one more of the few replies QQ allows per message.",
+    renderMarkdownHelpWeChat:
+      "A reply's Markdown arrives as formatting instead of as `**characters**`. WeChat reads Markdown itself and shows the most of the four channels: headings, bold, strikethrough, lists, quotes, rules, links, inline code, code blocks and tables all render. What it cannot show keeps its words and loses its markers — headings past the fourth level, italics around Chinese text, and inline images, which become links.",
+    /** The saved delivery option: one message per non-blank line of a reply. */
+    linePerMessage: "One message per line",
+    /** Its disclosure, beside the label: what the option does to a reply, and its two edges. */
+    linePerMessageHelp:
+      "Each non-blank line of a reply is sent as its own message, so an answer written as several spoken lines arrives as several messages. Past a per-reply limit the remaining lines are combined into one last message rather than dropped.",
+    /** The saved delivery option: hold a run's working notes, send its last reply only. */
+    finalReplyOnly: "Final reply only",
+    /** Its disclosure, beside the label: what the option changes, and what it costs. */
+    finalReplyOnlyHelp:
+      "Sends only the last thing the assistant says in a run, when the run ends; the notes it writes between tool calls stay in the web app. The cost is hearing nothing while a long run is under way. The approval reminder is not a reply and still arrives immediately.",
+    /**
+     * Appended to the option's explanation on QQ only. Not a nuance of the same trade but a
+     * different outcome — silence on the other two channels, lost output here — which the
+     * channel-neutral sentence above would leave the user to discover from an empty chat.
+     */
+    finalReplyOnlyQQWarning:
+      "QQ can only answer an inbound message, and that anchor expires after about five minutes: with this on, a run taking longer delivers nothing at all.",
+    /** Enabled-row indicator's tooltip / sr text (the small per-channel glyph on the session row). */
+    enabledIndicator: {
+      feishu: "Feishu connection enabled",
+      telegram: "Telegram connection enabled",
+      qq: "QQ connection enabled",
+      wechat: "WeChat connection enabled",
+    },
+    /**
+     * Delivery observability under the toggle: has anything arrived, and did the last one get
+     * through. Both readings belong to the LIVE CONNECTION and start over on a re-enable or a
+     * credential save, so the empty case names that scope instead of reading as "never".
+     * Each failure line carries its own time: nothing clears it on a later success, and a
+     * title= is unreachable on touch.
+     */
+    inboundLastAt: (when: string) => `Last message received: ${when}`,
+    inboundNone: "No message has arrived since this connection opened",
+    deliveryFailedInbound: (when: string, detail: string) =>
+      `A message arrived at ${when} but its task never started: ${detail}`,
+    deliveryFailedSend: (when: string, detail: string) =>
+      `The task ran but its reply failed to go out at ${when}: ${detail}`,
+    /** A connection failure the connection has since recovered from (lastError is gone by then). */
+    lastConnectionError: (when: string, detail: string) =>
+      `The connection dropped at ${when}: ${detail}`,
+    /** The collapsed FAQ folds below the save area. */
+    faqSetupTitle: "Set up the bot",
+    faqWhatTitle: "What binding does",
+    /** The channel-neutral half of that fold: how the same bot moves between conversations. */
+    faqWhatBinding:
+      "The same bot can stay saved in several conversations, but only one of them may have its connection enabled at a time. To move it, turn the connection off where it is on and enable it here — no credential has to be deleted.",
+    faqTroubleTitle: "Troubleshooting",
+    /** Troubleshooting entries (bot must be messaged once; connection errors point at credentials; one poller per Telegram token; Telegram Group Privacy withholds group messages from a non-admin bot; QQ answers only a message just sent). */
+    troubleNoChat:
+      "“Send test message” disabled? The bot must have received one message first, so it knows which chat to send to.",
+    troubleConnError:
+      "Connection status shows an error? Check the credentials; for Feishu also confirm the API domain and the long-connection event subscription.",
+    troubleOnePoller:
+      "Telegram reports that another program is polling? A Bot Token serves exactly one program at a time — close the other PenguinHarness server or bot script using it, or give this conversation a bot of its own. A getUpdates you run by hand (a curl to see what Telegram has queued) is that other program too: disable the connection here before running one. Inspecting them by hand can also discard them — any call you pass an offset to confirms everything before it, and the app's own next connect drops the backlog — so retest with a freshly sent message rather than the ones you just looked at.",
+    troubleGroupPrivacy:
+      "The bot ignores everything you say in a Telegram group? Telegram's Group Privacy is on by default, and under it a bot that is not an administrator of the group receives only commands addressed to it (such as /start@your_bot) and replies to its own messages — ordinary group messages are never delivered at all, and the connection itself looks perfectly healthy. Making the bot an administrator of that group fixes it on its own, since administrators always receive every message. Otherwise turn Group Privacy off with /setprivacy in @BotFather, then remove the bot from the group and add it back — a group it is already in does not pick up the change.",
+    /** WeChat has no group inbound at all — the answer to "I @-ed it in a group and nothing happened". */
+    troubleWeChatDirect:
+      "The WeChat channel receives direct chats only: @-mentioning the bot in a group does nothing at all. Message it directly instead.",
+    /** The QQ-only failure a user will otherwise read as "the bot is broken". */
+    troubleQQPassive:
+      "No replies arriving in QQ? QQ only lets a bot answer a message you just sent: a turn started in the web app is not mirrored there, and replies stop being deliverable a few minutes after your last QQ message. Send another message in QQ to continue.",
+    troubleNoGroupInbound:
+      "Sending in a group but the panel still says no message has arrived? Read that line as evidence only about a message sent after it: it covers the current connection alone, and disabling and re-enabling the connection — or saving the credential again — opens a new one and starts it over. So send a fresh one now. If the line still reports nothing, Telegram is not delivering it and nothing on this machine can change that: confirm the bot is still in that group; if you have just turned Group Privacy off in @BotFather, remove the bot from the group and add it back, because an existing group does not pick up the change; and confirm nothing else is polling the same token — including a getUpdates you ran yourself (see above). Telegram channel posts are not supported either — this connection handles groups and direct chats only.",
+  },
+
   /** Subagents side panel: call-graph of the latest Task + the selected child conversation. */
   subagentPanel: {
     topologyLabel: "Call graph",
@@ -1692,6 +2444,7 @@ Scenarios:
     nodeRunning: "running",
     nodeDone: "done",
     openAsSession: "Jump to this session",
+    subagentGone: "This subagent session no longer exists and could not be revived",
   },
 
   files: {
@@ -1702,21 +2455,65 @@ Scenarios:
     previewNotIsolatedHint:
       "This address has no separate preview origin, so the page opens sandboxed: localStorage, cookies and third-party embeds will not work. Reach the app over 127.0.0.1 or localhost, or set PENGUIN_PREVIEW_ORIGIN.",
     refresh: "Refresh",
-    root: "Workspace root",
+    /** The Workspace root, as the breadcrumbs and the drop overlay name it. "." is what a
+     *  shell calls the working directory, so it needs no translation. */
+    root: ".",
     empty: "Empty directory",
     previewUnsupported: "Preview not supported for this type; download instead",
-    uploaded: "Uploaded",
-    /** Upload-overwrite confirmation: same-name files in the current directory will be replaced. */
+    uploadedCount: (n: number): string => (n === 1 ? "1 file uploaded" : `${n} files uploaded`),
+    uploading: (done: number, total: number): string => `Uploading ${done}/${total}…`,
+    /** Oversize picks are named and skipped before anything is read. */
+    uploadTooLarge: (names: string, mb: number): string =>
+      `Over the ${mb}MB upload limit, skipped: ${names}`,
+    /** A dropped folder is not a file the upload endpoint can take; it is named and skipped. */
+    folderDropSkipped: (names: string): string => `Folders cannot be uploaded, skipped: ${names}`,
+    /** Upload-overwrite confirmation: same-name files in the target directory will be replaced. */
     overwriteTitle: "Overwrite existing files",
     overwriteConfirm: (n: number): string =>
-      `The current directory already has ${n} file(s) with these names — uploading will overwrite:`,
+      `The target directory already has ${n} file(s) with these names — uploading will overwrite:`,
     loadFailed: "Failed to load",
     previewTruncated: "File too large; preview truncated, download for the full file",
-    details: "Details",
-    workspacePath: "Workspace path",
     htmlRendered: "Rendered",
     htmlSource: "Source",
     backToList: "Back to list",
+    /** The tree pane: its accessible name and the toolbar toggle's two states. */
+    treeLabel: "File tree",
+    showTree: "Show file tree",
+    hideTree: "Hide file tree",
+    /** The divider between the tree and the preview: drag, or nudge with the arrow keys. */
+    treeWidth: "Resize the file tree",
+    /** The search box above the tree; it reaches only as far as the lazy tree has been loaded. */
+    searchPlaceholder: "Search files",
+    searchClear: "Clear search",
+    searchNoMatch: "Nothing loaded matches",
+    selectFile: "Select a file to preview",
+    /** Drop overlay label; `dir` is the directory the files will land in (the root's display name for the root). */
+    dropToUpload: (dir: string): string => `Drop to upload into ${dir}`,
+    /** In-place text editing. */
+    editorLabel: (name: string): string => `Editing ${name}`,
+    /** Editor soft-wrap toggle: off means long lines scroll sideways. */
+    editorWrap: "Wrap",
+    unsaved: "Unsaved changes",
+    saveTitle: "Save (Ctrl+S / ⌘S)",
+    saveConfirmTitle: "Save file",
+    saveConfirm: (name: string): string =>
+      `Save changes to ${name}? The file in the Workspace will be overwritten.`,
+    editTooLarge: (kb: number): string =>
+      `The file is larger than ${kb}KB and cannot be edited here — download it instead`,
+    saveTooLarge: (mb: number): string =>
+      `The content exceeds the ${mb}MB write limit and was not saved`,
+    discardTitle: "Discard unsaved changes",
+    discardBody: (name: string): string => `${name} has unsaved changes. Discard them?`,
+    discard: "Discard",
+    unsavedRestored: (name: string): string => `Restored unsaved changes to ${name}`,
+    /** The file was rewritten (by the Agent, most likely) while the editor was open on it. */
+    changedOnDisk: "Changed on disk",
+    changedOnDiskHint:
+      "This file has been rewritten since you opened it — saving replaces that version with yours.",
+    conflictTitle: "File changed on disk",
+    conflictBody: (name: string): string =>
+      `${name} was rewritten after you opened it, most likely by the Agent during its turn, so nothing was saved. Overwrite it with your version, or keep editing and copy what you need out first — either way your text is kept.`,
+    overwriteAnyway: "Overwrite",
   },
 
   usage: {
@@ -1764,10 +2561,29 @@ Scenarios:
     errorsOlder: "Older",
     errorsPageOf: (page: number, pages: number, total: number) =>
       `Page ${page} / ${pages} · ${total} total`,
+    /** Clearing the table: the action, and the confirm that must name exactly what goes. */
+    errorsClear: "Clear",
+    errorsClearTitle: "Clear error records",
+    errorsClearRangePreset: (preset: "1h" | "1d" | "7d" | "30d" | "90d"): string =>
+      ({
+        "1h": "in the last hour",
+        "1d": "in the last 24 hours",
+        "7d": "in the last 7 days",
+        "30d": "in the last 30 days",
+        "90d": "in the last 90 days",
+      })[preset],
+    errorsClearRangeCustom: (from: string, to: string): string => `between ${from} and ${to}`,
+    errorsClearScope: (count: number, range: string): string =>
+      `Deletes this Project's ${count} error record${count === 1 ? "" : "s"} ${range}. Records outside that range are kept.`,
+    errorsClearScopeAgent: (count: number, range: string, agentId: string): string =>
+      `Deletes this Project's ${count} error record${count === 1 ? "" : "s"} for agent ${agentId} ${range}. Other agents and records outside that range are kept.`,
+    errorsClearIrreversible: "This cannot be undone.",
+    errorsClearDone: (count: number): string =>
+      `Deleted ${count} error record${count === 1 ? "" : "s"}`,
   },
 
+  /** The Trace panel's own view of a Trace file (trace-file-view / timeline-chart); the standalone browsing page these once also served is gone. */
   traces: {
-    title: "Traces",
     timeline: "Execution timeline",
     laneLLM: "Model",
     kindThinking: "thinking",
@@ -1791,25 +2607,16 @@ Scenarios:
     linkHint:
       "Hover a timeline segment or event row to cross-highlight, click a segment to jump to its message; legend highlights its kind; drag the bar below to pan/zoom",
     filesTitle: "Trace files",
-    selectSession: "Select a Session on the left",
     toolCalls: "Tool calls",
     taskInput: "Input tokens this turn",
     taskOutput: "Output tokens this turn",
     cacheHit: "Cache hits",
     hitRate: "Hit rate",
     compactions: "compactions",
-    empty: "No Traces for this agent",
     inProgress: "in progress",
     systemPrompt: "System prompt",
     toolDefs: (n: number) => `Tool definitions (${n})`,
     exportFile: "Export",
-    importTrace: "Import Trace",
-    /** Import dialog: which Agent receives the file (the endpoint is per-Agent). */
-    importAgent: "Import into Agent",
-    importPickFile: "Choose file",
-    importing: "Importing…",
-    /** Client-side pre-check before reading the picked file (same cap as the server's import route). */
-    fileTooLarge: "The file exceeds the 14MB limit.",
   },
 
   benchmark: {
@@ -1870,10 +2677,15 @@ Scenarios:
         "This import would overwrite or delete memories. Confirm it to continue.",
       schedule_exists: "A scheduled task with this name already exists.",
       schedule_not_found: "This scheduled task no longer exists.",
-      unknown_skill: "This skill is not in the library.",
+      unknown_skill: "This skill is not in the selected directory.",
+      unknown_plugin: "This plugin is not in the plugin library.",
+      goal_plugin_not_installed:
+        "Goal mode needs the goal plugin — install it on this agent from the plugin library, and switch its hook package on.",
       skill_too_large: "This skill directory exceeds the import limits.",
+      hook_too_large: "This hook package exceeds the import limits.",
       file_not_found: "This file no longer exists.",
-      not_pending: "This message already went out and can no longer be recalled.",
+      not_pending: "This steering message already reached the model and can no longer be recalled.",
+      follow_up_started: "This follow-up already started and can no longer be recalled.",
       file_too_large: "The file is too large.",
       too_many_files: "Too many files attached to one message.",
       payload_too_large: "The request is too large.",
@@ -1912,6 +2724,26 @@ Scenarios:
       trace_not_found: "This Trace file no longer exists.",
       trace_session_exists:
         "This agent already has a Session with that id; a duplicate Trace cannot be imported.",
+      feishu_secret_required: "App Secret is required.",
+      feishu_not_bound: "This Session has no Feishu binding yet.",
+      feishu_no_chat: "No Feishu message received yet — message the bot once in Feishu first.",
+      feishu_send_failed: "Sending the Feishu message failed.",
+      telegram_token_required: "Bot Token is required.",
+      telegram_token_invalid: "The Bot Token is malformed: it looks like <digits>:<secret>.",
+      telegram_not_bound: "This Session has no Telegram binding yet.",
+      telegram_no_chat:
+        "No Telegram message received yet — message the bot once in Telegram first.",
+      telegram_send_failed: "Sending the Telegram message failed.",
+      another_channel_enabled:
+        "Another channel's connection is enabled on this conversation: disable it first.",
+      // Deliberately names nothing about the other conversation: it may live in a Project
+      // this user cannot see, and the remedy does not depend on knowing which one it is.
+      account_enabled_elsewhere:
+        "This bot's connection is enabled on another conversation: turn it off there first.",
+      messaging_disable_before_clear:
+        "Disable this channel's connection before clearing its credential.",
+      messaging_disable_before_scan:
+        "Disable this channel's connection before rebinding it by scan.",
     },
   },
 };

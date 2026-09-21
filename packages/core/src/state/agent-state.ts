@@ -15,11 +15,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
-  loadPreinstalledSkills,
+  loadPreinstalledPlugins,
   parseSkillFrontmatter,
+  type HookManifest,
+  type LibraryPlugin,
   type SkillMetadata,
-} from "@prismshadow/penguin-skills";
-import type { ToolConfig, ToolDefinitionConfig } from "../interfaces.js";
+} from "../plugins/index.js";
+import type { ToolConfig, ToolDefinitionConfig } from "../interfaces/index.js";
+import { atomicWriteFile } from "../internal/atomic-write.js";
 import {
   AGENT_ID_PLACEHOLDER,
   AGENTS_MD_PLACEHOLDER,
@@ -68,6 +71,7 @@ import {
   agentStateDir,
   DEFAULT_AGENT_ID,
   DEFAULT_PROJECT_ID,
+  hooksDir,
   memoryDir,
   resolveRoot,
   scheduleDir,
@@ -100,6 +104,7 @@ export interface AgentState {
   agentId: string;
   stateDir: string;
   systemConfig: SystemConfig;
+  /** `AGENTS.md` as read when the State was loaded. A Session never runs on a State object it did not load itself: every model context is assembled from a fresh `loadAgentState` (see Agent.createSession). */
   agentsMd: string;
 }
 
@@ -121,20 +126,36 @@ export interface SessionEnvironmentValues {
   date: string;
 }
 
+/** Reads the Agent's `AGENTS.md` as it is on disk right now; a missing file reads as the default content (see `loadAgentState`). */
+export async function readAgentsMd(
+  root: string,
+  projectId: string,
+  agentId: string,
+): Promise<string> {
+  const mdPath = agentsMdPath(root, projectId, agentId);
+  return (await fileExists(mdPath)) ? await fs.readFile(mdPath, "utf8") : defaultAgentsMd();
+}
+
 /**
- * Loads or initializes Agent State.
+ * THE Agent State loader — the one function behind initialization and rotation alike.
  *
- * When root/project/agent are omitted, `resolveRoot()` and the default constants are used. If
- * `system_config.yaml` doesn't exist, the directory is treated as empty and initialized;
- * otherwise the existing content is loaded. `preset` only takes effect on the initialization
- * path (name/description/AGENTS.md overrides and extra Skills) and is ignored when loading an
- * existing Agent — existing config is never overwritten.
+ * Loads the State as it is on disk right now (`system_config.yaml` and `AGENTS.md`). With
+ * `init` given and no `system_config.yaml` present, the directory is treated as a new Agent
+ * and initialized first (structure, default config, preinstalled Skills; `init.preset`
+ * applies there only) — the create-or-load entry `createAgent` and project provisioning use.
+ * Without `init`, a missing Agent throws: the other caller is a model context opening —
+ * Session creation, the context a completed compaction opens, a resume that finds its
+ * context closed — which must never re-create a deleted Agent as a side effect. Either way
+ * an edit to the Agent State lands in the next context and never in the one that is
+ * running; the snapshot a long-lived Agent object holds is not what a Session runs on.
+ * Docs: /docs/agent-loop § "Compaction".
  */
-export async function loadOrInitAgentState(opts?: {
+export async function loadAgentState(opts?: {
   agentId?: string;
   projectId?: string;
   root?: string;
-  preset?: AgentPreset;
+  /** Initialize a not-yet-initialized Agent instead of throwing (`preset` applies on that path only; an existing Agent is never overwritten). */
+  init?: { preset?: AgentPreset };
 }): Promise<AgentState> {
   const root = opts?.root ?? resolveRoot();
   const projectId = opts?.projectId ?? DEFAULT_PROJECT_ID;
@@ -146,15 +167,10 @@ export async function loadOrInitAgentState(opts?: {
 
   const stateDir = agentStateDir(root, projectId, agentId);
   const configPath = systemConfigPath(root, projectId, agentId);
-  const mdPath = agentsMdPath(root, projectId, agentId);
-
-  let systemConfig: SystemConfig;
-  let agentsMd: string;
 
   if (await fileExists(configPath)) {
-    // Load path: read the existing system_config.yaml and AGENTS.md.
-    const rawConfig = await fs.readFile(configPath, "utf8");
-    const parsed = parseYaml(rawConfig) as unknown;
+    // Load path: the State as it is on disk.
+    const parsed = parseYaml(await fs.readFile(configPath, "utf8")) as unknown;
     // Defensive check: if the file is empty/corrupted, parseYaml may return null/a non-object,
     // or system_prompt may be missing — otherwise "undefined" would get spliced into the system
     // Prompt. Throw a clear error when validation fails.
@@ -167,52 +183,61 @@ export async function loadOrInitAgentState(opts?: {
         `Invalid Agent State config: ${configPath} is empty, corrupted, or missing the system_prompt field.`,
       );
     }
-    systemConfig = parsed as SystemConfig;
-    agentsMd = (await fileExists(mdPath)) ? await fs.readFile(mdPath, "utf8") : defaultAgentsMd();
-  } else {
-    // Init path: create the directory structure and write default config (preset only takes effect here).
-    await Promise.all([
-      fs.mkdir(stateDir, { recursive: true }),
-      fs.mkdir(toolsDir(root, projectId, agentId), { recursive: true }),
-      // Creates memory/user/ (and memory/ above it) with an empty MEMORY.md, so the User scope
-      // exists from the Agent's first day; Workspace scopes appear at Session creation.
-      ensureUserMemoryDir(root, projectId, agentId),
-      fs.mkdir(skillsDir(root, projectId, agentId), { recursive: true }),
-      fs.mkdir(scratchpadDir(root, projectId, agentId), { recursive: true }),
-    ]);
-    const preset = opts?.preset;
-    systemConfig = {
-      ...defaultSystemConfig(),
-      ...(preset?.name !== undefined ? { name: preset.name } : {}),
-      ...(preset?.description !== undefined ? { description: preset.description } : {}),
+    return {
+      root,
+      projectId,
+      agentId,
+      stateDir,
+      systemConfig: parsed as SystemConfig,
+      agentsMd: await readAgentsMd(root, projectId, agentId),
     };
-    agentsMd = preset?.agentsMd ?? defaultAgentsMd();
-    // Only installs the Skills specified by preset (a plain newly created Agent gets none
-    // pre-installed). A default_agent with no preset (e.g. created on first CLI run) still gets
-    // the library's preinstalled set (Skills marked `preinstall: false` stay manual-install) —
-    // the install policy follows Agent identity, not whether creation came from the server or
-    // was done directly via SDK/CLI.
-    // Skills have no dedicated tool: metadata is injected via {{SKILL_METADATA}}, and the model
-    // reads SKILL.md with shell and follows it.
-    const skills =
-      opts?.preset === undefined && agentId === DEFAULT_AGENT_ID
-        ? loadPreinstalledSkills()
-        : (opts?.preset?.skills ?? []);
-    await Promise.all([
-      fs.writeFile(mdPath, agentsMd, "utf8"),
-      ...skills.map((skill) => installSkill(root, projectId, agentId, skill)),
-      // The example Benchmark is only provisioned alongside default_agent (so the evaluation
-      // center has data out of the box): idempotently skipped if benchmarks/ already exists,
-      // and not created for plain Agents.
-      ...(agentId === DEFAULT_AGENT_ID
-        ? [provisionExampleBenchmark(root, projectId, agentId)]
-        : []),
-    ]);
-    // system_config.yaml is written last: its existence is the "initialization complete" marker
-    // (the load/init decision point). If this fails partway (disk full / crash), the next run
-    // still takes the init path and self-heals, so no half-initialized state with missing Skills is left behind.
-    await fs.writeFile(configPath, stringifyYaml(systemConfig), "utf8");
   }
+
+  if (!opts?.init) {
+    throw new Error(`Agent State is not initialized: ${configPath} does not exist.`);
+  }
+
+  // Init path: create the directory structure and write default config (preset only takes effect here).
+  await Promise.all([
+    fs.mkdir(stateDir, { recursive: true }),
+    fs.mkdir(toolsDir(root, projectId, agentId), { recursive: true }),
+    // Creates memory/user/ (and memory/ above it) with an empty MEMORY.md, so the User scope
+    // exists from the Agent's first day; Workspace scopes appear at Session creation.
+    ensureUserMemoryDir(root, projectId, agentId),
+    fs.mkdir(skillsDir(root, projectId, agentId), { recursive: true }),
+    fs.mkdir(hooksDir(root, projectId, agentId), { recursive: true }),
+    fs.mkdir(scratchpadDir(root, projectId, agentId), { recursive: true }),
+  ]);
+  const preset = opts.init.preset;
+  const systemConfig: SystemConfig = {
+    ...defaultSystemConfig(),
+    ...(preset?.name !== undefined ? { name: preset.name } : {}),
+    ...(preset?.description !== undefined ? { description: preset.description } : {}),
+  };
+  const agentsMd = preset?.agentsMd ?? defaultAgentsMd();
+  // Only installs the plugins specified by preset (a plain newly created Agent gets none
+  // pre-installed). A default_agent with no preset (e.g. created on first CLI run) still gets
+  // the library's preinstalled set (plugins marked `preinstall: false` stay manual-install) —
+  // the install policy follows Agent identity, not whether creation came from the server or
+  // was done directly via SDK/CLI.
+  // Skills have no dedicated tool: metadata is injected via {{SKILL_METADATA}}, and the model
+  // reads SKILL.md with shell and follows it. Hook packages run at the loop's hook points.
+  const plugins =
+    preset === undefined && agentId === DEFAULT_AGENT_ID
+      ? loadPreinstalledPlugins()
+      : (preset?.plugins ?? []);
+  await Promise.all([
+    atomicWriteFile(agentsMdPath(root, projectId, agentId), agentsMd, { followSymlinks: true }),
+    ...plugins.map((plugin) => installPlugin(root, projectId, agentId, plugin)),
+    // The example Benchmark is only provisioned alongside default_agent (so the evaluation
+    // center has data out of the box): idempotently skipped if benchmarks/ already exists,
+    // and not created for plain Agents.
+    ...(agentId === DEFAULT_AGENT_ID ? [provisionExampleBenchmark(root, projectId, agentId)] : []),
+  ]);
+  // system_config.yaml is written last: its existence is the "initialization complete" marker
+  // (the load/init decision point). If this fails partway (disk full / crash), the next run
+  // still takes the init path and self-heals, so no half-initialized state with missing Skills is left behind.
+  await atomicWriteFile(configPath, stringifyYaml(systemConfig), { followSymlinks: true });
 
   return { root, projectId, agentId, stateDir, systemConfig, agentsMd };
 }
@@ -220,9 +245,10 @@ export async function loadOrInitAgentState(opts?: {
 /**
  * Initializes a Project's built-in Agent (the only built-in Agent: default_agent).
  *
- * Calls loadOrInitAgentState for each one: an Agent whose directory already exists (including a
- * default_agent created earlier by the CLI) is only loaded, never overwritten (preset only
- * takes effect on initialization). Returns the list of built-in Agent ids.
+ * Calls the init-enabled `loadAgentState` for each one: an Agent whose directory already
+ * exists (including a default_agent created earlier by the CLI) is only loaded, never
+ * overwritten (preset only takes effect on initialization). Returns the list of built-in
+ * Agent ids.
  */
 export async function provisionProjectAgents(opts?: {
   root?: string;
@@ -230,11 +256,11 @@ export async function provisionProjectAgents(opts?: {
 }): Promise<string[]> {
   const agentIds: string[] = [];
   for (const { agentId, preset } of builtinProjectAgentPresets()) {
-    await loadOrInitAgentState({
+    await loadAgentState({
       ...(opts?.root !== undefined ? { root: opts.root } : {}),
       ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
       agentId,
-      preset,
+      init: { preset },
     });
     agentIds.push(agentId);
   }
@@ -254,7 +280,7 @@ export async function provisionProjectAgents(opts?: {
  * preserved (the file is rewritten from the default object). Other Agent State files
  * (AGENTS.md, skills/, vault, memory/ …) are untouched. Returns the config written.
  *
- * Requires an existing Agent: unlike `loadOrInitAgentState` this never initializes a new
+ * Requires an existing Agent: unlike an init-enabled `loadAgentState` this never initializes a new
  * one — it throws when `system_config.yaml` is missing.
  */
 export async function resetSystemConfigToDefaults(
@@ -279,7 +305,7 @@ export async function resetSystemConfigToDefaults(
     ...defaultSystemConfig(),
     version: agentStateVersion(prev),
   };
-  await fs.writeFile(configPath, stringifyYaml(next), "utf8");
+  await atomicWriteFile(configPath, stringifyYaml(next), { followSymlinks: true });
   return next;
 }
 
@@ -448,9 +474,10 @@ function assertSafeSkillFile(rel: string): void {
 
 /**
  * Installs a Skill into the target Agent: writes `skills/<name>/SKILL.md` verbatim (the full
- * SKILL.md content including frontmatter, ensuring a trailing newline). An optional icon.svg and
- * any auxiliary `files` the SKILL.md references (e.g. `reference/API.md`, subdirectories
- * preserved) are written alongside it. The directory is replaced wholesale first, so reinstalling
+ * SKILL.md content including frontmatter, ensuring a trailing newline). An optional icon.svg
+ * (a library skill's is its plugin's icon, stamped by the loader; a user-authored or zip-imported
+ * skill's is its own) and any auxiliary `files` the SKILL.md references (e.g. `reference/API.md`,
+ * subdirectories preserved) are written alongside it. The directory is replaced wholesale, so reinstalling
  * updates to the latest content and drops files the new version no longer ships — the directory
  * content always matches the Skill being installed. Each file path is checked to stay within the
  * skill directory before anything is written.
@@ -468,26 +495,51 @@ export async function installSkill(
   const auxiliary = Object.entries(skill.files ?? {});
   for (const [rel] of auxiliary) assertSafeSkillFile(rel);
   const dir = path.join(skillsDir(root, projectId, agentId), skill.name);
-  // Clean replace: drop the old directory so no stale file survives a reinstall (same semantics
-  // as the archive route), then write SKILL.md, the optional icon, and every auxiliary file.
-  await fs.rm(dir, { recursive: true, force: true });
-  await fs.mkdir(dir, { recursive: true });
   const content = skill.content.endsWith("\n") ? skill.content : `${skill.content}\n`;
-  const writes: Array<Promise<unknown>> = [
-    fs.writeFile(path.join(dir, "SKILL.md"), content, "utf8"),
+  const files: Array<[string, string]> = [
+    ["SKILL.md", content],
+    ...(skill.icon !== undefined ? ([["icon.svg", skill.icon]] as Array<[string, string]>) : []),
+    ...auxiliary,
   ];
-  if (skill.icon !== undefined) {
-    writes.push(fs.writeFile(path.join(dir, "icon.svg"), skill.icon, "utf8"));
-  }
-  for (const [rel, data] of auxiliary) {
-    const file = path.join(dir, rel);
-    writes.push(
-      fs
-        .mkdir(path.dirname(file), { recursive: true })
-        .then(() => fs.writeFile(file, data, "utf8")),
+  // Clean replace: no stale file survives a reinstall (same semantics as the archive route).
+  await replaceSkillDirectory(dir, files);
+}
+
+/**
+ * Replaces one Skill directory with exactly `files` (relative path → content, subdirectories
+ * created as needed). Everything is written into a staging directory and swapped in as the last
+ * step, so an interrupted install cannot leave a half-written Skill standing under the real name
+ * — the loader's only completeness criterion is that `<name>/SKILL.md` exists, which a directory
+ * written file-by-file satisfies long before it is complete. The staging name is dot-prefixed
+ * (never a valid Skill name, so it is skipped by the listings) and is cleared first, so a
+ * leftover from an earlier crash is never merged into this install.
+ *
+ * Shared with the server's archive-import route, which installs the same directory from a zip.
+ */
+export async function replaceSkillDirectory(
+  dir: string,
+  files: Iterable<[string, string | Uint8Array]>,
+): Promise<void> {
+  const staging = `${path.join(path.dirname(dir), `.${path.basename(dir)}`)}.incoming`;
+  await fs.rm(staging, { recursive: true, force: true });
+  await fs.mkdir(staging, { recursive: true });
+  try {
+    await Promise.all(
+      [...files].map(async ([rel, data]) => {
+        const file = path.join(staging, rel);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, data);
+      }),
     );
+    // rename(2) refuses to replace a non-empty directory, so the old one goes first. The window
+    // between the two is the one case this cannot make atomic; it is bounded by a single rm and
+    // leaves the Skill absent rather than corrupt.
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rename(staging, dir);
+  } catch (err) {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
   }
-  await Promise.all(writes);
 }
 
 /** Uninstalls a Skill: deletes the entire `skills/<name>/` directory; idempotent, no error if it doesn't exist. */
@@ -508,7 +560,7 @@ export async function removeSkill(
 
 /** An installed Skill entry: frontmatter metadata (including an optional short description) + the optional icon.svg content in the directory. */
 export interface InstalledSkill extends SkillMetadata {
-  /** The raw content of `skills/<name>/icon.svg` (a custom icon copied alongside SKILL.md at install time); the field is omitted when missing (the frontend falls back to a default book icon). */
+  /** The raw content of `skills/<name>/icon.svg` — the plugin's icon for a library install, a custom one for a user-authored skill — copied alongside SKILL.md at install time; the field is omitted when missing (the frontend then draws the book glyph). */
   icon?: string;
 }
 
@@ -539,6 +591,9 @@ export async function listInstalledSkills(
   const skills: InstalledSkill[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
+    // A Skill name never starts with a dot (assertValidId), so a dot-prefixed directory is
+    // this Agent's staging directory, mid-install or left behind by an interrupted one.
+    if (entry.name.startsWith(".")) continue;
     let raw: string;
     try {
       raw = await fs.readFile(path.join(dir, entry.name, "SKILL.md"), "utf8");
@@ -558,12 +613,141 @@ export async function listInstalledSkills(
     // injected name, and the API couldn't uninstall it either.
     const parsed = parseSkillFrontmatter(raw);
     skills.push({
-      ...(parsed ?? { description: "", version: 1, updated: "" }),
+      ...(parsed ?? { description: "", version: "" }),
       name: entry.name,
       ...(icon !== undefined ? { icon } : {}),
     });
   }
   return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Installs one library plugin: every skill it ships through `installSkill`, and its hook
+ * package (when it has one) through `installHook` — the same writers the library routes use,
+ * so a plugin picked at Agent creation and one installed from the library land identically.
+ * The plugin's icon lands with both: stamped onto each skill by the loader, and written beside
+ * the hook package's manifest here.
+ */
+export async function installPlugin(
+  root: string,
+  projectId: string,
+  agentId: string,
+  plugin: LibraryPlugin,
+): Promise<void> {
+  for (const skill of plugin.skills) await installSkill(root, projectId, agentId, skill);
+  if (plugin.hooks) {
+    await installHook(
+      root,
+      projectId,
+      agentId,
+      plugin.hooks.manifest,
+      plugin.hooks.files,
+      plugin.icon,
+    );
+  }
+}
+
+/** The manifest of the hook package directory `dir`, or null when there is no parseable `hooks.json` (then it is not a hook package). */
+async function readHookManifest(dir: string): Promise<HookManifest | null> {
+  try {
+    return JSON.parse(await fs.readFile(path.join(dir, "hooks.json"), "utf8")) as HookManifest;
+  } catch {
+    return null;
+  }
+}
+
+/** Serializes a manifest the way every writer of `hooks.json` does (pretty-printed, trailing newline). */
+function hookManifestText(manifest: HookManifest): string {
+  return `${JSON.stringify(manifest, null, 2)}\n`;
+}
+
+/**
+ * Installs a hook package as `hooks/<name>/`: the manifest as `hooks.json`, the plugin's
+ * `icon.svg` when it has one (the installed package shows its plugin's icon, the way an
+ * installed skill does), plus the package's files (relative path → content, subdirectories
+ * preserved), replacing the whole directory like a skill install does. Each file path is
+ * checked to stay within the directory.
+ * Docs: /docs/skills § "Hooks".
+ */
+export async function installHook(
+  root: string,
+  projectId: string,
+  agentId: string,
+  manifest: HookManifest,
+  files: Record<string, string>,
+  icon?: string,
+): Promise<void> {
+  assertValidId("project_id", projectId);
+  assertValidId("agent_id", agentId);
+  assertValidId("skill_name", manifest.name);
+  for (const rel of Object.keys(files)) assertSafeSkillFile(rel);
+  const dir = path.join(hooksDir(root, projectId, agentId), manifest.name);
+  await replaceSkillDirectory(dir, [
+    ["hooks.json", hookManifestText(manifest)],
+    ...(icon !== undefined ? ([["icon.svg", icon]] as Array<[string, string]>) : []),
+    ...Object.entries(files),
+  ]);
+}
+
+/** Uninstalls a hook package: deletes the entire `hooks/<name>/` directory; idempotent. */
+export async function removeHook(
+  root: string,
+  projectId: string,
+  agentId: string,
+  name: string,
+): Promise<void> {
+  assertValidId("project_id", projectId);
+  assertValidId("agent_id", agentId);
+  assertValidId("skill_name", name);
+  await fs.rm(path.join(hooksDir(root, projectId, agentId), name), {
+    recursive: true,
+    force: true,
+  });
+}
+
+/** An installed hook package: its manifest plus the directory its commands resolve against. */
+export interface InstalledHook extends HookManifest {
+  dir: string;
+  /** The raw content of `hooks/<name>/icon.svg` (the plugin's icon, written beside the manifest at install time); omitted when the plugin ships none. */
+  icon?: string;
+}
+
+/**
+ * Lists the hook packages installed on the target Agent: scans `hooks/<name>/hooks.json` and
+ * reads the optional icon.svg beside it. The manifest is the installer's own output
+ * (installHook writes a HookManifest), so it is read back as one; a directory without a
+ * hooks.json is not a hook package, and the directory name is the identity (a manifest
+ * naming something else is corrected). Sorted by name; [] when hooks/ doesn't exist.
+ */
+export async function listInstalledHooks(
+  root: string,
+  projectId: string,
+  agentId: string,
+): Promise<InstalledHook[]> {
+  assertValidId("project_id", projectId);
+  assertValidId("agent_id", agentId);
+  const base = hooksDir(root, projectId, agentId);
+  let entries;
+  try {
+    entries = await fs.readdir(base, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const hooks: InstalledHook[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const dir = path.join(base, entry.name);
+    const manifest = await readHookManifest(dir);
+    if (manifest === null) continue;
+    let icon: string | undefined;
+    try {
+      icon = await fs.readFile(path.join(dir, "icon.svg"), "utf8");
+    } catch {
+      // No icon.svg: the plugin shipped none.
+    }
+    hooks.push({ ...manifest, name: entry.name, dir, ...(icon !== undefined ? { icon } : {}) });
+  }
+  return hooks.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**
@@ -602,17 +786,22 @@ export async function listScheduleNames(
 }
 
 /**
- * Windows compatibility fallback for pre-`{{SHELL}}` system prompt templates.
+ * Compatibility fallback for pre-`{{SHELL}}` system prompt templates.
  *
  * `system_config.yaml` is baked at Agent creation and never auto-upgraded, so an Agent created
  * before the `{{SHELL}}` placeholder existed never tells its model which shell `exec_command`
- * speaks — and on Windows (where the shell may be PowerShell, not bash) the model then keeps
- * emitting bash syntax into the wrong shell. When the platform is win32 and the template carries
- * no `{{SHELL}}` placeholder, inject a `- Shell: <shell>` line into the assembled prompt at
- * render time: right after the Environment section heading when one exists, else appended as a
- * minimal final line. In-memory only — the stored template is never rewritten. On POSIX the
- * assembled prompt stays byte-identical (bash was always implied there), and a prompt that
- * already carries the exact line is left untouched (idempotent).
+ * speaks. Such a template was written when bash was the only shell commands ever ran in, so the
+ * model keeps emitting bash syntax into whatever the session actually resolved — PowerShell on
+ * Windows, and zsh / dash / sh on a POSIX box that has no bash. When the resolved shell is not
+ * bash and the template carries no `{{SHELL}}` placeholder, inject a `- Shell: <shell>` line
+ * into the assembled prompt at render time: right after the Environment section heading when
+ * one exists, else appended as a minimal final line. In-memory only — the stored template is
+ * never rewritten, and a prompt that already carries a `- Shell:` line is left untouched
+ * (idempotent).
+ *
+ * The gate is the resolved shell, not the platform: wherever bash resolved — the overwhelmingly
+ * common case on every platform — the assembled prompt stays byte-identical, because bash is
+ * precisely what these templates already imply.
  *
  * Retirement condition: remove this fallback once pre-`{{SHELL}}` Agent configs (created before
  * the placeholder shipped in PR #79) are no longer expected in the wild.
@@ -622,8 +811,9 @@ function withShellLineFallback(
   template: string,
   sessionEnvironment?: SessionEnvironmentValues,
 ): string {
-  if (sessionEnvironment?.platform !== "win32") return assembled;
-  if (!sessionEnvironment.shell) return assembled;
+  if (!sessionEnvironment?.shell) return assembled;
+  // Bash is what a pre-`{{SHELL}}` template already implies; only a different shell needs saying.
+  if (sessionEnvironment.shell === "bash") return assembled;
   if (template.includes(SHELL_PLACEHOLDER)) return assembled; // The template already renders the line itself.
   // Any existing `- Shell:` line means the model is already told a shell — including a custom
   // template hardcoding a different value on purpose; never add a second, contradicting line.
@@ -649,8 +839,9 @@ const SECTION_PLACEHOLDER_PATTERN = /\{\{(?:MEMORY|VAULT|SKILLS|SCHEDULES)\}\}/g
  * template, and the # Vault / # Skills / # Memory / # Scheduled Tasks statements live in the
  * editable `vault.prompt` / `skills.prompt` / `memory.prompt` / `schedules.prompt` config (the
  * Prompt is fully transparent and editable via `system_config.yaml`). Other files in Agent
- * State / Workspace are never auto-injected. Sole exception: on win32 a template without
- * `{{SHELL}}` gets a `- Shell:` line injected at render time (see `withShellLineFallback`).
+ * State / Workspace are never auto-injected. Sole exception: a template without `{{SHELL}}`
+ * gets a `- Shell:` line injected at render time when the resolved shell is not bash (see
+ * `withShellLineFallback`).
  *
  * `{{VAULT}}` expands to the rendered `vault.prompt` (its `{{VAULT_KEYS}}` carrying the
  * key-name list — names only, values never enter the context), `{{SKILLS}}` to `skills.prompt`
@@ -749,9 +940,10 @@ export function assembleSystemPrompt(
 /**
  * Filters builtin tool entries by the session model's type: entries with `forModel: "vision"` are
  * only used for models that support images (vision models), `forModel: "text-only"` is only for
- * text-only models (e.g. choosing between read_image / describe_image); unlabeled entries are
- * available to all models.
- * Docs: /docs/tools § "Image tools".
+ * text-only models; unlabeled entries are available to all models. The built-in defaults label
+ * no entry (read_file serves both classes), so this only acts on configs that declare their own
+ * per-class entries.
+ * Docs: /docs/tools § "Configuration fields".
  */
 export function selectBuiltinToolsForModel(
   tools: ToolDefinitionConfig[],

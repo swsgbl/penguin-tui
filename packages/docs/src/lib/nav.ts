@@ -36,7 +36,7 @@ export const DOCS_NAV: DocsSectionDef[] = [
       { slug: "introduction" },
       {
         slug: "quickstart",
-        children: ["quickstart-desktop", "quickstart-cli", "quickstart-sdk"],
+        children: ["quickstart-desktop", "quickstart-cli", "quickstart-docker", "quickstart-sdk"],
       },
     ],
   },
@@ -45,6 +45,7 @@ export const DOCS_NAV: DocsSectionDef[] = [
     id: "design",
     pages: pages(
       "architecture",
+      "server-boot",
       "omni-message",
       "agent-loop",
       "message-flow",
@@ -55,7 +56,7 @@ export const DOCS_NAV: DocsSectionDef[] = [
       "sessions-and-traces",
     ),
   },
-  { id: "reference", pages: pages("cli", "server-api", "configuration") },
+  { id: "reference", pages: pages("cli", "server-api", "configuration", "security") },
 ];
 
 /** All slugs in display order — each parent immediately followed by its children. */

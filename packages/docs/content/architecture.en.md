@@ -29,7 +29,7 @@ PenguinHarness is a pnpm monorepo whose center is the execution engine in `@pris
 | `packages/cli` | Terminal Human implementation: REPL and one-shot runs, embeds core in-process |
 | `packages/server` | Web Human implementation: HTTP for input and approvals, SSE for the output stream |
 | `packages/web` | Rendering SPA: streams by the OmniMessage protocol, contains no engine logic |
-| `packages/skills` | The built-in skill library (a set of `SKILL.md` files) |
+| `plugins/*` | The built-in plugin library, one package per plugin: skills (`SKILL.md` directories) and session hooks (script packages), loaded by core |
 
 ## Division of responsibilities
 
@@ -48,7 +48,7 @@ Item by item (design → owner → carrying file or module):
 | --- | --- | --- |
 | The OmniMessage protocol, message parsing and partial aggregation | SDK | `core/src/omnimessage/` — see [The OmniMessage Protocol](/omni-message) |
 | The ReAct loop, carry-over, reconnect, compaction | SDK | `core/src/engine/context-engine.ts` — see [The Agent Loop](/agent-loop) |
-| The approval mechanism (one decision per tool_call) | SDK | `ApproveFn` (`core/src/interfaces.ts`); the concrete mode is injected by CLI/Server |
+| The approval mechanism (one decision per tool_call) | SDK | `ApproveFn` (`core/src/interfaces/shared.ts`); the concrete mode is injected by CLI/Server |
 | Tool execution and centralized close-out | SDK | `core/src/environment/` — see [Tools & Approval](/tools) |
 | Model access (provider protocol adaptation) | SDK → AgentHub | `core/src/llm/` + `@prismshadow/agenthub` — see [Models & Providers](/models) |
 | Trace writing and Session-recovery logic | SDK | `core/src/trace/` (the records themselves live in the file layer) |
@@ -59,7 +59,7 @@ Item by item (design → owner → carrying file or module):
 | Approval-mode persistence and manual decisions | Server | `server/src/runtime/approvals.ts` + SQLite |
 | Usage persistence and cost statistics | Server | `server/src/runtime/usage-recorder.ts`, `services/usage-service.ts` |
 | Agent behavior definition (prompts, runtime params) | File layer | `agent_state/system_config.yaml`, `AGENTS.md` — see the [Configuration Reference](/configuration) |
-| Skills | File layer | `agent_state/skills/<name>/SKILL.md` — see [Skills](/skills) |
+| Skills, hooks | File layer | `agent_state/skills/<name>/SKILL.md`, `agent_state/hooks/<name>/hooks.json` — see [Skills & Plugins](/skills) |
 | Secrets | File layer | Vault: `agent_state/.vault.toml`; model credentials: `.project_config.toml` (both 0600) |
 | The model table and the default model | File layer | `<project>/.project_config.toml` |
 | Run history (the sole source of truth for recovery) | File layer | `traces/<date>/<session>_<index>.jsonl` — see [Sessions & Traces](/sessions-and-traces) |
@@ -89,7 +89,6 @@ packages/
 ├── cli/src                         # commander entry + run / chat / config / serve commands and approval prompts
 ├── server/src                      # app assembly · db (node:sqlite) · auth · http/routes · runtime · services
 ├── web/src                         # api client · state · lib/omni stream rendering · components · feature pages
-├── skills/                         # loader + the skills/<name>/SKILL.md library
 ├── landing/                        # the product landing page (with the blog)
 └── docs/                           # this documentation site
 ```
@@ -132,4 +131,4 @@ The Server keeps an additional SQLite index (users, authorization, usage stats) 
 - **Errors converge into messages**: the LLM and Environment never throw into the engine; results carry a six-value `stop_reason` (`completed | failed | aborted | timeout | malformed | auth`), and every LLM-side status except `auth` triggers an in-run reconnect (`failed / timeout / malformed`, up to 5 times with an exponential-with-ceiling backoff). `auth` is the one terminal class: a rejected credential cannot be retried into working. Retrying `failed` is a policy choice — the status itself is still reported as `failed`.
 - **A thin model layer**: core defines only `LLMInterface`; provider adaptation lives entirely in AgentHub (`@prismshadow/agenthub`), which is what makes any OpenAI-compatible endpoint reachable. See [Models & Providers](/models).
 
-Source entry points: `packages/core/src/engine/context-engine.ts`, `packages/core/src/interfaces.ts`.
+Source entry points: `packages/core/src/engine/context-engine.ts`, `packages/core/src/interfaces/`.

@@ -26,6 +26,16 @@ Requirement IDs are stable (`R#`); each row links its verification. Status legen
 | R17 | Input box soft-wraps long lines at the box width | ✅ | unit (wrapEditorView) + probe (96+14 split) |
 | R18 | Quiet transcript: stats/MCP/tool-list run-state hidden | ✅ | unit + e2e (hidden assertions, idle wait) |
 
+## Shipped (server-transport era, tui-v0.3.0 → v0.3.1)
+
+| ID | Requirement | Status | Verified by |
+| --- | --- | --- | --- |
+| R19 | Ride upstream's server transport (ServerClient/SSE/watchTask) — v0.2.8 port | ✅ | full typecheck + CLI suite + e2e real round trip |
+| R20 | Pickers' data from server REST (models/agents/skills/thinking) | ✅ | e2e pickers |
+| R21 | Mid-run `/lang` `/help` `/exit` stay commands (not steering text) | ✅ | e2e: lang switch + clean exit while the reply streams |
+| R22 | Banner at screen top on startup, scrolls naturally (no fixed header) | ✅ | e2e boot |
+| R23 | Rebase onto v0.2.10/11 (hooks/plugins/machines/new catalog) | ✅ | typecheck + 436 unit tests + e2e 8/8 on the deployed CLI |
+
 ## Backlog
 
 | ID | Requirement | Notes |
@@ -41,8 +51,10 @@ Requirement IDs are stable (`R#`); each row links its verification. Status legen
 | B9 | Session sidebar / `/sessions` picker to resume past sessions | resume currently via `--resume` |
 | B10 | Fuzz the input pipeline | random byte streams through SgrMouseFilter/PasteFilter/editor |
 
-## Progress snapshot (2026-08-21)
+## Progress snapshot (2026-09-14)
 
-15 shipped requirements, 10 backlog items. Verification standing: 329 CLI unit tests
-(47 TUI), 62 PTY e2e assertions across two suites, full monorepo typecheck / build /
-format / docs suites green on Node 24.
+23 shipped requirements (18 from tui-v0.1.0/v0.2.x, 5 from the server-transport era),
+10 backlog items. Verification standing: workspace typecheck green; CLI suite 31 files
+/ 436 tests green (`PENGUIN_LANG=en` on zh-CN machines); TUI PTY e2e 8/8 on the
+deployed v0.2.11 CLI including a real model round trip; upstream patch
+`git apply --check`-verified against a pristine v0.2.11 tree.

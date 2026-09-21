@@ -22,6 +22,7 @@ import {
   imageUrlMessage,
   requestBegin,
   requestEnd,
+  approvalDecision,
   sessionMeta,
   subagentEvent,
   tokenUsage,
@@ -29,7 +30,10 @@ import {
   toolCallOutput,
   userText,
 } from "@prismshadow/penguin-core";
-import { buildHandoffMessage } from "@prismshadow/penguin-core/markers";
+import {
+  buildBackgroundTaskDoneMessage,
+  buildHandoffMessage,
+} from "@prismshadow/penguin-core/markers";
 import type { OmniMessage, SessionMetaPayload, TokenCounts } from "@prismshadow/penguin-core";
 import { decodeCursor, encodeCursor } from "../src/services/message-window.js";
 import type { TraceService } from "../src/services/trace-service.js";
@@ -138,6 +142,8 @@ describe("messages windowed reads", () => {
       turns: 0,
       subagentTokens: 0,
       elapsedMs: 0,
+      apiMs: 0,
+      toolMs: 0,
       sessionTokens: 0,
       contextTokens: 0,
     });
@@ -220,7 +226,7 @@ describe("messages windowed reads", () => {
       // ...process died; the resume closed the span before writing anything else:
       at(
         "2026-07-20T10:01:30.000Z",
-        compactionEnd({ reason: "context", mode: "summarize", status: "failed" }),
+        compactionEnd({ reason: "context", mode: "summarize", status: "retryable" }),
       ),
       ...turn(2, 2, 2000),
     ]);
@@ -256,7 +262,7 @@ describe("messages windowed reads", () => {
         "2026-07-20T10:01:02.000Z",
         compactionEnd({ reason: "context", mode: "summarize", status: "aborted" }),
       ),
-      at("2026-07-20T10:01:03.000Z", abortEvent("aborted during compaction")),
+      at("2026-07-20T10:01:03.000Z", abortEvent("compaction_interrupted")),
       ...turn(2, 2, 2000),
     ]);
 
@@ -306,6 +312,93 @@ describe("messages windowed reads", () => {
     expect(userTexts(older.messages)).toEqual(["q1"]);
   });
 
+  it("a steered background notice never cuts a window; an idle-launched notice cuts and counts a turn", async () => {
+    // Twin of the trace-service and stream-model steered-notice cases: the four "what is one
+    // turn" implementations must agree. The steered form (delivery: steering) stays inside
+    // its unit; the unstamped form is a task's own input — a unit boundary AND an outline
+    // entry (its question is the report body, so the entry is real).
+    const steered = buildBackgroundTaskDoneMessage(
+      {
+        kind: "command",
+        id: "proc-1",
+        status: "completed",
+        detail: "exit code 0",
+        delivery: "steering",
+      },
+      "Background command finished",
+    );
+    const plain = buildBackgroundTaskDoneMessage(
+      { kind: "command", id: "proc-2", status: "failed", detail: "exit code 1" },
+      "Background command failed",
+    );
+    await writeTraceFile(root, P, A, "2026-07-20", S, 1, [
+      sessionMeta(metaPayload()),
+      ...turn(0, 1, 1000),
+      // Turn 2: reply lands, then the steered notice continues the same Task with one more request.
+      at("2026-07-20T10:01:00.000Z", userText("q2")),
+      at("2026-07-20T10:01:01.000Z", requestBegin()),
+      at("2026-07-20T10:01:02.000Z", assistantText("a2")),
+      at("2026-07-20T10:01:03.000Z", requestEnd("completed")),
+      at("2026-07-20T10:01:04.000Z", userText(steered, "harness")),
+      at("2026-07-20T10:01:05.000Z", requestBegin()),
+      at("2026-07-20T10:01:06.000Z", assistantText("noted the finish")),
+      at("2026-07-20T10:01:07.000Z", requestEnd("completed")),
+      at("2026-07-20T10:01:07.500Z", tokenUsage(counts(2000), counts(200))),
+      // Turn 3: the idle-launched notice task.
+      at("2026-07-20T10:02:00.000Z", userText(plain, "harness")),
+      at("2026-07-20T10:02:01.000Z", requestBegin()),
+      at("2026-07-20T10:02:02.000Z", assistantText("a3")),
+      at("2026-07-20T10:02:03.000Z", requestEnd("completed")),
+      at("2026-07-20T10:02:03.500Z", tokenUsage(counts(3000), counts(300))),
+    ]);
+
+    // The newest unit is the idle notice's own turn, with two entries (q1, q2) before it —
+    // the steered notice opened neither a unit nor an entry.
+    const tail = await service.readMessagesPage(P, A, S, { kind: "tail", limit: 1 });
+    expect(userTexts(tail.messages)[0]).toContain("proc-2");
+    expect(tail.prior.turns).toBe(2);
+    // The previous window is the WHOLE second turn: the cut lands at q2, never at the
+    // steered notice.
+    const older = await service.readMessagesPage(P, A, S, {
+      kind: "before",
+      cursor: decodeCursor(tail.before!)!,
+      limit: 1,
+    });
+    expect(userTexts(older.messages)[0]).toBe("q2");
+    expect(userTexts(older.messages).some((t) => t.includes("proc-1"))).toBe(true);
+    expect(older.prior.turns).toBe(1);
+  });
+
+  it("an UNSTAMPED notice in a tool-continuation gap neither cuts nor counts (pre-stamp traces)", async () => {
+    // Legacy shape: no delivery stamp, but the notice sits between a turn's tool output and
+    // the continuation request — in-task by position, mirroring the reducer and trace
+    // analysis. The window must keep the whole turn together.
+    const plain = buildBackgroundTaskDoneMessage(
+      { kind: "command", id: "proc-9", status: "completed", detail: "exit code 0" },
+      "Background command finished",
+    );
+    await writeTraceFile(root, P, A, "2026-07-20", S, 1, [
+      sessionMeta(metaPayload()),
+      ...turn(0, 1, 1000),
+      at("2026-07-20T10:01:00.000Z", userText("q2")),
+      at("2026-07-20T10:01:01.000Z", requestBegin()),
+      at("2026-07-20T10:01:02.000Z", toolCall({ name: "exec", arguments: "{}", toolCallId: "t1" })),
+      at("2026-07-20T10:01:03.000Z", requestEnd("completed")),
+      at("2026-07-20T10:01:04.000Z", toolCallOutput({ output: "launched", toolCallId: "t1" })),
+      at("2026-07-20T10:01:05.000Z", userText(plain, "harness")),
+      at("2026-07-20T10:01:06.000Z", requestBegin()),
+      at("2026-07-20T10:01:07.000Z", assistantText("done")),
+      at("2026-07-20T10:01:08.000Z", requestEnd("completed")),
+      at("2026-07-20T10:01:08.500Z", tokenUsage(counts(2000), counts(200))),
+    ]);
+    const tail = await service.readMessagesPage(P, A, S, { kind: "tail", limit: 1 });
+    // The newest unit is the WHOLE second turn — the cut lands at q2, not at the notice —
+    // and only q1 precedes it in the outline numbering.
+    expect(userTexts(tail.messages)[0]).toBe("q2");
+    expect(userTexts(tail.messages).some((t) => t.includes("proc-9"))).toBe(true);
+    expect(tail.prior.turns).toBe(1);
+  });
+
   it("a text+images send is one unit and one outline turn; banner and goal-round prompts cut but never count", async () => {
     await writeTraceFile(root, P, A, "2026-07-20", S, 1, [
       sessionMeta(metaPayload()),
@@ -326,8 +419,8 @@ describe("messages windowed reads", () => {
       at("2026-07-20T10:01:02.000Z", assistantText("a2")),
       at("2026-07-20T10:01:03.000Z", requestEnd("completed")),
       at("2026-07-20T10:01:03.500Z", tokenUsage(counts(2000), counts(200))),
-      // A goal round-2 re-send: starts a Task but opens no outline entry.
-      at("2026-07-20T10:02:00.000Z", userText("[goal]\nround: 2\nbudget: unlimited\n[/goal]\ngo")),
+      // A harness-injected input (a goal round's protocol): starts a Task but opens no outline entry.
+      at("2026-07-20T10:02:00.000Z", userText("goal round 2 protocol", "harness")),
       at("2026-07-20T10:02:01.000Z", requestBegin()),
       at("2026-07-20T10:02:02.000Z", assistantText("a3")),
       at("2026-07-20T10:02:03.000Z", requestEnd("completed")),
@@ -348,7 +441,7 @@ describe("messages windowed reads", () => {
       cursor: decodeCursor(tail.before!)!,
       limit: 1,
     });
-    expect(userTexts(goalWin.messages)[0]).toContain("[goal]");
+    expect(userTexts(goalWin.messages)[0]).toContain("goal round 2 protocol");
     expect(goalWin.prior.turns).toBe(1);
 
     const bannerWin = await service.readMessagesPage(P, A, S, {
@@ -484,10 +577,50 @@ describe("messages windowed reads", () => {
     expect(harness.shardReads.some((p) => p.includes(`${S}_001.jsonl`))).toBe(true);
   });
 
+  it("prior stats carry the elapsed breakdown, unioning parallel tools like trace-service does", async () => {
+    // The window scanner mirrors stream-model so a windowed reload lands on the same header
+    // figures as a full load. The breakdown has to be mirrored too: seeding a full elapsed time
+    // beside components covering only the loaded window would under-report against their total.
+    await writeTraceFile(root, P, A, "2026-07-20", S, 1, [
+      sessionMeta(metaPayload()),
+      at("2026-07-20T10:00:00.000Z", userText("q1")),
+      at("2026-07-20T10:00:01.000Z", requestBegin()),
+      at("2026-07-20T10:00:02.000Z", toolCall({ name: "exec", arguments: "{}", toolCallId: "t1" })),
+      at("2026-07-20T10:00:02.000Z", toolCall({ name: "read", arguments: "{}", toolCallId: "t2" })),
+      at("2026-07-20T10:00:03.000Z", approvalDecision("allow", "t1")),
+      at("2026-07-20T10:00:04.000Z", approvalDecision("allow", "t2")),
+      at("2026-07-20T10:00:05.000Z", requestEnd("completed")),
+      at("2026-07-20T10:00:09.000Z", toolCallOutput({ output: "a", toolCallId: "t1" })),
+      at("2026-07-20T10:00:11.000Z", toolCallOutput({ output: "b", toolCallId: "t2" })),
+      at("2026-07-20T10:00:11.000Z", requestBegin()),
+      at("2026-07-20T10:00:13.000Z", assistantText("a1")),
+      at("2026-07-20T10:00:13.000Z", requestEnd("completed")),
+      at("2026-07-20T10:00:13.500Z", tokenUsage(counts(1000), counts(100))),
+      ...turn(1, 2, 2000),
+    ]);
+
+    // A tail window holding only the SECOND turn: the first turn's figures ride prior.
+    const tail = await service.readMessagesPage(P, A, S, { kind: "tail", limit: 1 });
+    expect(userTexts(tail.messages)).toEqual(["q2"]);
+    // API: 01→05 less the two approval waits (1s + 2s), plus 11→13.
+    expect(tail.prior.apiMs).toBe(1_000 + 2_000);
+    // Tools: the union of [03,09] and [04,11] — 8s of wall time, not 6s + 7s summed.
+    expect(tail.prior.toolMs).toBe(8_000);
+    expect(tail.prior.elapsedMs).toBe(13_000);
+  });
+
   it("cursor edge cases: unknown shard yields an empty end-of-history page; empty sessions page cleanly", async () => {
     expect(await service.readMessagesPage(P, A, S, { kind: "tail", limit: 5 })).toEqual({
       messages: [],
-      prior: { turns: 0, subagentTokens: 0, elapsedMs: 0, sessionTokens: 0, contextTokens: 0 },
+      prior: {
+        turns: 0,
+        subagentTokens: 0,
+        elapsedMs: 0,
+        apiMs: 0,
+        toolMs: 0,
+        sessionTokens: 0,
+        contextTokens: 0,
+      },
     });
     await writeTraceFile(root, P, A, "2026-07-20", S, 1, [
       sessionMeta(metaPayload()),

@@ -1,8 +1,9 @@
 /**
  * Agent settings page "Skills" tab: the skills installed on this Agent
  * (agent_state/skills/<name>/ — the files are the single source of truth, so the list is
- * re-fetched from the API after every mutation instead of trusting client state). Rows show
- * the skill icon, name, localized short description and version/updated metadata; uninstall
+ * re-fetched from the API after every mutation instead of trusting client state). Rows lead
+ * with the icon of the plugin the skill came from (the book glyph when it has none), then
+ * the name, localized short description and version; uninstall
  * confirms first (deletes the whole directory, local edits included). The "Import skill"
  * modal offers two paths: the recommended chat install (a source field accepting a web
  * page / repo URL / local path / foreign install command — see skill-import-source.ts —
@@ -18,14 +19,11 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import type { ChangeEvent } from "react";
-import { useNavigate } from "react-router";
 import type { SkillMetadataItem } from "@prismshadow/penguin-server/api";
 import * as api from "../../api/endpoints";
 import { ApiError } from "../../api/client";
 import { S } from "../../lib/strings";
 import { apiErrorText } from "../../lib/api-error";
-import { formatRelativeDate } from "../../lib/format";
-import { useAuth } from "../../state/auth";
 import { useLocale } from "../../state/locale";
 import { agentDisplayName, useProject } from "../../state/project";
 import { Button } from "../../components/ui/button";
@@ -39,24 +37,23 @@ import { HiddenFileInput } from "../../components/ui/hidden-file-input";
 import { SettingsEmpty } from "../../components/ui/empty-state";
 import { SkeletonList } from "../../components/ui/skeleton";
 import { toastError, toastSuccess } from "../../components/ui/toast";
-import { SkillIcon, skillTileColor } from "../skills/skill-icon-view";
+import { SkillTile } from "../skills/skill-icon-view";
 import { localizedShortText } from "../chat/skill-use";
-import { DRAFT_SESSION_ID } from "../chat/chat-page";
-import { draftKey, loadDraft, saveDraft } from "../chat/draft-cache";
-import { parkActiveDraft } from "../chat/draft-sessions";
+import { useAiBridge } from "../ai-create";
+import { downloadArchive } from "./archive-download";
 import { buildImportPrompt } from "./skill-import-source";
 import { usePromptInjection } from "./prompt-injection-controls";
 import { HelpFold } from "../../components/ui/help-fold";
 
-/** <label> version of the button look (matches Button secondary sm; the Button component only renders <button>) — same as the Overview tab's snapshot-import label. */
-const UPLOAD_LABEL_CLASS =
+/** <label> version of the button look (matches Button secondary sm; the Button component only renders <button>) — same as the Overview tab's snapshot-import label; the Hooks tab's upload label borrows it. */
+export const UPLOAD_LABEL_CLASS =
   "inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border border-gray-300 " +
   "bg-white px-2.5 py-1 text-xs font-medium text-gray-800 transition-colors duration-150 " +
   "hover:bg-gray-50 focus-within:ring-2 focus-within:ring-gray-400/30 " +
   "dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200 dark:hover:bg-gray-800";
 
-/** Delete (trash can) icon path — the same glyph as the agents page card delete. */
-const TRASH_ICON =
+/** Delete (trash can) icon path — the same glyph as the agents page card delete; the Hooks tab's row delete borrows it. */
+export const TRASH_ICON =
   "M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0l-1 13a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L6 7m4 4v6m4-6v6";
 
 /** Zip pending an overwrite confirmation: the payload to resend with overwrite: true plus the skill name for the confirm copy. */
@@ -73,10 +70,9 @@ export function SkillsTab({
   /** Config writes (toggle / prompt / placeholder insert) happen here directly, so the settings page must refetch its own copy — otherwise a later Prompt-tab save from stale data would silently revert them. */
   onConfigChanged?: () => void;
 }) {
-  const navigate = useNavigate();
+  const { openAiChat } = useAiBridge();
   const { locale } = useLocale();
-  const userId = useAuth().user?.userId ?? null;
-  const { currentProject, agents, setCurrentAgentId, reloadAgents } = useProject();
+  const { currentProject, agents, reloadAgents } = useProject();
   const projectId = currentProject?.projectId ?? null;
   // Prompt-injection controls (toggle / template alert / prompt editor): member-level like
   // every other mutation on this tab.
@@ -127,42 +123,11 @@ export function SkillsTab({
   const agent = agents.find((a) => a.agentId === agentId);
   const agentName = agent ? agentDisplayName(agent) : agentId;
 
-  /**
-   * "Export as zip": fetch the archive and save it via a temporary object-URL anchor.
-   * The codebase's other downloads are bare `<a href download>` anchors (snapshot export,
-   * trace download), but a bare anchor would save the error JSON as a file when the
-   * request fails — fetching first lets failures surface as a toast instead. The JSON-only
-   * api client can't carry binary, hence the raw fetch (errors re-wrapped as ApiError so
-   * apiErrorText localizes by code as usual).
-   */
+  /** "Export as zip": the shared archive download (archive-download.ts); a failure surfaces as a toast. */
   const exportSkill = async (name: string) => {
     if (!projectId) return;
     try {
-      const res = await fetch(api.agentSkillArchiveUrl(projectId, agentId, name));
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: { code?: string; message?: string };
-        } | null;
-        throw new ApiError(
-          res.status,
-          body?.error?.code ?? "unknown",
-          body?.error?.message ?? S.common.unknownError,
-        );
-      }
-      // The server's Content-Disposition is the authority on the filename (it appends
-      // -v<version> when the frontmatter declares one explicitly); <name>.zip is only
-      // the fallback for a missing/unparseable header.
-      const encoded = /filename\*=UTF-8''([^;]+)/i.exec(
-        res.headers.get("content-disposition") ?? "",
-      )?.[1];
-      const url = URL.createObjectURL(await res.blob());
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = encoded ? decodeURIComponent(encoded) : `${name}.zip`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
+      await downloadArchive(api.agentSkillArchiveUrl(projectId, agentId, name), name);
     } catch (e) {
       toastError(apiErrorText(e));
     }
@@ -174,7 +139,7 @@ export function SkillsTab({
     setBusy(true);
     try {
       await api.removeAgentSkill(projectId, agentId, removing);
-      toastSuccess(S.skills.uninstalledToast(removing, agentName));
+      toastSuccess(`${S.skills.uninstalledToast(removing, agentName)}${S.agent.takesEffectSuffix}`);
       await load();
       // The agent card's skill count changed; refresh the list provider too.
       void reloadAgents();
@@ -205,29 +170,14 @@ export function SkillsTab({
   const promptCopy = useCopied();
 
   /**
-   * "Open a new chat" with this Agent: the same draft-state entry as the agents page
-   * "New Chat" button. A non-empty source also prefills the composer with the generated
-   * install prompt through the draft cache — the mechanism the skill library's quick
-   * invoke already uses, so draft-view itself needs no changes. handoffAgentId is
-   * cleared (a leftover handoff target would forward the install prompt to a different
-   * Agent) and the skill pre-selection reset alongside the overwritten text.
+   * "Open a new chat" with this Agent: the AI bridge prefills the composer with the generated
+   * install prompt (parking typed-but-unsent draft text first) and clears a stale handoff
+   * target and skill pre-selection along with it. Disabled without a source, like the copy
+   * button — a blank chat would drop the prompt the dialog just built.
    */
   const openChat = () => {
-    if (userId && projectId && trimmedSource) {
-      // Typed-but-unsent draft text becomes a parked draft conversation instead of being
-      // clobbered by the canned import prompt (draft-sessions.ts).
-      parkActiveDraft(userId, projectId);
-      const key = draftKey(userId, projectId);
-      saveDraft(key, {
-        ...loadDraft(key),
-        agentId,
-        text: buildImportPrompt(trimmedSource),
-        skills: [],
-        handoffAgentId: undefined,
-      });
-    }
-    setCurrentAgentId(agentId);
-    navigate(`/chat/${DRAFT_SESSION_ID}`, { state: { agentId } });
+    if (trimmedSource === "") return;
+    openAiChat({ agentId, text: buildImportPrompt(trimmedSource) });
   };
 
   /**
@@ -247,7 +197,7 @@ export function SkillsTab({
       });
       setOverwriting(null);
       setImportOpen(false);
-      toastSuccess(S.skills.importDoneToast);
+      toastSuccess(`${S.skills.importDoneToast}${S.agent.takesEffectSuffix}`);
       await load();
       // The agent card's skill count changed; refresh the list provider too.
       void reloadAgents();
@@ -279,11 +229,8 @@ export function SkillsTab({
     reader.readAsDataURL(file);
   };
 
-  /** Metadata line: version · semantic update time (omitted when there's no date), matching the library card. */
-  const metaLine = (skill: SkillMetadataItem): string =>
-    [`v${skill.version}`, skill.updated ? formatRelativeDate(skill.updated, locale) : null]
-      .filter((v): v is string => v !== null)
-      .join(" · ");
+  /** Metadata: the installed copy's version (`YYYY.MM.DD.N`, or the legacy `YYYY-MM-DD.N` on a copy installed before that spelling; empty when the frontmatter carries none), shown bare like the library card. */
+  const metaLine = (skill: SkillMetadataItem): string => skill.version;
 
   if (!projectId) return null;
 
@@ -316,11 +263,7 @@ export function SkillsTab({
               key={skill.name}
               className="flex items-center gap-3 border-b border-gray-100 px-3 py-2.5 transition-colors duration-150 last:border-b-0 hover:bg-gray-50 dark:border-gray-800/60 dark:hover:bg-gray-800/40"
             >
-              <span
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${skillTileColor(skill.name)}`}
-              >
-                <SkillIcon icon={skill.icon} size={20} />
-              </span>
+              <SkillTile icon={skill.icon} name={skill.name} size={36} glyph={20} />
               <div className="min-w-0 flex-1">
                 <span
                   className="block truncate font-mono text-[13px] font-semibold"
@@ -336,12 +279,14 @@ export function SkillsTab({
                   {localizedShortText(locale, skill)}
                 </p>
               </div>
-              <span
-                className="hidden shrink-0 text-[11px] text-gray-400 sm:block dark:text-gray-500"
-                title={metaLine(skill)}
-              >
-                {metaLine(skill)}
-              </span>
+              {metaLine(skill) !== "" && (
+                <span
+                  className="hidden shrink-0 text-[11px] text-gray-400 sm:block dark:text-gray-500"
+                  title={metaLine(skill)}
+                >
+                  {metaLine(skill)}
+                </span>
+              )}
               {/* Icon-only row actions (same affordance as the agents page cards: neutral
                   bordered icon for export, danger variant with red text/hover for delete);
                   the tooltip + aria-label carry the wording. */}
@@ -412,7 +357,12 @@ export function SkillsTab({
                   {S.skills.importCopyPrompt}
                 </Button>
                 <CopiedStatus copied={promptCopy.copied} />
-                <Button size="sm" variant="primary" onClick={openChat}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={trimmedSource === ""}
+                  onClick={openChat}
+                >
                   {S.skills.importOpenChat}
                 </Button>
               </div>

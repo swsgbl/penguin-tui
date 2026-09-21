@@ -79,14 +79,14 @@ Trace 是 append-only 的 JSON Lines 文件，每行一个 OmniMessage 信封（
 Trace 是恢复的唯一事实来源，没有独立的会话数据库需要与之对齐。`resumeSession` 的流程：
 
 1. 定位该 Session 索引最大的 Trace 文件；
-2. 从文件内的 `session_meta` 读取运行配置——模型、系统提示词、Workspace，三者在 Session 生命周期内不可变；
+2. 从文件内的 `session_meta` 读取运行配置——模型与 Workspace（二者在 Session 生命周期内不可变）以及该上下文开启时的系统提示词与思考等级；
 3. 将已提交的历史回放进一份全新的 LLM 上下文；
 4. 重建 carry-over（未送达的工具输出、中断标记）与轮数、Token 计数器；
 5. 继续追加写入同一个 Trace 文件。
 
 恢复的前提是 Workspace 与模型仍然存在。恢复保证的是结构合法性：只回放已提交的轮次，`tool_call` 与 `tool_call_output` 配对完整；未完成的模型输出（thinking、文本）允许丢失。异常退出留下的截断末行会被容忍并忽略；文件中间的损坏行（如写入器追加串行化之前受损的存量文件）会被跳过并在 stderr 给出诊断，其余可解析的记录全部保留。实现见 `packages/core/src/trace/resume.ts`。
 
-特殊情形：若最新 Trace 文件以一次完成的压缩收尾，则该上下文已整体关闭——恢复从空上下文开始；summarize 模式下会重建 `[context_summary]` 摘要，前置到恢复后第一轮输入中（旧 Trace 中早期的尖括号 `<summary>` 形式仍可识别）。
+特殊情形：若最新 Trace 文件以一次完成的压缩收尾，则该上下文已整体关闭——恢复从空上下文开始；summarize 模式下会重建 `[context_summary]` 摘要，前置到恢复后第一轮输入中（旧 Trace 中早期的尖括号 `<summary>` 形式仍可识别）。这个空上下文与压缩开启的上下文一样开启：按当前 Agent State 整体装配——提示词、工具集、vault 与运行参数——而不是沿用已关闭文件里记录的提示词（见[上下文压缩](/agent-loop)）。未关闭的上下文则相反：提示词沿用该文件记录的原文，工具、Environment 与 vault 只能取自当前 Agent State——Trace 不记录可执行配置。
 
 ## 模型切换（/model）
 
@@ -98,4 +98,4 @@ Web 的 `/model` 命令按 `/agent` 交接的方式换模型：选中模型只�
 
 ## 可观测性
 
-每一次审批决策（`approval_decision`）、中断（`abort`）、压缩（`compaction_begin` / `compaction_end`）与 `token_usage` 都作为事件落入 Trace。Web 的 Trace 视图与用量、成本统计均由这同一份数据派生，不存在第二事实来源；见 [Web App 指南](/web-app)。审批机制本身见[工具与审批](/tools)。Trace 文件还可以在部署之间迁移：在 Web 轨迹观测页可将任意文件导出（按原样下载为 JSONL），也可导入到某个 Agent 下——若该 Agent 已存在同名 Session 则导入被拒绝，因此导入文件总是成为一个新 Session 的 001 号文件。
+每一次审批决策（`approval_decision`）、中断（`abort`）、压缩（`compaction_begin` / `compaction_end`）与 `token_usage` 都作为事件落入 Trace。Web 的 Trace 视图与用量、成本统计均由这同一份数据派生，不存在第二事实来源，计价口径也相同：按 Project 当前的模型价格、以每次请求自己的时间戳判定分时段档位，因此一个 Trace 文件的逐轮成本之和，就是对话页顶部与成本中心为同一批请求给出的数字；见 [Web App 指南](/web-app)。审批机制本身见[工具与审批](/tools)。Trace 文件还可以在部署之间迁移：在对话的 Trace 面板中可将选中的文件导出（按原样下载为 JSONL），在系统设置的「常规」页可导入到某个 Agent 下——若该 Agent 已存在同名 Session 则导入被拒绝，因此导入文件总是成为一个新 Session 的 001 号文件。

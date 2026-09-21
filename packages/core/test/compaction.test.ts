@@ -29,7 +29,10 @@ import {
   assistantText,
   compactionBegin,
   compactionEnd,
+  mcpConnectBegin,
+  mcpConnectEnd,
   partialText,
+  partialThinking,
   requestBegin,
   requestEnd,
   sessionMeta,
@@ -37,14 +40,15 @@ import {
   tokenUsage,
   toolCall,
   toolCallOutput,
+  toolListReady,
   userText,
 } from "../src/omnimessage/index.js";
 import type {
   CompactionBeginPayload,
   CompactionEndPayload,
   OmniMessage,
+  SessionMetaPayload,
   TextPayload,
-  TokenCounts,
   TokenUsagePayload,
 } from "../src/omnimessage/index.js";
 import type {
@@ -53,7 +57,7 @@ import type {
   GenerativeModelParameters,
   LLMInterface,
   LLMOutcome,
-} from "../src/interfaces.js";
+} from "../src/interfaces/index.js";
 import { ContextEngine, SUMMARY_RETRY_GUIDANCE } from "../src/engine/context-engine.js";
 import { Session } from "../src/session.js";
 import type { CompactionSettings } from "../src/engine/context-engine.js";
@@ -84,7 +88,7 @@ class ScriptedLLM implements LLMInterface {
     this.calls.push(params.newMessages);
     const next = this.responses.shift();
     if (!next) {
-      return { status: "failed", errorMessage: `${this.label}: no scripted response` };
+      return { status: "retryable", errorMessage: `${this.label}: no scripted response` };
     }
     for (const msg of next.messages) yield msg;
     return next.outcome ?? { status: "completed" };
@@ -140,6 +144,18 @@ async function collect(gen: AsyncGenerator<OmniMessage>): Promise<OmniMessage[]>
   return all;
 }
 
+/** Like collect, but also captures the run generator's return value (RunCutoff | null). */
+async function collectWithReturn<R>(
+  gen: AsyncGenerator<OmniMessage, R>,
+): Promise<{ all: OmniMessage[]; cutoff: R }> {
+  const all: OmniMessage[] = [];
+  for (;;) {
+    const res = await gen.next();
+    if (res.done) return { all, cutoff: res.value };
+    all.push(res.value);
+  }
+}
+
 type CompactionEventPayload = CompactionBeginPayload | CompactionEndPayload;
 
 const compactionEvents = (msgs: OmniMessage[]): CompactionEventPayload[] =>
@@ -186,7 +202,6 @@ describe("context compaction", () => {
       [{ messages: [assistantText("answer two"), usage(20, 330)] }],
       "llm2",
     );
-    let factoryTokens: TokenCounts | null = null;
     const trace = new Writer({ tracesDir: traces, sessionId: "sess_compact" });
     const engine = new ContextEngine({
       llm: llm1,
@@ -194,10 +209,7 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: (tokens) => {
-        factoryTokens = tokens;
-        return llm2;
-      },
+      openNextContext: () => ({ llm: llm2 }),
     });
     const oldPath = trace.currentPath();
 
@@ -236,11 +248,12 @@ describe("context compaction", () => {
       .map(textOf);
     expect(textBetween).toEqual(["[summary]the distilled summary[/summary]"]);
 
-    // The new LLM instance carries over the session's cumulative tokens (including compaction request usage).
-    expect(factoryTokens).toMatchObject({ total: 310 });
-
     // The summary is merged with the next user prompt as the new LLM instance's first input.
-    await collect(engine.run([userText("task two")], { approve: allowAll }));
+    const out2 = await collect(engine.run([userText("task two")], { approve: allowAll }));
+    // The engine authors the session series itself: the new context's token_usage continues
+    // from 310 (compaction request usage included) — nothing is seeded on the LLM object.
+    const usage2 = out2.find((m) => (m.payload as { type?: string }).type === "token_usage")!;
+    expect((usage2.payload as TokenUsagePayload).session.total).toBe(330);
     expect(llm1.calls).toHaveLength(2);
     expect(llm2.calls).toHaveLength(1);
     const firstInput = llm2.calls[0]!.map(textOf);
@@ -257,11 +270,326 @@ describe("context compaction", () => {
     const newTrace = await readTrace(trace.currentPath());
     expect(trace.currentPath()).not.toBe(oldPath);
     expect(newTrace[0]!.type).toBe("session_meta");
+    // The opened context brought no meta of its own, so the new file repeats the first one's.
+    expect(newTrace[0]!.payload).toEqual(metaMessage.payload);
     expect(
       newTrace.some((m) =>
         ((m.payload as { text?: string }).text ?? "").startsWith("[context_summary]"),
       ),
     ).toBe(true);
+  });
+
+  it("the rotated Trace file opens with the meta the new context was opened with, and a later context without one keeps it", async () => {
+    // The composition layer re-assembles the system prompt for each context and hands the
+    // engine the session_meta recording it: that meta — not the Session's first — is what the
+    // rotated file must start with, so every file's head describes the context it records.
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        { messages: [assistantText("[summary]one[/summary]"), usage(160, 310)] },
+      ],
+      "llm1",
+    );
+    const llm2 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer two"), usage(150, 460)] },
+        { messages: [assistantText("[summary]two[/summary]"), usage(160, 620)] },
+      ],
+      "llm2",
+    );
+    const llm3 = new ScriptedLLM(
+      [{ messages: [assistantText("answer three"), usage(20, 640)] }],
+      "llm3",
+    );
+    const refreshed = sessionMeta({
+      ...(metaMessage.payload as SessionMetaPayload),
+      system_prompt: "sp re-assembled for context two",
+    });
+    const trace = new Writer({ tracesDir: traces, sessionId: "sess_meta_rotation" });
+    let opened = 0;
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      trace,
+      sessionMeta: metaMessage,
+      compaction: settings(),
+      // Context two brings its meta; context three brings none (an opener that could not
+      // re-assemble) and must inherit context two's, not fall back to the Session's first.
+      openNextContext: async () => {
+        opened += 1;
+        return opened === 1 ? { llm: llm2, sessionMeta: refreshed } : { llm: llm3 };
+      },
+    });
+    const firstPath = trace.currentPath();
+
+    await collect(engine.run([userText("task one")], { approve: allowAll }));
+    await collect(engine.run([userText("task two")], { approve: allowAll }));
+    const secondPath = trace.currentPath();
+    expect(secondPath).not.toBe(firstPath);
+    const second = await readTrace(secondPath);
+    expect(second[0]!.type).toBe("session_meta");
+    expect((second[0]!.payload as SessionMetaPayload).system_prompt).toBe(
+      "sp re-assembled for context two",
+    );
+
+    await collect(engine.run([userText("task three")], { approve: allowAll }));
+    const thirdPath = trace.currentPath();
+    expect(thirdPath).not.toBe(secondPath);
+    const third = await readTrace(thirdPath);
+    expect(third[0]!.type).toBe("session_meta");
+    expect((third[0]!.payload as SessionMetaPayload).system_prompt).toBe(
+      "sp re-assembled for context two",
+    );
+    expect(opened).toBe(2);
+  });
+
+  it("records the opener publishes are yielded live and written at the rotated file's head after the meta; a context that publishes none keeps the previous records", async () => {
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        { messages: [assistantText("[summary]one[/summary]"), usage(160, 310)] },
+      ],
+      "llm1",
+    );
+    const llm2 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer two"), usage(150, 460)] },
+        { messages: [assistantText("[summary]two[/summary]"), usage(160, 620)] },
+      ],
+      "llm2",
+    );
+    const llm3 = new ScriptedLLM(
+      [{ messages: [assistantText("answer three"), usage(20, 640)] }],
+      "llm3",
+    );
+    const firstToolList = toolListReady([{ name: "old_tool", description: "context one's" }]);
+    const connectBegin = mcpConnectBegin(["fx"]);
+    const connectEnd = mcpConnectEnd({ status: "completed", results: [] });
+    const newToolList = toolListReady([{ name: "new_tool", description: "context two's" }]);
+    const trace = new Writer({ tracesDir: traces, sessionId: "sess_records" });
+    let opened = 0;
+    let beginSeen = false;
+    let beginSeenBeforeEnd: boolean | null = null;
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      trace,
+      sessionMeta: metaMessage,
+      toolList: firstToolList,
+      // What the Session hands a first run: the (here empty) connect pair, so the first
+      // context's toolset record takes the bootstrap path — after the input, not at a head.
+      bootstrapRecords: [],
+      compaction: settings(),
+      openNextContext: async ({ emit }) => {
+        opened += 1;
+        if (opened === 2) return { llm: llm3 };
+        emit(connectBegin);
+        // The connect takes a while: the consumer must have received the begin by the time
+        // the end exists, or a slow MCP server would be a silent gap on the stream.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        beginSeenBeforeEnd = beginSeen;
+        emit(connectEnd);
+        emit(newToolList);
+        return { llm: llm2 };
+      },
+    });
+    const firstPath = trace.currentPath();
+
+    const out1: OmniMessage[] = [];
+    for await (const msg of engine.run([userText("task one")], { approve: allowAll })) {
+      out1.push(msg);
+      if (msg === connectBegin) beginSeen = true;
+    }
+    // Live: the records follow the compaction_end on the stream, in publication order, and
+    // the begin was delivered while the opener was still connecting.
+    const types = payloadTypes(out1);
+    expect(types.slice(types.lastIndexOf("compaction_end") + 1)).toEqual([
+      "mcp_connect_begin",
+      "mcp_connect_end",
+      "tool_list_ready",
+    ]);
+    expect(beginSeenBeforeEnd).toBe(true);
+
+    // Trace: the rotated file opens with the meta, then exactly those records, then the
+    // context's first input (the summary).
+    await collect(engine.run([userText("task two")], { approve: allowAll }));
+    const secondPath = trace.currentPath();
+    expect(secondPath).not.toBe(firstPath);
+    const second = await readTrace(secondPath);
+    expect(second[0]!.type).toBe("session_meta");
+    expect(payloadTypes(second.slice(1, 4))).toEqual([
+      "mcp_connect_begin",
+      "mcp_connect_end",
+      "tool_list_ready",
+    ]);
+    expect((second[3]!.payload as { tools: { name: string }[] }).tools[0]!.name).toBe("new_tool");
+    expect(textOf(second[4]!)).toContain("[context_summary]");
+    // The first file's toolset record rode the first run's bootstrap path (after the input),
+    // and it is the first context's — the new one never leaks backwards.
+    const first = await readTrace(firstPath);
+    expect(payloadTypes(first.slice(0, 2))).toEqual(["text", "tool_list_ready"]);
+    expect((first[1]!.payload as { tools: { name: string }[] }).tools[0]!.name).toBe("old_tool");
+    expect(payloadTypes(first).filter((t) => t === "tool_list_ready")).toHaveLength(1);
+
+    // Context three's opener published nothing (it could not re-read the Agent State): the
+    // third file repeats context two's records, never falls back to the first context's.
+    await collect(engine.run([userText("task three")], { approve: allowAll }));
+    const thirdPath = trace.currentPath();
+    expect(thirdPath).not.toBe(secondPath);
+    const third = await readTrace(thirdPath);
+    expect(third[0]!.type).toBe("session_meta");
+    expect(payloadTypes(third.slice(1, 4))).toEqual([
+      "mcp_connect_begin",
+      "mcp_connect_end",
+      "tool_list_ready",
+    ]);
+    expect((third[3]!.payload as { tools: { name: string }[] }).tools[0]!.name).toBe("new_tool");
+    expect(opened).toBe(2);
+  });
+
+  it("an opener that throws fails the run and leaves the engine on the old context, with no rotation pending", async () => {
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        { messages: [assistantText("[summary]one[/summary]"), usage(160, 310)] },
+        { messages: [assistantText("still the old context"), usage(20, 330)] },
+      ],
+      "llm1",
+    );
+    const trace = new Writer({ tracesDir: traces, sessionId: "sess_opener_throws" });
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      trace,
+      sessionMeta: metaMessage,
+      compaction: settings(),
+      openNextContext: () => {
+        throw new Error("Invalid Agent State config");
+      },
+    });
+    const firstPath = trace.currentPath();
+
+    await expect(
+      collect(engine.run([userText("task one")], { approve: allowAll })),
+    ).rejects.toThrow("Invalid Agent State config");
+
+    // The old LLM object is still current and nothing rotates: the next run appends to the
+    // same file and goes to the same object.
+    const out = await collect(engine.run([userText("task two")], { approve: allowAll }));
+    expect(out.map((m) => (m.payload as { text?: string }).text)).toContain(
+      "still the old context",
+    );
+    expect(trace.currentPath()).toBe(firstPath);
+    expect(llm1.calls).toHaveLength(3);
+  });
+
+  it("an opened context's maxTurns and compaction settings replace the engine's from then on", async () => {
+    // Context one compacts at 100. The opened context raises the threshold to 1000 and caps a
+    // Task at one turn: task two's 150-token turn must not compact again, and its tool call
+    // must end the Task at the cap instead of being followed up.
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        { messages: [assistantText("[summary]one[/summary]"), usage(160, 310)] },
+      ],
+      "llm1",
+    );
+    const llm2 = new ScriptedLLM(
+      [
+        {
+          messages: [toolCall({ name: "t", arguments: "{}", toolCallId: "c1" }), usage(150, 460)],
+        },
+        { messages: [assistantText("never requested"), usage(10, 470)] },
+      ],
+      "llm2",
+    );
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      compaction: settings(),
+      openNextContext: () => ({
+        llm: llm2,
+        maxTurns: 1,
+        compaction: settings({ maxContextLength: 1000 }),
+      }),
+    });
+
+    await collect(engine.run([userText("task one")], { approve: allowAll }));
+    const out = await collect(engine.run([userText("task two")], { approve: allowAll }));
+    expect(compactionEvents(out)).toEqual([]);
+    expect(
+      out.some(
+        (m) =>
+          (m.payload as { type?: string }).type === "text" &&
+          textOf(m).includes("reached max turns (1)"),
+      ),
+    ).toBe(true);
+    expect(llm2.calls).toHaveLength(1);
+  });
+
+  it("a live threshold lowered on disk compacts at the next checkpoint, with no rotation in between", async () => {
+    // Compaction configuration is live tier: the engine asks `readCompaction` at every
+    // checkpoint, so lowering the threshold under a running conversation takes effect on its
+    // next request instead of waiting for a context to rotate.
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        { messages: [assistantText("answer two"), usage(150, 300)] },
+        { messages: [assistantText("[summary]lowered[/summary]"), usage(10, 310)] },
+      ],
+      "llm1",
+    );
+    const llm2 = new ScriptedLLM([], "llm2");
+    let threshold = 1000;
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      compaction: settings({ maxContextLength: threshold }),
+      readCompaction: () => settings({ maxContextLength: threshold }),
+      openNextContext: () => ({ llm: llm2 }),
+    });
+
+    // 150 tokens against a 1000-token threshold: nothing fires, and the context stays open.
+    const out1 = await collect(engine.run([userText("task one")], { approve: allowAll }));
+    expect(compactionEvents(out1)).toEqual([]);
+
+    threshold = 100;
+    const out2 = await collect(engine.run([userText("task two")], { approve: allowAll }));
+    const events = compactionEvents(out2);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({ type: "compaction_begin", reason: "context" });
+    expect(events[1]).toMatchObject({ type: "compaction_end", status: "completed" });
+    // Turn one, turn two, then the compaction request — all on the SAME context: the lowered
+    // threshold was picked up without an opener ever running before it.
+    expect(llm1.calls).toHaveLength(3);
+  });
+
+  it("a readCompaction that throws leaves the settings already in force", async () => {
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        { messages: [assistantText("[summary]kept[/summary]"), usage(10, 160)] },
+      ],
+      "llm1",
+    );
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      compaction: settings(),
+      readCompaction: () => {
+        throw new Error("config unreadable");
+      },
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
+    });
+
+    const out = await collect(engine.run([userText("task one")], { approve: allowAll }));
+    // The failed read neither ends the run nor changes the threshold: 150 still reaches the
+    // static 100, and the static prompt is still what the compaction request carries.
+    expect(compactionEvents(out)).toMatchObject([
+      { type: "compaction_begin", reason: "context" },
+      { type: "compaction_end", status: "completed" },
+    ]);
+    expect(llm1.calls[1]!.map(textOf).join("\n")).toContain("COMPACT NOW");
   });
 
   it("summarize mid-task: tool outputs pair into the compaction request, summary alone feeds the new LLM", async () => {
@@ -285,7 +613,7 @@ describe("context compaction", () => {
       environment: fakeEnvironment,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
 
     const out = await collect(engine.run([userText("do task")], { approve: allowAll }));
@@ -318,8 +646,8 @@ describe("context compaction", () => {
         {
           messages: [toolCall({ name: "t", arguments: "{}", toolCallId: "c1" }), usage(150, 150)],
         },
-        // Compaction request fails on the one status no ladder can fix (a rejected credential).
-        { messages: [], outcome: { status: "auth", errorMessage: "auth error" } },
+        // Compaction request fails on the status no ladder can fix (a rejected credential).
+        { messages: [], outcome: { status: "fatal", errorMessage: "auth error" } },
         // Original context is kept. The mid-task failure ends the run by the interruption
         // flow, so the next run resends this round's tool output with the user's message and
         // the task finishes on the old instance (context usage keeps growing).
@@ -339,21 +667,27 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => {
+      openNextContext: () => {
         created += 1;
-        return llm2;
+        return { llm: llm2 };
       },
     });
     const oldPath = trace.currentPath();
 
-    const out = await collect(engine.run([userText("go")], { approve: allowAll }));
-    // The mid-task failure ends this run: stop=failed, original context kept, no LLM swap.
+    const { all: out, cutoff } = await collectWithReturn(
+      engine.run([userText("go")], { approve: allowAll }),
+    );
+    // The mid-task failure ends this run: stop=failed, original context kept, no LLM swap —
+    // and the run generator returns the cutoff (the compaction_end's error pair mirrored).
+    expect(cutoff).toMatchObject({ kind: "compaction_failure" });
     expect(
       compactionEvents(out).map(
         (e) => `${e.type}:${(e as Partial<CompactionEndPayload>).status ?? ""}`,
       ),
-    ).toEqual(["compaction_begin:", "compaction_end:failed"]);
-    expect(payloadTypes(out)).toContain("abort");
+    ).toEqual(["compaction_begin:", "compaction_end:fatal"]);
+    // No abort event — abort marks a user interruption; the compaction_end is the
+    // failure's terminal record and the run just ends on it.
+    expect(payloadTypes(out)).not.toContain("abort");
     expect(created).toBe(0);
 
     // The next run resends the held tool output with the new message, and the compaction is
@@ -395,7 +729,7 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
     const oldPath = trace.currentPath();
 
@@ -415,12 +749,12 @@ describe("context compaction", () => {
     expect((newTrace[2]!.payload as { text?: string }).text).toBe("task 2");
   });
 
-  it("reconnect exhaustion on the compaction request converges to failed", async () => {
+  it("reconnect exhaustion on the compaction request converges to retryable", async () => {
     const llm1 = new ScriptedLLM(
       [
         { messages: [assistantText("answer"), usage(150, 150)] },
-        { messages: [], outcome: { status: "timeout" } },
-        { messages: [], outcome: { status: "timeout" } },
+        { messages: [], outcome: { status: "retryable" } },
+        { messages: [], outcome: { status: "retryable" } },
       ],
       "llm1",
     );
@@ -428,7 +762,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm1,
+      openNextContext: () => ({ llm: llm1 }),
       compactionMaxReconnects: 1,
       reconnectBackoffMs: 1,
     });
@@ -438,7 +772,7 @@ describe("context compaction", () => {
     // The end event reports the attempts spent (issue #170's cost-center row message).
     expect(events[1]).toMatchObject({
       type: "compaction_end",
-      status: "failed",
+      status: "retryable",
       attempt: 2,
     });
     // The retry resends the original input (tool results + prompt; here there are no tool results, just the prompt).
@@ -452,7 +786,7 @@ describe("context compaction", () => {
     // this script would have failed before reaching the 5th, succeeding attempt.
     const failing = (n: number): ScriptedResponse => ({
       messages: [],
-      outcome: { status: "failed", errorMessage: `blip ${n}` },
+      outcome: { status: "retryable", errorMessage: `blip ${n}` },
     });
     const llm1 = new ScriptedLLM(
       [
@@ -470,7 +804,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
       maxReconnects: 4,
       reconnectBackoffMs: 1,
     });
@@ -484,15 +818,15 @@ describe("context compaction", () => {
     expect(llm1.calls).toHaveLength(6);
   });
 
-  it("a failed compaction request takes the ladder and can recover on a later attempt", async () => {
-    // The compaction loop retries the same statuses the turn loop does: `failed` is where a
-    // transient fault lands whenever the classifier doesn't recognize the gateway's wording,
-    // and giving up here keeps the full context, so the next request re-triggers compaction
-    // against the same wall with less headroom.
+  it("a retryable compaction request takes the ladder and can recover on a later attempt", async () => {
+    // The compaction loop retries the same status the turn loop does: `retryable` is where
+    // a transient fault lands whenever the fatal detector doesn't recognize the gateway's
+    // wording, and giving up here keeps the full context, so the next request re-triggers
+    // compaction against the same wall with less headroom.
     const llm1 = new ScriptedLLM(
       [
         { messages: [assistantText("answer"), usage(150, 150)] },
-        { messages: [], outcome: { status: "failed", errorMessage: "502 upstream" } },
+        { messages: [], outcome: { status: "retryable", errorMessage: "502 upstream" } },
         { messages: [assistantText("[summary]recovered[/summary]")] },
       ],
       "llm1",
@@ -502,7 +836,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
       compactionMaxReconnects: 2,
       reconnectBackoffMs: 1,
     });
@@ -526,9 +860,9 @@ describe("context compaction", () => {
     const llm1 = new ScriptedLLM(
       [
         { messages: [assistantText("answer"), usage(150, 150)] },
-        { messages: [], outcome: { status: "timeout" } },
-        { messages: [], outcome: { status: "timeout" } },
-        { messages: [], outcome: { status: "timeout" } },
+        { messages: [], outcome: { status: "retryable" } },
+        { messages: [], outcome: { status: "retryable" } },
+        { messages: [], outcome: { status: "retryable" } },
         // Never reached: the compaction cap stops at 3 compaction attempts in total.
         { messages: [assistantText("[summary]late[/summary]")] },
       ],
@@ -539,7 +873,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm1,
+      openNextContext: () => ({ llm: llm1 }),
       maxReconnects: 8,
       compactionMaxReconnects: 2,
       reconnectBackoffMs: 1,
@@ -552,7 +886,7 @@ describe("context compaction", () => {
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
     const events = compactionEvents(out);
-    expect(events[1]).toMatchObject({ type: "compaction_end", status: "failed" });
+    expect(events[1]).toMatchObject({ type: "compaction_end", status: "retryable" });
     // 1 turn request + 3 compaction attempts (initial + compactionMaxReconnects retries).
     expect(llm1.calls).toHaveLength(4);
     // The Trace-written compaction request_ends announce the planned backoff under the
@@ -571,7 +905,7 @@ describe("context compaction", () => {
     expect(attempts).toEqual([undefined, 1, 2, 3]);
   });
 
-  it("an empty compaction response (thinking only, no text) is retried like any failure: 5 attempts, then failed with the context kept", async () => {
+  it("an empty compaction response (thinking only, no text) is retried like any failure: 5 attempts, then retryable with the context kept", async () => {
     // Issue #83/#170: the compaction request completes but yields no text. Committing the
     // empty summary would discard the whole context and lose the task state — the response
     // counts as one more failed attempt on the unified reconnect budget, and once the budget
@@ -602,9 +936,9 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => {
+      openNextContext: () => {
         created += 1;
-        return new ScriptedLLM([], "llm2");
+        return { llm: new ScriptedLLM([], "llm2") };
       },
       compactionMaxReconnects: 4,
       reconnectBackoffMs: 1,
@@ -618,7 +952,7 @@ describe("context compaction", () => {
     const events = compactionEvents(out1);
     expect(
       events.map((e) => `${e.type}:${(e as Partial<CompactionEndPayload>).status ?? ""}`),
-    ).toEqual(["compaction_begin:", "compaction_end:failed"]);
+    ).toEqual(["compaction_begin:", "compaction_end:retryable"]);
     expect(events[1]).toMatchObject({
       attempt: 5,
       error_message: "the response contained no usable summary",
@@ -692,9 +1026,9 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => {
+      openNextContext: () => {
         created += 1;
-        return new ScriptedLLM([], "llm2");
+        return { llm: new ScriptedLLM([], "llm2") };
       },
       compactionMaxReconnects: 4,
       reconnectBackoffMs: 1,
@@ -703,7 +1037,7 @@ describe("context compaction", () => {
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
     const events = compactionEvents(out);
-    expect(events[1]).toMatchObject({ type: "compaction_end", status: "failed" });
+    expect(events[1]).toMatchObject({ type: "compaction_end", status: "retryable" });
     // The rejected tool calls are never approved or executed, and nothing of the compaction
     // dialogue (repairs included) reaches the output stream.
     expect(payloadTypes(out)).not.toContain("approval_decision");
@@ -731,7 +1065,7 @@ describe("context compaction", () => {
       expect(repair.output).toBe(
         "[tool error] the compaction request expects a summary, not tool calls",
       );
-      expect(repair.stop_reason).toBe("failed");
+      expect(repair.stop_reason).toBe("fatal");
       expect(textOf(retry[1]!)).toBe(SUMMARY_RETRY_GUIDANCE);
       expect(textOf(retry[2]!)).toBe("COMPACT NOW");
     }
@@ -780,15 +1114,11 @@ describe("context compaction", () => {
       "llm1",
     );
     const llm2 = new ScriptedLLM([{ messages: [assistantText("fresh"), usage(20, 500)] }], "llm2");
-    let factoryTokens: TokenCounts | null = null;
     const engine = new ContextEngine({
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: (tokens) => {
-        factoryTokens = tokens;
-        return llm2;
-      },
+      openNextContext: () => ({ llm: llm2 }),
       compactionMaxReconnects: 4,
       reconnectBackoffMs: 1,
     });
@@ -812,11 +1142,11 @@ describe("context compaction", () => {
     expect(usageBetween.map((m) => (m.payload as TokenUsagePayload).request.total)).toEqual([
       160, 170,
     ]);
-    // Session cumulative tokens carried into the new instance include the rejected attempts' usage.
-    expect(factoryTokens).toMatchObject({ total: 480 });
-
-    // The new context opens with the 5th attempt's summary.
-    await collect(engine.run([userText("task two")], { approve: allowAll }));
+    // The new context opens with the 5th attempt's summary; the engine-authored session
+    // series continues from 480 (the rejected attempts' usage included).
+    const out2 = await collect(engine.run([userText("task two")], { approve: allowAll }));
+    const usage2 = out2.find((m) => (m.payload as { type?: string }).type === "token_usage")!;
+    expect((usage2.payload as TokenUsagePayload).session.total).toBe(500);
     expect(llm1.calls).toHaveLength(6);
     expect(llm2.calls[0]!.map(textOf)).toEqual([
       "[context_summary]\nfifth attempt wins\n[/context_summary]",
@@ -853,7 +1183,7 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
       reconnectBackoffMs: 1,
     });
     const oldPath = trace.currentPath();
@@ -878,7 +1208,7 @@ describe("context compaction", () => {
     expect(repair.output).toBe(
       "[tool error] the compaction request expects a summary, not tool calls",
     );
-    expect(repair.stop_reason).toBe("failed");
+    expect(repair.stop_reason).toBe("fatal");
     expect(textOf(retry[1]!)).toBe(SUMMARY_RETRY_GUIDANCE);
     expect(textOf(retry[2]!)).toBe("COMPACT NOW");
 
@@ -909,7 +1239,7 @@ describe("context compaction", () => {
         { messages: [assistantText("answer"), usage(150, 150)] },
         {
           messages: [
-            toolCall({ name: "t", arguments: "", toolCallId: "cz", stopReason: "timeout" }),
+            toolCall({ name: "t", arguments: "", toolCallId: "cz", stopReason: "retryable" }),
             assistantText("[summary]still fine[/summary]"),
           ],
         },
@@ -924,7 +1254,7 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
     const oldPath = trace.currentPath();
 
@@ -982,9 +1312,9 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => {
+      openNextContext: () => {
         created += 1;
-        return new ScriptedLLM([], "llm2");
+        return { llm: new ScriptedLLM([], "llm2") };
       },
       compactionMaxReconnects: 4,
       reconnectBackoffMs: 1,
@@ -993,11 +1323,13 @@ describe("context compaction", () => {
 
     const out1 = await collect(engine.run([userText("task one")], { approve: allowAll }));
 
-    expect(compactionEvents(out1)[1]).toMatchObject({ type: "compaction_end", status: "failed" });
-    // The abandonment ends the run through the interruption flow: an abort follows the
-    // failed compaction_end, and no further request is issued in this run.
-    const abort = out1.find((m) => (m.payload as { type?: string }).type === "abort");
-    expect(abort?.payload).toMatchObject({ reason: "compaction failed" });
+    expect(compactionEvents(out1)[1]).toMatchObject({
+      type: "compaction_end",
+      status: "retryable",
+    });
+    // The abandonment ends the run with the compaction_end as its terminal record (no
+    // abort event — abort marks a user interruption); no further request is issued.
+    expect(payloadTypes(out1)).not.toContain("abort");
     expect(llm1.calls).toHaveLength(6);
     // Attempt 1 folds the turn's tool output in; attempt 2 carries the repair + note + Prompt
     // but NOT the absorbed output; attempts 3-5 are note + Prompt.
@@ -1046,14 +1378,14 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
       compactionMaxReconnects: 4,
       reconnectBackoffMs: 1,
     });
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
-    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "failed" });
-    expect(payloadTypes(out)).toContain("abort");
+    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "retryable" });
+    expect(payloadTypes(out)).not.toContain("abort");
     expect(llm1.calls).toHaveLength(6);
     // Attempt 1 folds the outputs; attempts 2-5 are note + Prompt (absorbed by the first commit).
     expect(payloadTypes(llm1.calls[1]!)).toEqual(["tool_call_output", "text"]);
@@ -1082,8 +1414,8 @@ describe("context compaction", () => {
         {
           messages: [toolCall({ name: "t", arguments: "{}", toolCallId: "ct" }), usage(150, 150)],
         },
-        { messages: [], outcome: { status: "timeout" } },
-        { messages: [], outcome: { status: "timeout" } },
+        { messages: [], outcome: { status: "retryable" } },
+        { messages: [], outcome: { status: "retryable" } },
         // Next run: the carried outputs lead, then the new prompt (under the threshold).
         { messages: [assistantText("done on old context"), usage(60, 400)] },
       ],
@@ -1093,14 +1425,14 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
       compactionMaxReconnects: 1,
       reconnectBackoffMs: 1,
     });
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
-    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "failed" });
-    expect(payloadTypes(out)).toContain("abort");
+    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "retryable" });
+    expect(payloadTypes(out)).not.toContain("abort");
     expect(llm1.calls).toHaveLength(3);
 
     await collect(engine.run([userText("carry on")], { approve: allowAll }));
@@ -1132,7 +1464,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
       reconnectBackoffMs: 1,
     });
 
@@ -1203,7 +1535,7 @@ describe("context compaction", () => {
       llm: model,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
     });
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
@@ -1238,7 +1570,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings({ maxContextLength: -1, maxSessionTurns: 2 }),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
 
     // Triggers right at task 1's wrap-up (compacts as soon as the threshold is reached, without waiting for the next task); the summary request goes to the old instance.
@@ -1272,7 +1604,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
@@ -1305,7 +1637,7 @@ describe("context compaction", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings({ mode: "discard" }),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
     const oldPath = trace.currentPath();
 
@@ -1342,7 +1674,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
 
     await collect(engine.run([userText("go")], { approve: allowAll }));
@@ -1373,7 +1705,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
       reconnectBackoffMs: 1,
     });
 
@@ -1407,7 +1739,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
 
     await collect(engine.run([userText("hi")], { approve: allowAll }));
@@ -1432,8 +1764,8 @@ describe("context compaction", () => {
       [
         { messages: [assistantText("hi"), usage(10, 10)] },
         // Manual compaction attempts: transport failures only — nothing committed.
-        { messages: [], outcome: { status: "timeout" } },
-        { messages: [], outcome: { status: "timeout" } },
+        { messages: [], outcome: { status: "retryable" } },
+        { messages: [], outcome: { status: "retryable" } },
         // Run 3: the restored carry-over leads the input, exactly as before the compact().
         { messages: [assistantText("resumed"), usage(20, 40)] },
       ],
@@ -1443,7 +1775,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
       compactionMaxReconnects: 1,
       reconnectBackoffMs: 1,
     });
@@ -1456,7 +1788,7 @@ describe("context compaction", () => {
     expect(llm1.calls).toHaveLength(1); // the aborted run never reached the LLM
 
     const out = await collect(engine.compact());
-    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "failed" });
+    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "retryable" });
     // The compaction folded the carry-over into its (uncommitted) attempts...
     expect(llm1.calls).toHaveLength(3);
     expect(llm1.calls[1]!.map(textOf)).toEqual(["pending question", "COMPACT NOW"]);
@@ -1492,7 +1824,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
       compactionMaxReconnects: 4,
       reconnectBackoffMs: 1,
     });
@@ -1504,7 +1836,7 @@ describe("context compaction", () => {
     );
 
     const out = await collect(engine.compact());
-    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "failed" });
+    expect(compactionEvents(out)[1]).toMatchObject({ type: "compaction_end", status: "retryable" });
     expect(llm1.calls).toHaveLength(6);
     // Attempt 1 folded the carry-over in (and committed it); later attempts resend the note +
     // Prompt — the absorbed carry-over never again.
@@ -1522,7 +1854,7 @@ describe("context compaction", () => {
     expect(textOf(run3[1]!)).toBe("run3");
   });
 
-  it("no compaction capability (createLLM missing) means thresholds never fire and compact() is a no-op", async () => {
+  it("no compaction capability (openNextContext missing) means thresholds never fire and compact() is a no-op", async () => {
     const llm1 = new ScriptedLLM(
       [{ messages: [assistantText("big"), usage(999999, 999999)] }],
       "llm1",
@@ -1548,7 +1880,7 @@ describe("context compaction", () => {
     // have sessionTurns == 0, but they're two completely different messages to the user: telling
     // someone who just finished compacting that there's "no completed conversation turn yet" is
     // effectively saying nothing useful.
-    // The compaction request goes to the **current** LLM (the script's second entry); createLLM
+    // The compaction request goes to the **current** LLM (the script's second entry); openNextContext
     // supplies the LLM used for the new context after compaction.
     const llm1 = new ScriptedLLM(
       [
@@ -1560,7 +1892,7 @@ describe("context compaction", () => {
     );
     const llm2 = new ScriptedLLM([{ messages: [assistantText("after"), usage(5, 20)] }], "llm2");
 
-    // (1) No compaction capability configured (no compaction / createLLM).
+    // (1) No compaction capability configured (no compaction / openNextContext).
     const noCap = new ContextEngine({ llm: llm1, environment: fakeEnvironment });
     expect(noCap.compactability()).toBe("unsupported");
 
@@ -1569,7 +1901,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
     expect(engine.compactability()).toBe("empty");
     expect(await collect(engine.compact())).toHaveLength(0);
@@ -1597,7 +1929,7 @@ describe("context compaction", () => {
       llm: new ScriptedLLM([]),
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([]),
+      openNextContext: () => ({ llm: new ScriptedLLM([]) }),
       initialState: { sessionTurns: 4 },
     });
     expect(withTurns.compactability()).toBe("ok");
@@ -1607,7 +1939,7 @@ describe("context compaction", () => {
       llm: new ScriptedLLM([]),
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([]),
+      openNextContext: () => ({ llm: new ScriptedLLM([]) }),
       initialState: { sessionTurns: 0, fromCompaction: true },
     });
     expect(justCompacted.compactability()).toBe("just_compacted");
@@ -1623,15 +1955,14 @@ describe("context compaction", () => {
     const written: OmniMessage[] = [];
     const session = new Session({
       meta: metaMessage.payload,
-      bootstrap: async () => ({ tools: [], llm: resumedLLM, mcp: [] }),
-      mcpServers: [],
+      bootstrap: async () => ({ llm: resumedLLM }),
       environment: fakeEnvironment,
       trace: {
         write: async (msg) => {
           written.push(msg);
         },
       },
-      createLLM: () => newContextLLM,
+      openNextContext: () => ({ llm: newContextLLM }),
       compaction: settings(),
       // What agent.resumeSession derives from the Trace: three completed turns of history.
       metaAlreadyWritten: true,
@@ -1663,16 +1994,15 @@ describe("context compaction", () => {
       meta: metaMessage.payload,
       bootstrap: async () => {
         bootstrapped = true;
-        return { tools: [], llm: new ScriptedLLM([]), mcp: [] };
+        return { llm: new ScriptedLLM([]) };
       },
-      mcpServers: [],
       environment: fakeEnvironment,
       trace: {
         write: async (msg) => {
           written.push(msg);
         },
       },
-      createLLM: () => new ScriptedLLM([]),
+      openNextContext: () => ({ llm: new ScriptedLLM([]) }),
       compaction: settings(),
       imagesDir: "/tmp/penguin-test-scratch",
       modelHasVision: true,
@@ -1700,7 +2030,7 @@ describe("context compaction", () => {
       llm: llm1,
       environment: fakeEnvironment,
       compaction: settings(),
-      createLLM: () => llm1,
+      openNextContext: () => ({ llm: llm1 }),
     });
     // The abort signal is already pending before the compaction request: the fake LLM finishes straight to aborted.
     const approveThenAbort: ApproveFn = async () => "allow";
@@ -1767,7 +2097,7 @@ describe("compaction summary streaming (issue #290)", () => {
       trace,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
     });
     const oldPath = trace.currentPath();
 
@@ -1812,7 +2142,7 @@ describe("compaction summary streaming (issue #290)", () => {
       environment: fakeEnvironment,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
     });
 
     const out = await collect(engine.run([userText("task one")], { approve: allowAll }));
@@ -1820,6 +2150,97 @@ describe("compaction summary streaming (issue #290)", () => {
     const begin = types.indexOf("compaction_begin");
     const end = types.indexOf("compaction_end");
     expect(streamedTexts(out.slice(begin + 1, end))).toEqual(["[summary]whole[/summary]"]);
+  });
+
+  /** The thinking messages the compaction span pushed to the stream, in order. */
+  const streamedThinking = (msgs: OmniMessage[]): string[] =>
+    msgs
+      .filter((m) => {
+        const t = (m.payload as { type?: string }).type;
+        return t === "partial_thinking" || t === "thinking";
+      })
+      .map((m) => (m.payload as { thinking?: string }).thinking ?? "");
+
+  it("streams the request's partial_thinking ahead of the summary the same way; the complete thinking stays off the stream", async () => {
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        {
+          messages: [
+            partialThinking("start"),
+            partialThinking("delta", "what matters is "),
+            partialThinking("delta", "the plan"),
+            partialThinking("stop"),
+            thinkingMessage("what matters is the plan"),
+            partialText("start"),
+            partialText("delta", "[summary]the plan[/summary]"),
+            partialText("stop"),
+            assistantText("[summary]the plan[/summary]"),
+            usage(160, 310),
+          ],
+        },
+      ],
+      "llm1",
+    );
+    const trace = new Writer({ tracesDir: traces, sessionId: "sess_stream_thinking" });
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      trace,
+      sessionMeta: metaMessage,
+      compaction: settings(),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
+    });
+    const oldPath = trace.currentPath();
+
+    const out = await collect(engine.run([userText("task one")], { approve: allowAll }));
+
+    const types = payloadTypes(out);
+    const begin = types.indexOf("compaction_begin");
+    const end = types.indexOf("compaction_end");
+    const span = out.slice(begin + 1, end);
+    const spanTypes = payloadTypes(span);
+    // Every phase of the thinking fragment rides the stream, in front of the summary's own
+    // fragments, and the complete thinking that follows does not re-emit.
+    expect(spanTypes.filter((t) => t === "partial_thinking")).toHaveLength(4);
+    expect(spanTypes).not.toContain("thinking");
+    expect(spanTypes.indexOf("partial_thinking")).toBeLessThan(spanTypes.indexOf("partial_text"));
+    expect(streamedThinking(span)).toEqual(["", "what matters is ", "the plan", ""]);
+    expect(streamedTexts(span)).toEqual(["", "[summary]the plan[/summary]", ""]);
+    // The old Trace records the complete thinking as before; partials never persist.
+    const recorded = await readTrace(oldPath);
+    expect(streamedThinking(recorded)).toContain("what matters is the plan");
+    expect(payloadTypes(recorded)).not.toContain("partial_thinking");
+  });
+
+  it("an LLM that yields only complete thinking streams that thinking instead; a blank fidelity-only thinking stays off the stream", async () => {
+    const llm1 = new ScriptedLLM(
+      [
+        { messages: [assistantText("answer one"), usage(150, 150)] },
+        {
+          messages: [
+            thinkingMessage("whole thought"),
+            thinkingMessage("", "completed", { signature: "opaque" }),
+            assistantText("[summary]whole[/summary]"),
+            usage(160, 310),
+          ],
+        },
+      ],
+      "llm1",
+    );
+    const engine = new ContextEngine({
+      llm: llm1,
+      environment: fakeEnvironment,
+      sessionMeta: metaMessage,
+      compaction: settings(),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
+    });
+
+    const out = await collect(engine.run([userText("task one")], { approve: allowAll }));
+    const types = payloadTypes(out);
+    const begin = types.indexOf("compaction_begin");
+    const end = types.indexOf("compaction_end");
+    expect(streamedThinking(out.slice(begin + 1, end))).toEqual(["whole thought"]);
   });
 });
 
@@ -1935,7 +2356,7 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
       environment: fakeEnvironment,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => llm2,
+      openNextContext: () => ({ llm: llm2 }),
     });
 
     const out = await collect(engine.run([userText("go")], { approve: allowAll }));
@@ -1984,7 +2405,9 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
       environment: env,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([{ messages: [assistantText("done"), usage(1, 1)] }], "l2"),
+      openNextContext: () => ({
+        llm: new ScriptedLLM([{ messages: [assistantText("done"), usage(1, 1)] }], "l2"),
+      }),
     });
 
     const gen = engine.run([userText("go")], { approve: allowAll });
@@ -2025,7 +2448,7 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
         yield toolCallOutput({
           output: "[tool error] boom",
           toolCallId: tc.payload.tool_call_id,
-          stopReason: "failed",
+          stopReason: "fatal",
         });
       },
       toolPermission() {
@@ -2044,7 +2467,9 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
       environment: failingEnv,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([{ messages: [assistantText("ok"), usage(1, 1)] }], "l2"),
+      openNextContext: () => ({
+        llm: new ScriptedLLM([{ messages: [assistantText("ok"), usage(1, 1)] }], "l2"),
+      }),
     });
 
     await collect(engine.run([userText("go")], { approve: allowAll }));
@@ -2052,7 +2477,7 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
     expect(payloadTypes(compactionInput)).toEqual(["tool_call_output", "text"]);
     const out = compactionInput[0]!.payload as { output: string; stop_reason?: string };
     expect(out.output).toBe("[tool error] boom");
-    expect(out.stop_reason).toBe("failed");
+    expect(out.stop_reason).toBe("fatal");
   });
 
   it("a denied tool still pairs: the denial output rides the compaction request", async () => {
@@ -2068,7 +2493,9 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
       environment: fakeEnvironment,
       sessionMeta: metaMessage,
       compaction: settings(),
-      createLLM: () => new ScriptedLLM([{ messages: [assistantText("ok"), usage(1, 1)] }], "l2"),
+      openNextContext: () => ({
+        llm: new ScriptedLLM([{ messages: [assistantText("ok"), usage(1, 1)] }], "l2"),
+      }),
     });
 
     await collect(engine.run([userText("go")], { approve: async () => "deny" }));
@@ -2091,7 +2518,7 @@ describe("mid-task compaction runs the tools first (issue #288)", () => {
       environment: fakeEnvironment,
       sessionMeta: metaMessage,
       compaction: settings({ maxContextLength: 100000 }),
-      createLLM: () => new ScriptedLLM([], "llm2"),
+      openNextContext: () => ({ llm: new ScriptedLLM([], "llm2") }),
     });
     await collect(engine.run([userText("hi")], { approve: allowAll }));
     await collect(engine.compact());

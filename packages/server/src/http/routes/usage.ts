@@ -5,11 +5,22 @@
  * sets the time-series precision, defaulting to day; fromTs/toTs bound a
  * trailing window down to instants — required for minute — and must be given
  * together);
- * GET /api/projects/:p/usage/errors?offset&limit&from&to&agentId — one page of the error
- * detail table, for paging back past the first page the dashboard already returns.
+ * GET /api/projects/:p/usage/errors?offset&limit&from&to&fromTs&toTs&agentId&kind — one page
+ * of the error detail table, for paging back past the first page the dashboard already
+ * returns;
+ * DELETE /api/projects/:p/usage/errors?from&to&fromTs&toTs&agentId — empties that table for
+ * the filter the panel is showing (owner only; `from`/`to` are required, unlike on the reads;
+ * an admin's clear also takes the unattributed rows an admin's read shows);
+ * GET /api/projects/:p/usage/model-totals — lifetime Token total per Model, unfiltered.
  */
 import { Hono } from "hono";
-import type { UsageGranularity, UsageGroupBy } from "../../api/types.js";
+import type { Context } from "hono";
+import type {
+  UsageErrorKind,
+  UsageErrorsClearResponse,
+  UsageGranularity,
+  UsageGroupBy,
+} from "../../api/types.js";
 import type { AppEnv } from "../../auth/middleware.js";
 import { badRequest, optionalDateParam, paginationQuery, requireValidId } from "../validate.js";
 import type { AppDeps } from "../../app.js";
@@ -18,10 +29,13 @@ const GROUP_BYS: readonly UsageGroupBy[] = ["date", "agent", "model", "session"]
 
 const GRANULARITIES: readonly UsageGranularity[] = ["minute", "hour", "day", "week", "month"];
 
+/** The two categories `error_records.kind` is ever written with (ErrorRecorder's own vocabulary). */
+const ERROR_KINDS: readonly UsageErrorKind[] = ["unexpected", "expected"];
+
 /**
  * Parse an optional ISO-8601 timestamp parameter, normalized to the UTC ISO
- * form the usage rows record — string comparison against `usage_records.ts`
- * only works with both sides in that one spelling.
+ * form the rows record — string comparison against `usage_records.ts` and
+ * `error_records.ts` only works with both sides in that one spelling.
  */
 function optionalTsParam(value: string | undefined, label: string): string | undefined {
   if (value === undefined || value === "") return undefined;
@@ -30,11 +44,27 @@ function optionalTsParam(value: string | undefined, label: string): string | und
   return new Date(ms).toISOString();
 }
 
+/**
+ * The optional trailing-window pair, normalized: both or neither, and in order. One parser
+ * for the dashboard and the two error routes, so a window means the same thing to all three.
+ */
+function tsWindowQuery(c: Context<AppEnv>): { fromTs?: string; toTs?: string } {
+  const fromTs = optionalTsParam(c.req.query("fromTs"), "fromTs");
+  const toTs = optionalTsParam(c.req.query("toTs"), "toTs");
+  if ((fromTs === undefined) !== (toTs === undefined)) {
+    throw badRequest("fromTs and toTs must be given together.");
+  }
+  if (fromTs !== undefined && toTs !== undefined && fromTs > toTs) {
+    throw badRequest("fromTs must not be after toTs.");
+  }
+  return { ...(fromTs !== undefined ? { fromTs } : {}), ...(toTs !== undefined ? { toTs } : {}) };
+}
+
 export function usageRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   app.get("/", async (c) => {
-    // Defensive id validation (FD-4).
+    // Defensive id validation.
     const projectId = requireValidId(c, "projectId");
     deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
     const groupByRaw = c.req.query("groupBy") ?? "date";
@@ -48,14 +78,7 @@ export function usageRoutes(deps: AppDeps): Hono<AppEnv> {
     const granularity = granularityRaw as UsageGranularity;
     const from = optionalDateParam(c.req.query("from"), "from");
     const to = optionalDateParam(c.req.query("to"), "to");
-    const fromTs = optionalTsParam(c.req.query("fromTs"), "fromTs");
-    const toTs = optionalTsParam(c.req.query("toTs"), "toTs");
-    if ((fromTs === undefined) !== (toTs === undefined)) {
-      throw badRequest("fromTs and toTs must be given together.");
-    }
-    if (fromTs !== undefined && toTs !== undefined && fromTs > toTs) {
-      throw badRequest("fromTs must not be after toTs.");
-    }
+    const window = tsWindowQuery(c);
     const agentId = c.req.query("agentId");
     const provider = c.req.query("provider");
     const modelId = c.req.query("modelId");
@@ -63,8 +86,7 @@ export function usageRoutes(deps: AppDeps): Hono<AppEnv> {
       await deps.usageService.query(projectId, {
         groupBy: groupByRaw as UsageGroupBy,
         granularity,
-        ...(fromTs !== undefined ? { fromTs } : {}),
-        ...(toTs !== undefined ? { toTs } : {}),
+        ...window,
         // Unattributed errors (login failures, process crashes, etc. with no Project
         // context) are visible only to admins: requireProjectAccess only guarantees
         // "is a member of this Project" — a regular member seeing another tenant's errors
@@ -79,6 +101,16 @@ export function usageRoutes(deps: AppDeps): Hono<AppEnv> {
     );
   });
 
+  // Lifetime Token total per Model, for the models page's per-card figure. Takes no filters at
+  // all: the number answers "how much has this model been used", which has no range, and the
+  // page showing it offers none. One grouped scan, so it stays a cheap second request rather
+  // than a reason to widen the models response with telemetry.
+  app.get("/model-totals", (c) => {
+    const projectId = requireValidId(c, "projectId");
+    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    return c.json(deps.usageService.modelTotals(projectId));
+  });
+
   // One page of the error detail table, newest first. The dashboard response above already
   // carries the first page; this serves "show me earlier ones" without refetching the whole
   // aggregate. Takes the date/agent filter only — the model filter never applied to errors
@@ -90,7 +122,19 @@ export function usageRoutes(deps: AppDeps): Hono<AppEnv> {
     const { offset, limit } = paginationQuery(c);
     const from = optionalDateParam(c.req.query("from"), "from");
     const to = optionalDateParam(c.req.query("to"), "to");
+    const window = tsWindowQuery(c);
     const agentId = c.req.query("agentId");
+    const kindRaw = c.req.query("kind");
+    // `kind` narrows to one of the two categories the panel's stats already separate. It is
+    // validated against that closed set rather than passed through, so a typo asks for
+    // nothing instead of silently matching no rows and reading as "no errors".
+    if (
+      kindRaw !== undefined &&
+      kindRaw !== "" &&
+      !(ERROR_KINDS as readonly string[]).includes(kindRaw)
+    ) {
+      throw badRequest(`kind must be one of ${ERROR_KINDS.join(" / ")}.`);
+    }
     return c.json(
       deps.usageService.queryErrors(projectId, {
         offset,
@@ -100,9 +144,50 @@ export function usageRoutes(deps: AppDeps): Hono<AppEnv> {
         includeGlobalErrors: c.var.user.isAdmin,
         ...(from !== undefined ? { from } : {}),
         ...(to !== undefined ? { to } : {}),
+        ...window,
         ...(agentId !== undefined && agentId !== "" ? { agentId } : {}),
+        ...(kindRaw !== undefined && kindRaw !== "" ? { kind: kindRaw } : {}),
       }),
     );
+  });
+
+  // Empties the error table for the filter the panel is showing. Takes the same date, window
+  // and agent filter as the two reads above and no other: a clear removes exactly the rows the
+  // caller was looking at, never the Project's whole history behind a narrowed view — the date
+  // range is required for that reason, where the reads leave it optional. `kind` is not
+  // accepted — the panel has no control for it, so a clear can offer no narrowing its reader
+  // could have seen on screen.
+  app.delete("/errors", (c) => {
+    const projectId = requireValidId(c, "projectId");
+    // Owner only, the rule Agent deletion applies to error rows already (it cascade-deletes
+    // them): membership is enough to READ the panel, but these rows are the Project's shared
+    // history and one member emptying them takes them from everyone.
+    deps.projectService.requireProjectOwner(c.var.user.userId, projectId);
+    const from = optionalDateParam(c.req.query("from"), "from");
+    const to = optionalDateParam(c.req.query("to"), "to");
+    // Both bounds are required here, unlike on the two reads: a missing bound reads as
+    // unbounded on that side, and an unbounded clear is the Project's entire history — for an
+    // admin, every unattributed row in the instance along with it, rows that sit in every
+    // other Project's admin panel. The panel already withholds the action while either date
+    // input is blank (see clearableFilter); this is that same rule where it can be enforced,
+    // rather than a promise only the caller who uses the UI keeps.
+    if (from === undefined || to === undefined) {
+      throw badRequest("from and to are both required.");
+    }
+    const window = tsWindowQuery(c);
+    const agentId = c.req.query("agentId");
+    // The same admin visibility the reads above carry, so a clear takes exactly the rows the
+    // caller's panel showed. An admin's panel shows the unattributed rows (login failures,
+    // process crashes) and so an admin's clear takes them; a member's never shows them, so a
+    // clear can never become a way to remove a row its caller was not allowed to see.
+    const deleted = deps.usageService.clearErrors(projectId, {
+      includeGlobalErrors: c.var.user.isAdmin,
+      from,
+      to,
+      ...window,
+      ...(agentId !== undefined && agentId !== "" ? { agentId } : {}),
+    });
+    return c.json({ deleted } satisfies UsageErrorsClearResponse);
   });
 
   return app;

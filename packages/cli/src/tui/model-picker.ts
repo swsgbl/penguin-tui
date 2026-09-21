@@ -33,6 +33,12 @@ export function pickModel(entries: readonly PickerModelEntry[], arg: string): Mo
   if (slash > 0 && slash < arg.length - 1) {
     const provider = arg.slice(0, slash).toLowerCase();
     const needle = arg.slice(slash + 1).toLowerCase();
+    // Exact model_id within the provider wins before substring (gateways resell the
+    // same upstream id under suffixed variants — deepseek-v4-flash vs -flash-2).
+    const exactHits = entries.filter(
+      (e) => e.provider.toLowerCase() === provider && e.model_id.toLowerCase() === needle,
+    );
+    if (exactHits.length > 0) return uniqueOrReport(exactHits);
     return uniqueOrReport(
       entries.filter(
         (e) => e.provider.toLowerCase() === provider && e.model_id.toLowerCase().includes(needle),

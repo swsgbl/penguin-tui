@@ -4,12 +4,18 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  APP_URL,
   MODEL_CATALOG,
   MODEL_PROVIDERS,
   canonicalClientType,
   modelHomepageUrl,
   catalogEntryFor,
+  attributionHeaders,
+  effectivePricing,
+  offPeakAt,
+  DEEPSEEK_OFF_PEAK,
   presetModelEntries,
+  providerClientType,
   providerInfo,
   fastModeProtocol,
   resolveModelEnv,
@@ -24,23 +30,32 @@ describe("model-catalog", () => {
     expect(new Set(pairs).size).toBe(pairs.length);
     const ids = MODEL_CATALOG.map((m) => m.modelId);
     expect(MODEL_CATALOG[0]!.provider).toBe("deepseek");
-    // Group order: DeepSeek first, followed by the gateway and first-party groups, with
-    // MiniMax immediately before custom.
+    // Group order is hand-curated, interleaving gateways and first-party vendors: TokenDance
+    // first (the recommended group), DeepSeek next (the default model's provider), vLLM last
+    // among the vendors (self-hosted, so nothing in it runs until the user names a server)
+    // and custom always last. This is the page's DEFAULT only — a Project that has reordered
+    // its groups stores every key and keeps its own arrangement (web's model-group-order.ts).
     expect(MODEL_PROVIDERS.map((p) => p.id)).toEqual([
+      "tokendance",
       "deepseek",
       "openrouter",
       "fireworks",
-      "siliconflow",
-      "qwen-token-plan",
-      "qwen-pay-as-you-go",
       "google",
-      "anthropic",
       "openai",
+      "anthropic",
+      "siliconflow",
       "zhipu",
       "moonshot",
       "minimax",
+      "qwen-pay-as-you-go",
+      "qwen-token-plan",
+      "vllm",
       "custom",
     ]);
+    // Exactly one group is marked recommended, and it is the one that leads the default
+    // order: the caption and the placement are two statements of the same curation.
+    expect(MODEL_PROVIDERS.filter((p) => p.recommended).map((p) => p.id)).toEqual(["tokendance"]);
+    expect(MODEL_PROVIDERS[0]!.recommended).toBe(true);
     expect(providerInfo("siliconflow")!.label).toBe("SiliconFlow");
     expect(providerInfo("minimax")!.label).toBe("MiniMax");
     expect(providerInfo("minimax")!.envKey).toBe("MINIMAX_API_KEY");
@@ -61,12 +76,17 @@ describe("model-catalog", () => {
       expect(providerIds.has(m.provider)).toBe(true);
       expect(m.provider).not.toBe("custom");
     }
-    // Except for custom, every provider gives a console link to "get an API key" (shown in the
-    // frontend's group header) and a model list / docs link to "get a model id" (shown in the add-model dialog).
+    // Every provider gives a console link to "get an API key" (shown in the frontend's group
+    // header) and a model list / docs link to "get a model id" (shown in the add-model
+    // dialog) — except where there is no such page to link. custom has neither; vLLM has no
+    // console at all (the user runs the server), but its served ids are documented.
     for (const p of MODEL_PROVIDERS) {
       if (p.id === "custom") {
         expect(p.apiKeyUrl).toBeUndefined();
         expect(p.modelsUrl).toBeUndefined();
+      } else if (p.id === "vllm") {
+        expect(p.apiKeyUrl).toBeUndefined();
+        expect(p.modelsUrl).toBe("https://recipes.vllm.ai/");
       } else {
         expect(p.apiKeyUrl).toMatch(/^https:\/\//);
         expect(p.modelsUrl).toMatch(/^https:\/\//);
@@ -80,11 +100,30 @@ describe("model-catalog", () => {
     }
   });
 
+  it("TokenDance is the only group publishing a key-minting flow, and both its endpoints are https", () => {
+    const withOAuth = MODEL_PROVIDERS.filter((p) => p.oauth !== undefined).map((p) => p.id);
+    expect(withOAuth).toEqual(["tokendance"]);
+    const oauth = providerInfo("tokendance")!.oauth!;
+    expect(oauth.authorizeUrl).toBe("https://tokendance.space/auth");
+    expect(oauth.exchangeUrl).toBe("https://tokendance.space/portal/api/v1/auth/keys");
+    // The key's name is also the app name the authorization page shows.
+    expect(oauth.keyName).toBe("PenguinHarness");
+  });
+
+  it("the app URL a minted key is stamped with is the same one attribution headers carry", () => {
+    expect(APP_URL).toBe("https://penguin.ooo/");
+    expect(attributionHeaders("https://tokendance.space/gateway/v1")).toEqual({
+      "X-App-URL": APP_URL,
+    });
+  });
+
   it("every entry has valid three-bucket pricing; context_window is a positive integer", () => {
     for (const m of MODEL_CATALOG) {
-      if (m.modelId.endsWith(":free") || m.modelId === "openrouter/free") {
-        // Free-tier gateway model (:free variants and the openrouter/free router): a genuine
-        // $0 price (not "unknown"), so costs compute to 0.
+      if (m.provider === "vllm" || m.modelId.endsWith(":free") || m.modelId === "openrouter/free") {
+        // Self-hosted vLLM and the free-tier gateway rows share one treatment: a genuine $0
+        // price (not "unknown"), so costs compute to 0 and the free badge shows. Nobody bills
+        // per token for either — a vLLM deployment costs its operator hardware, which no
+        // catalog rate expresses.
         expect(m.pricing, m.modelId).toBeDefined();
         expect([m.pricing!.cache_read, m.pricing!.cache_write, m.pricing!.output]).toEqual([
           0, 0, 0,
@@ -99,6 +138,77 @@ describe("model-catalog", () => {
       expect(Number.isInteger(m.contextWindow)).toBe(true);
       expect(m.contextWindow!).toBeGreaterThan(0);
     }
+  });
+
+  it("vLLM (self-hosted): the group pins openai-chat-vllm-adapter, prices at zero and carries no endpoint", () => {
+    const vllm = MODEL_CATALOG.filter((m) => m.provider === "vllm");
+    // Dictionary order by upstream id, case-insensitive (as in siliconflow): deepseek-ai/
+    // before Qwen/, and the flash revision before the vision revision it prefixes.
+    expect(vllm.map((m) => [m.modelId, m.contextWindow, m.supportsVision])).toEqual([
+      ["deepseek-ai/DeepSeek-V4-Flash", 1000000, false],
+      ["deepseek-ai/DeepSeek-V4-Flash-Vision-Exp", 1000000, true],
+      ["deepseek-ai/DeepSeek-V4-Pro", 1000000, false],
+      ["Qwen/Qwen3.5-0.8B", 262144, true],
+      ["Qwen/Qwen3.5-9B", 262144, true],
+      ["Qwen/Qwen3.6-35B-A3B", 262144, true],
+      ["Qwen/Qwen3.8-27B", 262144, true],
+      ["Qwen/Qwen3.8-Flash-Next", 262144, true],
+    ]);
+    for (const m of vllm) {
+      // The pin is load-bearing on every row: Qwen/* matches none of AutoLLMClient's rules
+      // and would be rejected, and deepseek-ai/DeepSeek-V4-* contains "deepseek-v4", which
+      // would reach DeepSeek's first-party Responses client pointed at a vLLM server.
+      expect(m.clientType, m.modelId).toBe("openai-chat-vllm-adapter");
+      // Nobody bills per token and there is no shared endpoint: the user runs the server and
+      // supplies its URL. Zero is a real rate here, not a missing one — see the pricing test.
+      expect([m.pricing?.cache_read, m.pricing?.cache_write, m.pricing?.output], m.modelId).toEqual(
+        [0, 0, 0],
+      );
+      expect(m.pricing!.unit, m.modelId).toBe("usd_per_mtok");
+      expect(m.baseUrl, m.modelId).toBeUndefined();
+      // Chat Completions on the wire, so the credential fallback is the OPENAI_* pair.
+      expect(resolveModelEnv(m.modelId, m.clientType)?.envKey, m.modelId).toBe("OPENAI_API_KEY");
+    }
+    // The upstream id survives verbatim, capitals and all — it is what the vLLM server was
+    // started with, and AgentHub's per-model thinking table lowercases it on its own side.
+    expect(catalogEntryFor("vllm", "Qwen/Qwen3.8-27B")?.displayName).toBe("Qwen 3.8 27B");
+    expect(catalogEntryFor("vllm", "qwen/qwen3.8-27b")).toBeUndefined();
+    // The same upstream ids are resold by SiliconFlow, and the pair lookup keeps the two
+    // apart: same id, different group, different protocol and endpoint.
+    expect(catalogEntryFor("siliconflow", "deepseek-ai/DeepSeek-V4-Pro")?.clientType).toBe(
+      "openai-chat",
+    );
+    // The group pin, read the one way every call site reads it.
+    expect(providerClientType("vllm")).toBe("openai-chat-vllm-adapter");
+    expect(providerInfo("vllm")!.gatewayBaseUrl).toBeUndefined();
+    // No group but vLLM declares one: the gateways derive openai-chat from their preset
+    // endpoint, and custom / user-defined groups leave the protocol to detection.
+    expect(MODEL_PROVIDERS.filter((p) => p.clientType !== undefined).map((p) => p.id)).toEqual([
+      "vllm",
+    ]);
+    expect(providerClientType("custom")).toBeUndefined();
+    expect(providerClientType("my-own-group")).toBeUndefined();
+    // Presets reach a Project with the pin and the zero rate, and without an endpoint: what a
+    // self-hosted deployment bills per token is nothing, and the Project stores that as a rate
+    // rather than as a gap (see the pricing test).
+    const preset = presetModelEntries().filter((e) => e.provider === "vllm");
+    expect(preset).toHaveLength(8);
+    for (const e of preset) {
+      expect(e.client_type, e.model_id).toBe("openai-chat-vllm-adapter");
+      expect(
+        [e.pricing?.cache_read, e.pricing?.cache_write, e.pricing?.output],
+        e.model_id,
+      ).toEqual([0, 0, 0]);
+      expect(e.base_url, e.model_id).toBeUndefined();
+    }
+    // Each preset id has a recipe page; an id the user serves themselves has none, so it
+    // falls back to the recipe index.
+    expect(modelHomepageUrl("vllm", "Qwen/Qwen3.8-27B")).toBe(
+      "https://recipes.vllm.ai/Qwen/Qwen3.8-27B",
+    );
+    expect(modelHomepageUrl("vllm", "my-own-finetune")).toBe("https://recipes.vllm.ai/");
+    // Fast mode rides on the client, and the vLLM client inherits openai_chat's mapping.
+    expect(fastModeProtocol("Qwen/Qwen3.8-27B", "openai-chat-vllm-adapter")).toBe("openai");
   });
 
   it("providerInfo matches by id; unknown ids return undefined", () => {
@@ -131,13 +241,28 @@ describe("model-catalog", () => {
     expect(catalogEntryFor("zhipu", "glm-5.2")?.contextWindow).toBe(1000000);
     expect(catalogEntryFor("qwen-token-plan", "glm-5.2")?.contextWindow).toBe(1048576);
     expect(catalogEntryFor("deepseek", "deepseek-v4-pro")?.provider).toBe("deepseek");
-    // The vision revision is a model of its own in both the direct group and on OpenRouter,
-    // and it is the only vision-capable DeepSeek row in either.
+    // deepseek-flash leads the direct group: the released V4.1 Flash, which the vendor names
+    // without a version segment. The dotted spelling is a RESOLD id only — TokenDance and
+    // OpenRouter sell it that way — so it must not appear in the vendor's own group.
+    expect(MODEL_CATALOG.filter((m) => m.provider === "deepseek")[0]!.modelId).toBe(
+      "deepseek-flash",
+    );
+    expect(catalogEntryFor("deepseek", "deepseek-v4.1-flash")).toBeUndefined();
+    expect(catalogEntryFor("tokendance", "deepseek-v4.1-flash")?.provider).toBe("tokendance");
+    expect(catalogEntryFor("openrouter", "deepseek/deepseek-v4.1-flash")?.provider).toBe(
+      "openrouter",
+    );
+    // Vision is a per-row flag, not a property of the id's spelling. Every Flash row in the
+    // direct group reads images: deepseek-flash natively, and both V4 Flash ids because
+    // DeepSeek retired them on 2026-09-10 and now serves them from V4.1 Flash. deepseek-v4-pro
+    // is the group's one text-only row.
+    expect(catalogEntryFor("deepseek", "deepseek-flash")?.supportsVision).toBe(true);
+    expect(catalogEntryFor("deepseek", "deepseek-v4-flash")?.supportsVision).toBe(true);
     expect(catalogEntryFor("deepseek", "deepseek-v4-flash-vision-exp")?.supportsVision).toBe(true);
+    expect(catalogEntryFor("deepseek", "deepseek-v4-pro")?.supportsVision).toBe(false);
     expect(
       catalogEntryFor("openrouter", "deepseek/deepseek-v4-flash-vision-exp")?.supportsVision,
     ).toBe(true);
-    expect(catalogEntryFor("deepseek", "deepseek-v4-flash")?.supportsVision).toBe(false);
     expect(catalogEntryFor("qwen-token-plan", "deepseek-v4-pro")?.provider).toBe("qwen-token-plan");
     expect(catalogEntryFor("minimax", "MiniMax-M3")?.displayName).toBe("MiniMax M3");
   });
@@ -150,11 +275,19 @@ describe("model-catalog", () => {
       expect(entry.provider).toBe(cat.provider);
       expect(entry.model_id).toBe(cat.modelId);
       expect(entry.context_window).toBe(cat.contextWindow);
-      expect(entry.pricing).toEqual(cat.pricing);
+      // A Project stores the BILLED rate, not the catalog's list price: the cost center
+      // prices only against what is written here, so a promoted row must arrive discounted.
+      // The exception is a row on a peak/off-peak schedule, which stores the PEAK price: the
+      // rate changes twice a day, so baking one in would make the number on disk depend on the
+      // hour the Project happened to be created or re-synced in.
+      expect(entry.pricing, entry.model_id).toEqual(
+        cat.offPeakDiscount !== undefined ? cat.pricing : effectivePricing(cat),
+      );
       expect(entry.vision).toBe(cat.supportsVision ? undefined : false);
-      // Gateway and direct MiniMax presets pin a client protocol; other direct models auto-route.
+      // Gateway presets pin a client protocol, and so do the two direct rows whose own id
+      // does not route (MiniMax M3, DeepSeek deepseek-flash); other direct models auto-route.
       expect(entry.client_type).toBe(cat.clientType);
-      // Gateway and direct MiniMax models inline a preset base URL; no entry carries credentials.
+      // The same rows inline a preset base URL; no entry carries credentials.
       expect(entry.base_url).toBe(cat.baseUrl);
       expect(entry.api_key).toBeUndefined();
       // The concatenated storage id and request_model_id have been removed and no longer appear.
@@ -164,19 +297,22 @@ describe("model-catalog", () => {
 
   it("gateway models (OpenRouter / SiliconFlow / Qwen Token Plan): openai protocol + preset base URL; env fallback is OPENAI_API_KEY", () => {
     const or = MODEL_CATALOG.filter((m) => m.provider === "openrouter");
-    // Dictionary order, newer versions of a series first (gpt-5.6-* before gpt-5.5,
-    // opus-4.8 before 4.7) — precomputed in the catalog, no runtime sorting.
+    // Dictionary order, newer versions of a series first (gpt-6-* before gpt-5.6-*,
+    // gpt-5.6-* before gpt-5.5, opus-4.8 before 4.7) — precomputed in the catalog, no
+    // runtime sorting.
     expect(or.map((m) => m.modelId)).toEqual([
       "anthropic/claude-fable-5",
       "anthropic/claude-opus-5",
       "anthropic/claude-opus-4.8",
       "anthropic/claude-opus-4.7",
       "anthropic/claude-sonnet-5",
+      "deepseek/deepseek-v4.1-flash",
       "deepseek/deepseek-v4-flash-0731",
       "deepseek/deepseek-v4-flash",
       "deepseek/deepseek-v4-flash-vision-exp",
       "deepseek/deepseek-v4-pro-0813",
       "deepseek/deepseek-v4-pro",
+      "google/gemini-3.8-flash",
       "google/gemini-3.7-flash",
       "google/gemini-3.6-flash",
       "google/gemini-3.5-flash",
@@ -185,6 +321,7 @@ describe("model-catalog", () => {
       "moonshotai/kimi-k3",
       "moonshotai/kimi-k2.6",
       "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "openai/gpt-6-astra",
       "openai/gpt-5.6-luna",
       "openai/gpt-5.6-sol",
       "openai/gpt-5.6-terra",
@@ -198,12 +335,14 @@ describe("model-catalog", () => {
       "qwen/qwen3.8-max",
       "qwen/qwen3.6-35b-a3b",
       "stepfun/step-3.7-flash",
+      "tencent/hy4-preview",
       "tencent/hy3",
       "thinkingmachines/inkling",
       "x-ai/grok-4.6",
       "x-ai/grok-4.5",
       "xiaomi/mimo-v2.5",
       "z-ai/glm-5.3",
+      "z-ai/glm-5.3-flash",
       "z-ai/glm-5.2",
     ]);
     for (const m of or) {
@@ -272,10 +411,143 @@ describe("model-catalog", () => {
       ["qwen3.8-max", true],
       ["qwen3.7-plus", true],
     ]);
+    const td = MODEL_CATALOG.filter((m) => m.provider === "tokendance");
+    // Dictionary order by upstream id; vision flags and context windows from TokenDance's
+    // public catalog API.
+    expect(td.map((m) => [m.modelId, m.contextWindow, m.supportsVision])).toEqual([
+      ["deepseek-v4-flash-0731", 1048576, false],
+      ["deepseek-v4-flash-vision-exp", 1000000, true],
+      ["deepseek-v4-pro-0813", 1000000, false],
+      ["deepseek-v4.1-flash", 1000000, true],
+      ["glm-5.3", 1000000, false],
+      ["glm-5.3-flash", 1000000, true],
+      ["hy4-preview", 1024000, false],
+      ["kimi-k3", 1048576, true],
+      ["qwen3.8-flash", 1000000, true],
+      ["qwen3.8-max", 1000000, true],
+      ["seed-2.1-pro", 256000, true],
+      ["seed-2.1-turbo", 256000, true],
+      ["seed-evolving", 256000, true],
+    ]);
+    for (const m of td) {
+      expect(m.clientType).toBe("openai-chat");
+      expect(m.baseUrl).toBe("https://tokendance.space/gateway/v1");
+    }
+    // The gateway's own CNY LIST rates throughout, promotion or not; a promoted row carries
+    // its rate in `discount` and the billed price is DERIVED from the two, never pasted
+    // beside them. Reading the CNY prices back out of effectivePricing is what pins that:
+    // change a list price or a discount alone and the recovered rate stops matching what
+    // TokenDance publishes. cache_write carries the input price (no separate cache-write fee
+    // on this gateway), so the published input / output / cache-hit triple is NOT in the
+    // catalog's cny(cacheRead, cacheWrite, output) argument order.
+    const CNY_PER_USD = 7;
+    const billedCny = (modelId: string): [number, number, number] => {
+      const billed = effectivePricing(td.find((m) => m.modelId === modelId)!)!;
+      // input, output, cache hit — the order TokenDance's own price list uses.
+      return [
+        billed.cache_write * CNY_PER_USD,
+        billed.output * CNY_PER_USD,
+        billed.cache_read * CNY_PER_USD,
+      ];
+    };
+    const discounted: Array<[string, number, [number, number, number]]> = [
+      ["glm-5.3-flash", 0.1, [0.72, 2.52, 0.207]],
+      ["glm-5.3", 0.1, [7.2, 25.2, 1.8]],
+      ["deepseek-v4-pro-0813", 0.2, [7.2, 21.6, 0.24]],
+      ["deepseek-v4-flash-0731", 0.2, [2.4, 7.2, 0.08]],
+      ["kimi-k3", 0.2, [16, 80, 1.6]],
+      ["qwen3.8-max", 0.1, [10.8, 32.4, 1.35]],
+      ["seed-2.1-pro", 0.5, [3, 15, 0.6]],
+      ["seed-2.1-turbo", 0.5, [1.5, 7.5, 0.3]],
+      ["seed-evolving", 0.5, [3, 15, 0.6]],
+    ];
+    for (const [modelId, discount, cnyBilled] of discounted) {
+      const entry = td.find((m) => m.modelId === modelId)!;
+      expect(entry.discount, modelId).toBe(discount);
+      const [input, output, cacheHit] = billedCny(modelId);
+      expect(input, `${modelId} input`).toBeCloseTo(cnyBilled[0], 4);
+      expect(output, `${modelId} output`).toBeCloseTo(cnyBilled[1], 4);
+      expect(cacheHit, `${modelId} cache hit`).toBeCloseTo(cnyBilled[2], 4);
+    }
+    // Exactly those nine carry a flat discount; every other row bills its list price
+    // unchanged. Two of those others declare DeepSeek's peak/off-peak schedule instead, so
+    // they are compared at a PEAK instant — 2026-09-10 is a Thursday, and 10:00 Beijing is
+    // inside the morning window — because effectivePricing halves them off-peak by design.
+    expect(
+      td
+        .filter((m) => m.discount !== undefined)
+        .map((m) => m.modelId)
+        .sort(),
+    ).toEqual(discounted.map(([id]) => id).sort());
+    const peakInstant = new Date("2026-09-10T10:00:00+08:00");
+    for (const m of td.filter((x) => x.discount === undefined)) {
+      expect(effectivePricing(m, peakInstant), m.modelId).toEqual(m.pricing);
+    }
+    // The two rows that follow the vendor's schedule instead of a gateway promotion, at the
+    // same peak tier the direct DeepSeek rows store: CNY 0.04 / 2 / 8 per million.
+    const tdScheduled = td.filter((m) => m.offPeakDiscount !== undefined).map((m) => m.modelId);
+    expect(tdScheduled).toEqual(["deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"]);
+    for (const id of tdScheduled) {
+      const row = td.find((m) => m.modelId === id)!;
+      expect(row.offPeakDiscount, id).toBe(DEEPSEEK_OFF_PEAK);
+      expect(row.discount, id).toBeUndefined();
+      expect([row.pricing!.cache_read, row.pricing!.cache_write, row.pricing!.output], id).toEqual([
+        0.005714, 0.285714, 1.142857,
+      ]);
+    }
+    // Display names are the seller's own spelling, not a prettified one.
+    expect(td.filter((m) => m.modelId.startsWith("seed-")).map((m) => m.displayName)).toEqual([
+      "Seed-2.1-Pro",
+      "Seed-2.1-Turbo",
+      "Seed-Evolving",
+    ]);
+    // The stored list prices themselves, in the catalog's own argument order.
+    const tdQwen = td.find((m) => m.modelId === "qwen3.8-max")!.pricing!;
+    expect([tdQwen.cache_read, tdQwen.cache_write, tdQwen.output]).toEqual([
+      0.214286, 1.714286, 5.142857,
+    ]);
+    const tdFlash = td.find((m) => m.modelId === "glm-5.3-flash")!.pricing!;
+    expect([tdFlash.cache_read, tdFlash.cache_write, tdFlash.output]).toEqual([
+      0.032857, 0.114286, 0.4,
+    ]);
+    // qwen3.8-flash at 0.1 / 0.8 / 2.7 CNY, undiscounted. The same id also sits in the
+    // qwen-pay-as-you-go group at Qwen's own 0.1 / 1 / 3, and the pair is the point: one
+    // model reached two ways, priced by whoever is selling it, so the two rows must not
+    // silently converge.
+    const tdQwenFlash = td.find((m) => m.modelId === "qwen3.8-flash")!.pricing!;
+    expect([tdQwenFlash.cache_read, tdQwenFlash.cache_write, tdQwenFlash.output]).toEqual([
+      0.014286, 0.114286, 0.385714,
+    ]);
+    const payggFlash = MODEL_CATALOG.find(
+      (m) => m.provider === "qwen-pay-as-you-go" && m.modelId === "qwen3.8-flash",
+    )!.pricing!;
+    expect(payggFlash.cache_write).toBeGreaterThan(tdQwenFlash.cache_write);
+    expect(payggFlash.output).toBeGreaterThan(tdQwenFlash.output);
+    expect(payggFlash.cache_read).toEqual(tdQwenFlash.cache_read);
+    // hy4-preview is the same upstream model as OpenRouter's tencent/hy4-preview, sold twice.
+    // Same rule as the qwen3.8-flash pair: each row carries its own seller's price and its own
+    // published context window, so the two must stay apart rather than converge on one number.
+    const tdHy4 = td.find((m) => m.modelId === "hy4-preview")!;
+    expect(tdHy4.discount).toBeUndefined();
+    expect(billedCny("hy4-preview")[0]).toBeCloseTo(6, 4);
+    expect(billedCny("hy4-preview")[1]).toBeCloseTo(18, 4);
+    expect(billedCny("hy4-preview")[2]).toBeCloseTo(0.3, 4);
+    const orHy4 = catalogEntryFor("openrouter", "tencent/hy4-preview")!;
+    expect([orHy4.pricing!.cache_read, orHy4.pricing!.cache_write, orHy4.pricing!.output]).toEqual([
+      0.042, 0.834, 2.501,
+    ]);
+    expect(tdHy4.pricing!.cache_write).toBeGreaterThan(orHy4.pricing!.cache_write);
+    expect(tdHy4.pricing!.output).toBeGreaterThan(orHy4.pricing!.output);
+    expect(tdHy4.pricing!.cache_read).toBeGreaterThan(orHy4.pricing!.cache_read);
+    expect(tdHy4.contextWindow).not.toBe(orHy4.contextWindow);
+    // Text-only on both sellers, and neither is on a promotion.
+    expect([tdHy4.supportsVision, orHy4.supportsVision]).toEqual([false, false]);
+    expect(orHy4.discount).toBeUndefined();
     const qpayg = MODEL_CATALOG.filter((m) => m.provider === "qwen-pay-as-you-go");
     expect(qpayg.map((m) => [m.modelId, m.supportsVision])).toEqual([
       ["deepseek-v4-flash-0731", false],
       ["kimi/kimi-k3", true],
+      ["qwen3.8-flash", true],
       ["qwen3.8-max", true],
       ["qwen3.7-plus", true],
       ["ZHIPU/GLM-5.2", false],
@@ -312,8 +584,10 @@ describe("model-catalog", () => {
       "openrouter",
       "fireworks",
       "siliconflow",
+      "tokendance",
       "qwen-token-plan",
       "qwen-pay-as-you-go",
+      "vllm",
       "custom",
     ]) {
       expect(providerInfo(id)!.envKey).toBe("OPENAI_API_KEY");
@@ -329,10 +603,12 @@ describe("model-catalog", () => {
       "https://dashscope.aliyuncs.com/compatible-mode/v1",
     );
     expect(providerInfo("fireworks")!.gatewayBaseUrl).toBe("https://api.fireworks.ai/inference/v1");
+    expect(providerInfo("tokendance")!.gatewayBaseUrl).toBe("https://tokendance.space/gateway/v1");
     const GATEWAYS = [
       "openrouter",
       "fireworks",
       "siliconflow",
+      "tokendance",
       "qwen-token-plan",
       "qwen-pay-as-you-go",
     ];
@@ -341,7 +617,7 @@ describe("model-catalog", () => {
         expect(p.gatewayBaseUrl, p.id).toBeUndefined();
       }
     }
-    const gateway = [...or, ...fw, ...sf, ...qtp, ...qpayg];
+    const gateway = [...or, ...fw, ...sf, ...td, ...qtp, ...qpayg];
     // Pricing (USD, per the 2026-08-03 models-API re-read): MiMo v2.5 and Hy3 publish a real
     // cache-hit price and no per-token write premium, so cache_write carries the input price.
     const mimo = MODEL_CATALOG.find((m) => m.modelId === "xiaomi/mimo-v2.5")!.pricing!;
@@ -353,8 +629,10 @@ describe("model-catalog", () => {
     const sonnet5 = catalogEntryFor("openrouter", "anthropic/claude-sonnet-5")!.pricing!;
     expect([sonnet5.cache_read, sonnet5.cache_write, sonnet5.output]).toEqual([0.2, 2.5, 10]);
     // Gemini 3.6 Flash and 3.5 Flash Lite: upstream publishes a cache-hit price, so cache_read
-    // stores the real discounted price (not the input price) — cache_read is its own billing
+    // stores the real cache-hit price (not the input price) — cache_read is its own billing
     // bucket in the cost center. cache_write repeats input (no per-token cache-write fee).
+    // What the 3.6 row stores is the LIST price; the launch discount it also declares, and
+    // the halved rate it bills today, are asserted with the rest of the 3.x Flash rows below.
     const g36 = catalogEntryFor("openrouter", "google/gemini-3.6-flash")!;
     expect([g36.contextWindow, g36.supportsVision]).toEqual([1048576, true]);
     expect([g36.pricing!.cache_read, g36.pricing!.cache_write, g36.pricing!.output]).toEqual([
@@ -372,10 +650,13 @@ describe("model-catalog", () => {
     expect(catalogEntryFor("openrouter", "google/gemini-3.5-flash")!.contextWindow).toBe(1048576);
     expect(catalogEntryFor("google", "gemini-3.5-flash")!.contextWindow).toBe(1048576);
 
-    // In preset entries, every gateway model and the direct MiniMax client inline base_url (no credentials).
+    // In preset entries, every gateway model inlines base_url, and so do the two direct rows
+    // whose own id does not route — MiniMax M3 and DeepSeek deepseek-flash (no credentials).
+    const pinnedDirect = MODEL_CATALOG.filter((m) => m.provider === "deepseek" && m.baseUrl);
+    expect(pinnedDirect.map((m) => m.modelId)).toEqual(["deepseek-flash"]);
     const withBaseUrl = presetModelEntries().filter((e) => e.base_url !== undefined);
     expect(withBaseUrl.map((e) => [e.provider, e.model_id]).sort()).toEqual(
-      [...gateway, ...minimax].map((m) => [m.provider, m.modelId]).sort(),
+      [...gateway, ...minimax, ...pinnedDirect].map((m) => [m.provider, m.modelId]).sort(),
     );
   });
 
@@ -388,9 +669,27 @@ describe("model-catalog", () => {
         expect(m.baseUrl, m.modelId).toBeUndefined();
       }
     }
+    // The DeepSeek group is the exception, and only for one row: AgentHub 0.4.11 routes
+    // DeepSeek on the `deepseek-v4` substring alone, which the released `deepseek-flash`
+    // does not carry, so that row pins the client and inlines the vendor endpoint. Every
+    // other row in the group still auto-routes on its own spelling, and the pin comes off
+    // once AgentHub routes the bare id.
+    const pinned = MODEL_CATALOG.filter(
+      (m) => m.provider === "deepseek" && m.clientType !== undefined,
+    );
+    expect(pinned.map((m) => m.modelId)).toEqual(["deepseek-flash"]);
+    expect(pinned[0]!.clientType).toBe("deepseek-v4");
+    expect(pinned[0]!.baseUrl).toBe("https://api.deepseek.com");
+    for (const m of MODEL_CATALOG.filter(
+      (e) => e.provider === "deepseek" && e.modelId !== "deepseek-flash",
+    )) {
+      expect(m.clientType, m.modelId).toBeUndefined();
+      expect(m.baseUrl, m.modelId).toBeUndefined();
+    }
     // Dictionary order by tier with newer versions of a tier first (same rule the OpenRouter
     // block follows for the identical Claude line-up).
     expect(MODEL_CATALOG.filter((m) => m.provider === "google").map((m) => m.modelId)).toEqual([
+      "gemini-3.8-flash",
       "gemini-3.7-flash",
       "gemini-3.6-flash",
       "gemini-3.5-flash",
@@ -401,24 +700,63 @@ describe("model-catalog", () => {
     ]);
     expect(MODEL_CATALOG.filter((m) => m.provider === "zhipu").map((m) => m.modelId)).toEqual([
       "glm-5.3",
+      "glm-5.3-flash",
       "glm-5.2",
       "glm-5.1",
       "glm-5",
     ]);
-    // Gemini 3.7 Flash: the direct row stores Google's official list price (the launch
-    // discount that halves it through 2026-12-31 is not stored, matching the catalog's
-    // no-promotions policy), while the OpenRouter row stores what the gateway actually
-    // bills — a `discount: 0.75` off that same list price, i.e. a quarter of it.
-    const g37 = catalogEntryFor("google", "gemini-3.7-flash")!;
-    expect([g37.contextWindow, g37.supportsVision]).toEqual([1048576, true]);
-    expect([g37.pricing!.cache_read, g37.pricing!.cache_write, g37.pricing!.output]).toEqual([
-      0.15, 1.5, 7.5,
-    ]);
-    const g37or = catalogEntryFor("openrouter", "google/gemini-3.7-flash")!;
-    expect([g37or.contextWindow, g37or.supportsVision]).toEqual([1048576, true]);
-    expect([g37or.pricing!.cache_read, g37or.pricing!.cache_write, g37or.pricing!.output]).toEqual([
-      0.0375, 0.375, 1.875,
-    ]);
+    // Gemini 3.6 / 3.7 / 3.8 Flash: Google halves all three of them through 2026-12-31, and
+    // all six of their rows — direct and on OpenRouter — store Google's list price and
+    // declare that launch discount in `discount`, so the list survives the promotion and
+    // effectivePricing yields the 0.075/0.75/3.75 either seller bills today.
+    for (const [provider, modelId] of [
+      ["google", "gemini-3.8-flash"],
+      ["google", "gemini-3.7-flash"],
+      ["google", "gemini-3.6-flash"],
+      ["openrouter", "google/gemini-3.8-flash"],
+      ["openrouter", "google/gemini-3.7-flash"],
+      ["openrouter", "google/gemini-3.6-flash"],
+    ] as const) {
+      const row = catalogEntryFor(provider, modelId)!;
+      expect([row.contextWindow, row.supportsVision, row.discount], modelId).toEqual([
+        1048576,
+        true,
+        0.5,
+      ]);
+      expect(
+        [row.pricing!.cache_read, row.pricing!.cache_write, row.pricing!.output],
+        modelId,
+      ).toEqual([0.15, 1.5, 7.5]);
+      const billed = effectivePricing(row)!;
+      expect([billed.cache_read, billed.cache_write, billed.output], modelId).toEqual([
+        0.075, 0.75, 3.75,
+      ]);
+    }
+    // No other Gemini row carries a launch discount: Google's pricing page marks one on the
+    // 3.6 / 3.7 / 3.8 Flash generations and on nothing else in this catalog, so these rows
+    // bill exactly the list price they store. The numbers are pinned because none of them is
+    // the Flash list price above and each is a genuine other tier, not a hidden promotion —
+    // re-read 2026-09-09: 3.5 Flash $1.50 / $9.00 / $0.15 cache hit, 3.5 Flash-Lite
+    // $0.30 / $2.50 / $0.03, 3.1 Flash-Lite $0.25 / $1.50 / $0.025, 3.1 Pro Preview ≤200K
+    // $2 / $12 / $0.20, the legacy 3 Flash Preview $0.50 / $3 / $0.05, and OpenRouter's default
+    // endpoints billing the 3.5 pair at exactly that list with `discount: 0`.
+    for (const [provider, modelId, list] of [
+      ["google", "gemini-3.5-flash", [0.15, 1.5, 9]],
+      ["google", "gemini-3.5-flash-lite", [0.03, 0.3, 2.5]],
+      ["google", "gemini-3.1-flash-lite", [0.025, 0.25, 1.5]],
+      ["google", "gemini-3.1-pro-preview", [0.2, 2, 12]],
+      ["google", "gemini-3-flash-preview", [0.05, 0.5, 3]],
+      ["openrouter", "google/gemini-3.5-flash", [0.15, 1.5, 9]],
+      ["openrouter", "google/gemini-3.5-flash-lite", [0.03, 0.3, 2.5]],
+    ] as const) {
+      const row = catalogEntryFor(provider, modelId)!;
+      expect(row.discount, modelId).toBeUndefined();
+      expect(
+        [row.pricing!.cache_read, row.pricing!.cache_write, row.pricing!.output],
+        modelId,
+      ).toEqual(list);
+      expect(effectivePricing(row), modelId).toEqual(row.pricing);
+    }
     // GLM-5.3 is listed both directly and on OpenRouter; the gateway runs no discount, so
     // the two rows agree on price and differ only in context window and protocol pin.
     const glm53or = catalogEntryFor("openrouter", "z-ai/glm-5.3")!;
@@ -433,6 +771,46 @@ describe("model-catalog", () => {
     const glm53 = catalogEntryFor("zhipu", "glm-5.3")!;
     expect([glm53.contextWindow, glm53.supportsVision]).toEqual([1000000, false]);
     expect(glm53.pricing).toEqual(catalogEntryFor("zhipu", "glm-5.2")!.pricing);
+    // GLM-5.3 Flash is listed both directly and on OpenRouter, and the two rows deliberately
+    // disagree on price: the direct row keeps Z.AI's list price while the gateway row stores
+    // the 50%-off rate OpenRouter actually bills through 2026-09-09, so the gateway figures
+    // are exactly half the direct ones.
+    const glm53f = catalogEntryFor("zhipu", "glm-5.3-flash")!;
+    expect([glm53f.contextWindow, glm53f.supportsVision]).toEqual([1000000, true]);
+    expect([
+      glm53f.pricing!.cache_read,
+      glm53f.pricing!.cache_write,
+      glm53f.pricing!.output,
+    ]).toEqual([0.03, 0.15, 0.5]);
+    const glm53for = catalogEntryFor("openrouter", "z-ai/glm-5.3-flash")!;
+    expect([glm53for.contextWindow, glm53for.supportsVision]).toEqual([1048576, true]);
+    expect([
+      glm53for.pricing!.cache_read,
+      glm53for.pricing!.cache_write,
+      glm53for.pricing!.output,
+    ]).toEqual([0.015, 0.075, 0.25]);
+    // Vision agrees on both routes: the direct row's AgentHub GLM client forwards image_url
+    // parts for this one id, and the gateway row's generic openai-chat client carries them
+    // for any id. It is the only vision-capable row in the direct Z.AI group.
+    expect(glm53f.clientType).toBeUndefined();
+    expect(glm53for.clientType).toBe("openai-chat");
+    for (const m of MODEL_CATALOG.filter((m) => m.provider === "zhipu")) {
+      expect(m.supportsVision, m.modelId).toBe(m.modelId === "glm-5.3-flash");
+    }
+    // Both rows share one display name, as the other dual-listed models do.
+    expect(glm53f.displayName).toBe("GLM-5.3 Flash");
+    expect(glm53for.displayName).toBe("GLM-5.3 Flash");
+    // Qwen 3.8 Flash: official CNY list price (1 / 0.1 / 3 per MTok) at the catalog's 7:1
+    // display rate, 1M context, vision through the group's openai-chat client.
+    const q38f = catalogEntryFor("qwen-pay-as-you-go", "qwen3.8-flash")!;
+    expect([q38f.contextWindow, q38f.supportsVision, q38f.displayName]).toEqual([
+      1000000,
+      true,
+      "Qwen 3.8 Flash",
+    ]);
+    expect([q38f.pricing!.cache_read, q38f.pricing!.cache_write, q38f.pricing!.output]).toEqual([
+      0.014286, 0.142857, 0.428571,
+    ]);
     // Grok 4.6 keeps Grok 4.5's input/output rates with a raised cache-hit price.
     const grok46 = catalogEntryFor("openrouter", "x-ai/grok-4.6")!;
     expect([grok46.contextWindow, grok46.supportsVision]).toEqual([500000, true]);
@@ -485,6 +863,7 @@ describe("model-catalog", () => {
     // `gpt-5.6` id is the same tier OpenRouter spells `openai/gpt-5.6-sol`, so it displays
     // that codename too rather than leaving the variant unnamed.
     for (const [directProvider, directId, gatewayProvider, gatewayId] of [
+      ["openai", "gpt-6-astra", "openrouter", "openai/gpt-6-astra"],
       ["openai", "gpt-5.6", "openrouter", "openai/gpt-5.6-sol"],
       ["openai", "gpt-5.6-luna", "openrouter", "openai/gpt-5.6-luna"],
       ["openai", "gpt-5.6-terra", "openrouter", "openai/gpt-5.6-terra"],
@@ -511,15 +890,17 @@ describe("model-catalog", () => {
 
   it("DeepSeek and Kimi are initialized from official CNY prices (stored in USD; x7 recovers the official price)", () => {
     const cnyOf = (usdV: number) => Math.round(usdV * 7 * 1000) / 1000;
-    // DeepSeek rows carry the official OFF-PEAK tier (the lower published price; peak hours
-    // bill double) — re-read 2026-08-18 after the official price increase (issue #313).
+    // DeepSeek rows carry the official PEAK tier; the off-peak tier is exactly half, and is
+    // applied from the row's schedule rather than stored (see the off-peak schedules block
+    // below). The flash rows were re-read 2026-09-08 for the official price adjustment
+    // effective 2026-09-10; V4 Pro sits outside that adjustment.
     const flash = catalogEntryFor("deepseek", "deepseek-v4-flash")!.pricing!;
     expect([cnyOf(flash.cache_read), cnyOf(flash.cache_write), cnyOf(flash.output)]).toEqual([
-      0.05, 1.5, 4.5,
+      0.04, 2, 8,
     ]);
     const pro = catalogEntryFor("deepseek", "deepseek-v4-pro")!.pricing!;
     expect([cnyOf(pro.cache_read), cnyOf(pro.cache_write), cnyOf(pro.output)]).toEqual([
-      0.15, 4.5, 13.5,
+      0.3, 9, 27,
     ]);
     const k3 = MODEL_CATALOG.find(
       (m) => m.provider === "moonshot" && m.modelId === "kimi-k3",
@@ -548,6 +929,19 @@ describe("model-catalog", () => {
     expect([flash0731.cache_read, flash0731.cache_write, flash0731.output]).toEqual([
       0.0157192, 0.078596, 0.157192,
     ]);
+    // The V4.1 Flash listing (added 2026-09-10) is the one OpenRouter DeepSeek row on a
+    // schedule: its base price is the PEAK tier and `pricing.overrides` bill exactly half in
+    // DeepSeek's own off-peak windows, so the row stores the peak figures and declares the
+    // shared schedule rather than a flat gateway discount.
+    const flash41 = catalogEntryFor("openrouter", "deepseek/deepseek-v4.1-flash")!;
+    expect([flash41.contextWindow, flash41.supportsVision]).toEqual([1048576, true]);
+    expect([
+      flash41.pricing!.cache_read,
+      flash41.pricing!.cache_write,
+      flash41.pricing!.output,
+    ]).toEqual([0.006, 0.3, 1.2]);
+    expect(flash41.offPeakDiscount).toBe(DEEPSEEK_OFF_PEAK);
+    expect(flash41.discount).toBeUndefined();
   });
 
   it("the OpenAI line-up is listed both directly and on OpenRouter, and only the gateway rows speak Responses", () => {
@@ -556,6 +950,7 @@ describe("model-catalog", () => {
     // gains a model.
     const direct = MODEL_CATALOG.filter((m) => m.provider === "openai").map((m) => m.modelId);
     expect(direct).toEqual([
+      "gpt-6-astra",
       "gpt-5.6",
       "gpt-5.6-luna",
       "gpt-5.6-terra",
@@ -577,8 +972,9 @@ describe("model-catalog", () => {
     // Because it is that tier, the alias is labelled with the sol codename its siblings and
     // its gateway listing carry; the id users send stays bare.
     expect(catalogEntryFor("openai", "gpt-5.6")!.displayName).toBe("GPT-5.6 Sol");
-    // Direct rows are auto-routed by id (AgentHub 0.4.2's native gpt-5.6 client); only the
-    // gateway rows pin a protocol, and they pin Responses.
+    // Direct rows are auto-routed by id (AgentHub 0.4.2's native gpt-5.6 client, and its gpt6
+    // client for the gpt-6 ids from the release that ships it); only the gateway rows pin a
+    // protocol, and they pin Responses.
     for (const m of MODEL_CATALOG.filter((m) => m.provider === "openai")) {
       expect(m.clientType, m.modelId).toBeUndefined();
       expect(m.baseUrl, m.modelId).toBeUndefined();
@@ -590,6 +986,10 @@ describe("model-catalog", () => {
       const p = catalogEntryFor(provider, id)!.pricing!;
       return [p.cache_read, p.cache_write, p.output];
     };
+    // GPT-6 Astra's cache_write bucket carries OpenAI's published $12.5 cache-write price
+    // rather than the $10 input rate: the buckets have no slot for input that is never
+    // written to cache.
+    expect(price("openai", "gpt-6-astra")).toEqual([1, 12.5, 50]);
     expect(price("openai", "gpt-5.6")).toEqual([0.5, 5, 30]);
     expect(price("openai", "gpt-5.6-terra")).toEqual([0.2, 2, 12]);
     expect(price("openai", "gpt-5.6-luna")).toEqual([0.02, 0.2, 1.2]);
@@ -599,6 +999,10 @@ describe("model-catalog", () => {
     expect(price("openrouter", "openai/gpt-5.6-sol")).toEqual([0.25, 3.125, 15]);
     expect(price("openrouter", "openai/gpt-5.6-terra")).toEqual([0.2, 2.5, 12]);
     expect(price("openrouter", "openai/gpt-5.6-luna")).toEqual([0.02, 0.25, 1.2]);
+    // GPT-6 Astra runs no promotion (`discount: 0`) and its default endpoint is OpenAI's own,
+    // so every bucket matches the direct row.
+    expect(price("openrouter", "openai/gpt-6-astra")).toEqual([1, 12.5, 50]);
+    expect(catalogEntryFor("openrouter", "openai/gpt-6-astra")!.contextWindow).toBe(1050000);
     // The 5.4/5.5 rows run no promotion, so gateway and direct agree except on cache_write,
     // where the gateway publishes GPT's genuine 1.25x write premium and the direct rows use
     // the standard input price.
@@ -634,15 +1038,37 @@ describe("model-catalog", () => {
 describe("resolveModelEnv (PRN-021: env fallback resolved by AgentHub routing rules)", () => {
   it("first-party model ids route to the provider client's env var", () => {
     expect(resolveModelEnv("deepseek-v4-pro")?.envKey).toBe("DEEPSEEK_API_KEY");
+    // The dotted V4.1 spelling still carries the deepseek-v4 substring AutoLLMClient routes
+    // on. It survives in the catalog as a RESOLD id — TokenDance's deepseek-v4.1-flash and
+    // OpenRouter's deepseek/deepseek-v4.1-flash, both of which pin openai-chat anyway — so
+    // this branch is what the bare spelling would resolve to, not what those rows use.
+    expect(resolveModelEnv("deepseek-v4.1-flash")?.envKey).toBe("DEEPSEEK_API_KEY");
+    expect(resolveModelEnv("deepseek-v4.1-flash")?.envBaseUrlKey).toBe("DEEPSEEK_BASE_URL");
+    // The released direct id carries no `deepseek-v4` substring, and AgentHub 0.4.11 routes
+    // DeepSeek on that substring alone: unroutable on its own, which is why the catalog row
+    // pins client_type "deepseek-v4" — and with the pin it lands on the DeepSeek client.
+    // Mirroring AgentHub is the contract, so this stays undefined until AgentHub itself
+    // routes the bare name.
+    expect(resolveModelEnv("deepseek-flash")).toBeUndefined();
+    expect(resolveModelEnv("deepseek-flash", "deepseek-v4")?.envKey).toBe("DEEPSEEK_API_KEY");
+    expect(resolveModelEnv("deepseek-flash", "deepseek-v4")?.envBaseUrlKey).toBe(
+      "DEEPSEEK_BASE_URL",
+    );
     expect(resolveModelEnv("claude-opus-4-8")?.envKey).toBe("ANTHROPIC_API_KEY");
     expect(resolveModelEnv("claude-sonnet-4-6")?.envKey).toBe("ANTHROPIC_API_KEY");
     expect(resolveModelEnv("gemini-3.5-flash")?.envKey).toBe("GEMINI_API_KEY");
     expect(resolveModelEnv("gpt-5.5-pro")?.envKey).toBe("OPENAI_API_KEY");
     // The GPT-5.6 generation (agenthub 0.4.2) reads the same OPENAI_* pair.
     expect(resolveModelEnv("gpt-5.6-luna")?.envKey).toBe("OPENAI_API_KEY");
+    // So does the GPT-6 generation: agenthub routes the gpt-6 substring to its gpt6 client.
+    expect(resolveModelEnv("gpt-6-astra")?.envKey).toBe("OPENAI_API_KEY");
+    expect(resolveModelEnv("gpt-6-astra")?.envBaseUrlKey).toBe("OPENAI_BASE_URL");
     expect(resolveModelEnv("glm-5.2")?.envKey).toBe("ZAI_API_KEY");
     // glm-5.3 is served by agenthub 0.4.2's unified GLM client (same ZAI_* pair).
     expect(resolveModelEnv("glm-5.3")?.envKey).toBe("ZAI_API_KEY");
+    // glm-5.3-flash carries the glm-5 substring, so it reaches the same client and pair.
+    expect(resolveModelEnv("glm-5.3-flash")?.envKey).toBe("ZAI_API_KEY");
+    expect(resolveModelEnv("glm-5.3-flash")?.envBaseUrlKey).toBe("ZAI_BASE_URL");
     expect(resolveModelEnv("kimi-k2.6")?.envBaseUrlKey).toBe("MOONSHOT_BASE_URL");
     // agenthub 0.4.2 unified the Kimi clients; every spelling reads the same env pair
     // (kimi-k3 matches no k2.x substring, so it must resolve on its own).
@@ -726,6 +1152,9 @@ describe("resolveModelEnv (PRN-021: env fallback resolved by AgentHub routing ru
     expect(modelHomepageUrl("qwen-token-plan", "qwen3.8-max")).toBe(
       "https://www.qianwenai.com/models/qwen3.8-max",
     );
+    expect(modelHomepageUrl("tokendance", "glm-5.3")).toBe(
+      "https://tokendance.space/models/glm-5.3",
+    );
     // Direct vendors link to the vendor's model docs page.
     expect(modelHomepageUrl("deepseek", "deepseek-v4-pro")).toBe(
       "https://api-docs.deepseek.com/quick_start/pricing",
@@ -760,6 +1189,8 @@ describe("fastModeProtocol (which models may be offered AgentHub's fast_mode, an
     expect(fastModeProtocol("gpt-5.5-pro")).toBe("openai");
     expect(fastModeProtocol("gpt-5.4-mini")).toBe("openai");
     expect(fastModeProtocol("gpt-5.6")).toBe("openai");
+    // The gpt-6 branch sits alongside them: agenthub's gpt6 client maps fast mode too.
+    expect(fastModeProtocol("gpt-6-astra")).toBe("openai");
   });
 
   it("Anthropic-protocol clients carry it as speed=fast", () => {
@@ -847,5 +1278,145 @@ describe("fastModeProtocol (which models may be offered AgentHub's fast_mode, an
     expect(verdictOf("openai", "gpt-5.5")).toBe("openai");
     expect(verdictOf("openai", "gpt-5.4-pro")).toBe("openai");
     expect(verdictOf("minimax", "MiniMax-M3")).toBe("openai");
+  });
+});
+
+describe("attributionHeaders (how the harness names itself to the gateways that read it)", () => {
+  it("OpenRouter gets its three attribution headers, on the preset base URL and on any custom one", () => {
+    const expected = {
+      "HTTP-Referer": "https://penguin.ooo/",
+      "X-OpenRouter-Title": "PenguinHarness",
+      "X-OpenRouter-Categories": "cli-agent,personal-agent",
+    };
+    expect(attributionHeaders(providerInfo("openrouter")!.gatewayBaseUrl)).toEqual(expected);
+    // The host decides, not the catalog: an entry filed under custom that points at the same
+    // gateway is the same app calling it.
+    expect(attributionHeaders("https://openrouter.ai/api/v1/")).toEqual(expected);
+    // `URL` keeps a fully-qualified trailing dot in `hostname`; it names the same server.
+    expect(attributionHeaders("https://openrouter.ai./api/v1")).toEqual(expected);
+    // OpenRouter accepts at most two categories per request and drops anything unrecognised.
+    expect(expected["X-OpenRouter-Categories"].split(",")).toHaveLength(2);
+  });
+
+  it("TokenDance gets the single X-App-URL header", () => {
+    expect(attributionHeaders(providerInfo("tokendance")!.gatewayBaseUrl)).toEqual({
+      "X-App-URL": "https://penguin.ooo/",
+    });
+  });
+
+  it("every other endpoint gets no extra headers, and a blank or unparseable base URL is inert", () => {
+    expect(attributionHeaders("https://api.deepseek.com")).toBeUndefined();
+    expect(attributionHeaders("https://api.siliconflow.cn/v1")).toBeUndefined();
+    expect(attributionHeaders(undefined)).toBeUndefined();
+    expect(attributionHeaders("   ")).toBeUndefined();
+    expect(attributionHeaders("not a url")).toBeUndefined();
+    // Suffix-anchored host matching: a lookalike domain is not the gateway.
+    expect(attributionHeaders("https://notopenrouter.ai/api/v1")).toBeUndefined();
+    expect(attributionHeaders("https://tokendance.space.example.com/v1")).toBeUndefined();
+    // Stripping the trailing dot must not widen that anchoring.
+    expect(attributionHeaders("https://openrouter.ai.attacker.com./v1")).toBeUndefined();
+  });
+
+  it("catalog invariant: every gateway row whose host runs an attribution scheme carries it", () => {
+    for (const m of MODEL_CATALOG) {
+      const headers = attributionHeaders(m.baseUrl);
+      if (m.provider === "openrouter") {
+        expect(headers?.["HTTP-Referer"], m.modelId).toBe("https://penguin.ooo/");
+      } else if (m.provider === "tokendance") {
+        expect(headers?.["X-App-URL"], m.modelId).toBe("https://penguin.ooo/");
+      } else {
+        expect(headers, `${m.provider}/${m.modelId}`).toBeUndefined();
+      }
+    }
+  });
+});
+
+describe("off-peak schedules", () => {
+  const S = DEEPSEEK_OFF_PEAK;
+  /** Beijing is UTC+8 with no DST, so a Beijing wall clock is the UTC one minus 8 hours. */
+  const beijing = (iso: string): Date => new Date(`${iso}+08:00`);
+
+  it("the DeepSeek rows store the peak price and declare the schedule", () => {
+    // Every direct row, plus the three resold rows whose sellers pass DeepSeek's own windows
+    // through: two on TokenDance and one on OpenRouter. A gateway row on the schedule carries
+    // no flat `discount` — the two are mutually exclusive, pinned by the last case here.
+    const rows = MODEL_CATALOG.filter(
+      (m) =>
+        m.provider === "deepseek" ||
+        (m.provider === "tokendance" &&
+          ["deepseek-v4.1-flash", "deepseek-v4-flash-vision-exp"].includes(m.modelId)) ||
+        (m.provider === "openrouter" && m.modelId === "deepseek/deepseek-v4.1-flash"),
+    );
+    expect(rows.length).toBeGreaterThan(0);
+    // And nothing else in the catalog is on a schedule at all.
+    expect(MODEL_CATALOG.filter((m) => m.offPeakDiscount !== undefined).length).toBe(rows.length);
+    for (const m of rows) {
+      expect(m.offPeakDiscount, m.modelId).toBe(S);
+      // Peak is exactly double the off-peak tier DeepSeek publishes. Compared at 1e-5: both
+      // sides round to six decimals independently, so the last digit can differ by one.
+      expect(effectivePricing(m, beijing("2026-08-31T22:00"))!.output * 2).toBeCloseTo(
+        m.pricing!.output,
+        5,
+      );
+    }
+    // The published peak figures themselves: CNY 0.04 / 2 / 8 per million, at the catalog's 7:1
+    // display convention, which is DeepSeek's off-peak 0.02 / 1 / 4 doubled.
+    const flash = MODEL_CATALOG.find((m) => m.modelId === "deepseek-v4-flash")!.pricing!;
+    expect([flash.cache_read, flash.cache_write, flash.output]).toEqual([
+      0.005714, 0.285714, 1.142857,
+    ]);
+  });
+
+  it("peak is Monday to Friday, 09:00-12:00 and 14:00-18:00 Beijing", () => {
+    // 2026-08-31 is a Monday.
+    expect(offPeakAt(S, beijing("2026-08-31T09:00"))).toBe(false);
+    expect(offPeakAt(S, beijing("2026-08-31T11:59"))).toBe(false);
+    expect(offPeakAt(S, beijing("2026-08-31T14:00"))).toBe(false);
+    expect(offPeakAt(S, beijing("2026-08-31T17:59"))).toBe(false);
+    // Outside them, including the lunch gap and both ends of the day.
+    expect(offPeakAt(S, beijing("2026-08-31T08:59"))).toBe(true);
+    expect(offPeakAt(S, beijing("2026-08-31T13:00"))).toBe(true);
+    expect(offPeakAt(S, beijing("2026-08-31T18:00"))).toBe(true);
+    expect(offPeakAt(S, beijing("2026-08-31T03:00"))).toBe(true);
+    // The window ends are exclusive, so noon and 18:00 are already off-peak.
+    expect(offPeakAt(S, beijing("2026-08-31T12:00"))).toBe(true);
+  });
+
+  it("weekends are off-peak all day", () => {
+    // 2026-09-05 is a Saturday, 2026-09-06 a Sunday — the ISO day 7 the schedule must not
+    // confuse with getUTCDay's 0.
+    expect(offPeakAt(S, beijing("2026-09-05T10:00"))).toBe(true);
+    expect(offPeakAt(S, beijing("2026-09-06T10:00"))).toBe(true);
+    expect(offPeakAt(S, beijing("2026-09-07T10:00"))).toBe(false);
+  });
+
+  it("the answer is the vendor's clock, not the host's", () => {
+    // One instant, asked in two ways: 01:30 UTC is 09:30 in Beijing, i.e. peak, whatever zone
+    // the server runs in. The Date is absolute, so this pins that no local-time call is used.
+    expect(offPeakAt(S, new Date("2026-08-31T01:30:00Z"))).toBe(false);
+    expect(offPeakAt(S, new Date("2026-08-31T16:30:00Z"))).toBe(true);
+  });
+
+  it("effectivePricing halves every bucket off-peak and leaves them at peak", () => {
+    const m = MODEL_CATALOG.find((x) => x.modelId === "deepseek-v4-pro")!;
+    expect(effectivePricing(m, beijing("2026-08-31T10:00"))).toEqual(m.pricing);
+    const off = effectivePricing(m, beijing("2026-08-31T20:00"))!;
+    for (const k of ["cache_read", "cache_write", "output"] as const) {
+      expect(off[k], k).toBeCloseTo(m.pricing![k] / 2, 5);
+    }
+    // And the concrete off-peak figures, which are DeepSeek's published CNY 0.15 / 4.5 / 13.5.
+    const cnyOf = (usdV: number): number => Math.round(usdV * 7 * 1000) / 1000;
+    expect([cnyOf(off.cache_read), cnyOf(off.cache_write), cnyOf(off.output)]).toEqual([
+      0.15, 4.5, 13.5,
+    ]);
+  });
+  it("no entry declares both a flat discount and a schedule", () => {
+    // effectivePricing, discountedPrice and presetModelEntries all silently prefer the schedule,
+    // so a row declaring both would be billed at its list price during peak with nothing failing.
+    // The rule is stated in the field's doc; this is what makes it true.
+    const both = MODEL_CATALOG.filter(
+      (m) => m.discount !== undefined && m.offPeakDiscount !== undefined,
+    ).map((m) => `${m.provider}/${m.modelId}`);
+    expect(both).toEqual([]);
   });
 });

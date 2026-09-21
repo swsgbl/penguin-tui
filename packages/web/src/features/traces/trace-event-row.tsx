@@ -12,8 +12,9 @@
  * aren't highlighted together).
  */
 import { Fragment, useState } from "react";
+import { HOOK_ICON } from "../../components/ui/icons";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { REHYPE_PLUGINS, REMARK_PLUGINS } from "../../lib/markdown-plugins";
 import { S } from "../../lib/strings";
 import type { OmniMessage } from "@prismshadow/penguin-core/omnimessage";
 import { formatTime, humanizeTokens } from "../../lib/format";
@@ -44,6 +45,8 @@ const TYPE_ICON: Record<string, string> = {
   compaction_end: "M8 3H4v4M16 3h4v4M8 21H4v-4M16 21h4v-4M9 12h6",
   abort: "M6 6h12v12H6z",
   subagent: "M12 3v6m0 0l-5 4v8m5-12l5 4v8M4 21h16",
+  // A hook's answer: the hook glyph the settings tab and the harness card use.
+  hook: HOOK_ICON,
   // MCP connect pair: a plug shape; tool_list_ready reuses the wrench (a toolset record).
   mcp_connect_begin: "M9 7V3m6 4V3M7 7h10v4a5 5 0 0 1-10 0zM12 16v5",
   mcp_connect_end: "M9 7V3m6 4V3M7 7h10v4a5 5 0 0 1-10 0zM12 16v5",
@@ -118,10 +121,31 @@ export function summarizeEvent(msg: OmniMessage): string {
     }
     case "tool_list_ready":
       return Array.isArray(p["tools"]) ? S.traces.toolDefs(p["tools"].length) : "";
-    case "abort":
-      return p["reason"] != null ? String(p["reason"]) : "";
-    case "goal_finished":
-      return `${String(p["outcome"])} · rounds=${String(p["rounds"])} · tokens=${String(p["tokens_used"])}`;
+    case "abort": {
+      // Live events carry the unified pair; legacy Traces spell the cause as `reason` prose.
+      const code = p["error_code"] != null ? String(p["error_code"]) : "";
+      const detail = p["error_message"] != null ? String(p["error_message"]) : "";
+      const legacy = p["reason"] != null ? String(p["reason"]) : "";
+      return [code || legacy, detail].filter(Boolean).join(" · ");
+    }
+    case "hook": {
+      // A hook's answer: its name, decision and reason, then its structured record as k=v.
+      const output = p["output"];
+      const record =
+        output && typeof output === "object"
+          ? Object.entries(output as Record<string, unknown>)
+              .map(([k, v]) => `${k}=${String(v)}`)
+              .join(" ")
+          : "";
+      return [
+        p["name"] != null ? String(p["name"]) : "",
+        p["decision"] != null ? String(p["decision"]) : "",
+        p["reason"] != null ? String(p["reason"]) : "",
+        record,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    }
     case "subagent":
       return String(p["session_id"] ?? "");
     default:
@@ -184,9 +208,9 @@ function SessionMetaBody({ p }: { p: Record<string, unknown> }) {
     ["source", String(p.source ?? "")],
     ["model_id", String(p.model_id ?? "")],
     ["context_window", String(p.model_context_window ?? "")],
-    // Legacy metas only: current traces no longer record a thinking level (it became a
-    // per-turn Task parameter), but old traces still carry the field — keep showing it
-    // for them (loose read) instead of losing the display.
+    // Legacy metas only: current traces no longer record a thinking level (it is a
+    // per-request Session parameter), but old traces still carry the field — keep showing
+    // it for them (loose read) instead of losing the display.
     ...(typeof p.thinking_level === "string" && p.thinking_level
       ? ([["thinking_level", p.thinking_level]] as Array<[string, string]>)
       : []),
@@ -213,7 +237,9 @@ function SessionMetaBody({ p }: { p: Record<string, unknown> }) {
         <details>
           <summary className={summaryClass}>{S.traces.systemPrompt}</summary>
           <div className="md-body mt-1.5 max-h-96 overflow-auto rounded bg-gray-100 px-2.5 py-2 text-sm leading-relaxed text-gray-700 dark:bg-gray-800/70 dark:text-gray-300">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{prompt}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+              {prompt}
+            </ReactMarkdown>
           </div>
         </details>
       )}
@@ -316,7 +342,9 @@ function EventBody({ msg }: { msg: OmniMessage }) {
       if (!md.trim()) return <p className="text-xs text-gray-400">—</p>;
       return (
         <div className="md-body text-sm leading-relaxed text-gray-700 dark:text-gray-300">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{md}</ReactMarkdown>
+          <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+            {md}
+          </ReactMarkdown>
         </div>
       );
     }
@@ -347,7 +375,7 @@ function EventBody({ msg }: { msg: OmniMessage }) {
         </div>
       );
     case "tool_call_output": {
-      // Tool output carrying images (e.g. read_image): render images below the text code block.
+      // Tool output carrying images (e.g. read_file on an image): render images below the text code block.
       const images = Array.isArray(p.images) ? (p.images as string[]) : [];
       if (images.length === 0) return <pre className={codeBlock}>{String(p.output ?? "")}</pre>;
       return (

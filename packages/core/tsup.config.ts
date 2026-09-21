@@ -1,4 +1,7 @@
 import { defineConfig } from "tsup";
+// Inlines this checkout's git identity into the artifact — see the helper's module doc:
+// core's dist is what the server imports at run time, and a shipped bundle has no path back to the checkout it came from.
+import { buildGitDefine } from "../../scripts/build-git-stamp.mjs";
 
 export default defineConfig({
   // model-catalog gets its own entry point: pure data, no Node dependency, so web can bundle it directly via subpath import.
@@ -8,8 +11,14 @@ export default defineConfig({
     // Message markers: their own entry so hosts (web/server/cli) can import the marker
     // producers and parsers without pulling the rest of the SDK surface.
     "src/omnimessage/markers/index.ts",
-    "src/interfaces.ts",
+    "src/interfaces/index.ts",
+    // The extension contract: types only, so an extension package compiles against the SDK
+    // without depending on whatever embeds it.
+    "src/extension/index.ts",
     "src/state/model-catalog.ts",
+    // Window/threshold arithmetic plus its two defaults: pure numbers, no Node dependency, so
+    // the web app can bundle the compaction-threshold derivation its context ring fills against.
+    "src/llm/context-limits.ts",
     // Hot-update kernel: zero-dependency subpath so web can bundle it directly.
     "src/kernel/index.ts",
   ],
@@ -18,4 +27,5 @@ export default defineConfig({
   dts: true,
   clean: true,
   sourcemap: true,
+  define: buildGitDefine(),
 });

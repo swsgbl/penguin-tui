@@ -19,17 +19,50 @@ import {
   agentsMdPath,
   BUILTIN_AGENT_IDS,
   createAgent as coreCreateAgent,
+  installPlugin,
+  installSkill,
+  listInstalledHooks,
   isValidId,
   loadAgentVault,
   memoryDir,
   scheduleDir,
   skillsDir,
   systemConfigPath,
+  comparePluginVersions,
+  loadLibraryPlugins,
+  parseSkillFrontmatter,
 } from "@prismshadow/penguin-core";
+import type { LibraryPlugin } from "@prismshadow/penguin-core";
 import type { AgentsRepo } from "../db/repos/agents.js";
 import { SEMANTIC_ID_PATTERN, SEMANTIC_ID_RULE } from "./ids.js";
 import type { AgentConfigService } from "./agent-config-service.js";
+import type { SnapshotService } from "./snapshot-service.js";
 import { isTopicFileName } from "./memory-service.js";
+import type { PluginUpdateRef } from "../api/types.js";
+import { resolveLibraryPlugins } from "./plugin-library.js";
+import { resolveDirectorySkills } from "./directory-skills.js";
+
+/**
+ * How much of a SKILL.md is read to answer "which version is installed" (see `installedSkills`).
+ * Generous against the largest frontmatter block the library ships (under 1 KB) and still a
+ * bounded read of a file whose body can be tens of kilobytes.
+ */
+const SKILL_HEAD_BYTES = 4096;
+
+/**
+ * The first `bytes` of a file as UTF-8. A truncation can split a multi-byte character at the
+ * tail, which is harmless for every caller here: what is parsed out of the head is ASCII.
+ */
+async function readHead(file: string, bytes: number): Promise<string> {
+  const handle = await fs.open(file, "r");
+  try {
+    const buffer = Buffer.alloc(bytes);
+    const { bytesRead } = await handle.read(buffer, 0, bytes, 0);
+    return buffer.toString("utf8", 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
 
 export interface AgentListItem {
   agentId: string;
@@ -50,6 +83,10 @@ export interface AgentListItem {
   scheduleCount: number;
   /** Number of installed Skills (count of skills/<name>/ directories that contain a SKILL.md). */
   skillCount: number;
+  /** Number of installed hook packages (hooks/<name>/ directories with a hooks.json). */
+  hookCount: number;
+  /** Installed skills and hook packages the library has a newer version of, by plugin, each carrying that library version. */
+  pluginUpdates: PluginUpdateRef[];
   /** Number of memory topic files across every scope directory under memory/ (independent of the memory switch, like skillCount). */
   memoryCount: number;
 }
@@ -59,6 +96,7 @@ export class AgentService {
     private readonly root: string,
     private readonly agents: AgentsRepo,
     private readonly agentConfig: AgentConfigService,
+    private readonly snapshots: SnapshotService,
   ) {}
 
   /** Union of DB index ∪ directory scan; unmanaged directory Agents are backfilled into the DB. */
@@ -87,7 +125,10 @@ export class AgentService {
       known.set(agentId, row);
     }
 
-    // Meta reads and mtime stats for each Agent run in parallel (Promise.all preserves the sorted order).
+    // The plugin library is read once for the whole list (every Agent is checked against the
+    // same files). Meta reads and mtime stats for each Agent run in parallel (Promise.all
+    // preserves the sorted order).
+    const library = loadLibraryPlugins();
     const sorted = [...known.values()].sort((a, b) =>
       a.createdAt === b.createdAt
         ? a.agentId.localeCompare(b.agentId)
@@ -97,13 +138,13 @@ export class AgentService {
     );
     return Promise.all(
       sorted.map(async (row) => {
-        const [meta, updatedAt, vaultKeyCount, scheduleCount, skillCount, memoryCount] =
+        const [meta, updatedAt, vaultKeyCount, scheduleCount, installed, memoryCount] =
           await Promise.all([
             this.agentConfig.readCardMeta(projectId, row.agentId),
             this.configUpdatedAt(projectId, row.agentId),
             this.vaultKeyCount(projectId, row.agentId),
             this.scheduleCount(projectId, row.agentId),
-            this.skillCount(projectId, row.agentId),
+            this.installedPlugins(projectId, row.agentId, library),
             this.memoryCount(projectId, row.agentId),
           ]);
         return {
@@ -113,7 +154,9 @@ export class AgentService {
           ...(updatedAt !== undefined ? { updatedAt } : {}),
           vaultKeyCount,
           scheduleCount,
-          skillCount,
+          skillCount: installed.skillCount,
+          hookCount: installed.hookCount,
+          pluginUpdates: installed.updates,
           memoryCount,
         };
       }),
@@ -139,28 +182,75 @@ export class AgentService {
     }
   }
 
-  /** Number of installed Skills: count of skills/<name>/ directories containing a SKILL.md (0 if the directory doesn't exist). */
-  private async skillCount(projectId: string, agentId: string): Promise<number> {
+  /**
+   * One pass over `skills/` and one over `hooks/`, answering the card's questions: how many
+   * skills and hook packages are installed, and which of them the plugin library has moved
+   * past — by plugin, since a plugin is what gets reinstalled to catch up.
+   *
+   * Only the HEAD of each SKILL.md is read, and that bound is load-bearing rather than a
+   * micro-optimization: a preinstalled library is ~180 KB of SKILL.md across seventeen files
+   * per Agent, so a Project of ten Agents would move ~2 MB through every `GET /agents` — and
+   * the plugin page reloads that list after each update. The frontmatter block is at the head
+   * by definition (the parser's regex is anchored there) and the largest one in the library is
+   * under 1 KB, so {@link SKILL_HEAD_BYTES} covers it many times over; a block that somehow
+   * overran it would be truncated, fail to parse, and read as an empty version — the same
+   * fallback an unparseable file already takes, and one that sorts before every real version.
+   *
+   * The directory name is the identity (core's listings say so, and install/uninstall address
+   * by it), so that — not a frontmatter `name` — is what the library is looked up by: a skill
+   * by the plugin that ships it, a hook package by the plugin of the same name. A skill the
+   * library does not carry (installed from a zip or a picked directory) has no library version
+   * to be behind and is never an update. An unreadable skill degrades to "not installed" / "no
+   * update": a card hint must not be the thing that makes the Agent list fail. The library is
+   * the caller's, read once per listing rather than once per installed skill.
+   */
+  private async installedPlugins(
+    projectId: string,
+    agentId: string,
+    library: readonly LibraryPlugin[],
+  ): Promise<{ skillCount: number; hookCount: number; updates: PluginUpdateRef[] }> {
     const base = skillsDir(this.root, projectId, agentId);
-    let dirents: Dirent[];
+    let dirents: Dirent[] = [];
     try {
       dirents = await fs.readdir(base, { withFileTypes: true });
     } catch {
-      return 0;
+      // No skills/ directory: nothing installed.
     }
-    const present = await Promise.all(
+    const skills = await Promise.all(
       dirents
-        .filter((d) => d.isDirectory())
+        // Dot-prefixed directories are install staging, never a Skill (a Skill name has no dot).
+        .filter((d) => d.isDirectory() && !d.name.startsWith("."))
         .map(async (d) => {
           try {
-            await fs.access(path.join(base, d.name, "SKILL.md"));
-            return true;
+            const head = await readHead(path.join(base, d.name, "SKILL.md"), SKILL_HEAD_BYTES);
+            return { name: d.name, version: parseSkillFrontmatter(head)?.version ?? "" };
           } catch {
-            return false;
+            return null;
           }
         }),
     );
-    return present.filter(Boolean).length;
+    const hooks = await listInstalledHooks(this.root, projectId, agentId);
+    const byPlugin = new Map(library.map((p) => [p.name, p] as const));
+    const bySkill = new Map(library.flatMap((p) => p.skills.map((s) => [s.name, p] as const)));
+    const updates = new Map<string, string>();
+    for (const skill of skills) {
+      if (skill === null) continue;
+      const plugin = bySkill.get(skill.name);
+      if (plugin && comparePluginVersions(plugin.version, skill.version) > 0) {
+        updates.set(plugin.name, plugin.version);
+      }
+    }
+    for (const hook of hooks) {
+      const plugin = byPlugin.get(hook.name);
+      if (plugin && comparePluginVersions(plugin.version, hook.version) > 0) {
+        updates.set(plugin.name, plugin.version);
+      }
+    }
+    return {
+      skillCount: skills.filter((s) => s !== null).length,
+      hookCount: hooks.length,
+      updates: [...updates].map(([name, version]) => ({ name, version })),
+    };
   }
 
   /** Number of memory topic files: regular `*.md` files (minus each scope's MEMORY.md index) summed over the scope directories under memory/ (0 if the directory doesn't exist). */
@@ -230,19 +320,40 @@ export class AgentService {
    * Create an Agent: the id is chosen by the creator (a semantic id, checked for
    * duplicates against both the DB and the directory within the Project — a 409
    * if taken, which naturally also blocks built-in Agent ids) → initialize State →
-   * write name/description (name defaults to the id).
+   * write name/description (name defaults to the id) → install the seed plugins.
+   *
+   * `pluginNames` are library plugin names picked at creation; they go through the same
+   * `installPlugin` writer the plugin routes use, inside the same cleanup window as the rest
+   * of initialization, so an Agent never survives with only part of its picked set. They are
+   * resolved before anything is created, so an unknown name creates no directory at all.
+   *
+   * `archive` is an exported Agent State snapshot package: the fresh Agent is seeded from
+   * it instead of the default template (explicit name/description override the package's
+   * values, absent ones keep them — no id fallback). Mutually exclusive with seeding: the
+   * package carries its own skills and hooks. An invalid package fails the whole creation
+   * inside the same cleanup window, leaving no empty Agent behind.
    */
   async createAgent(
     projectId: string,
     agentId: string,
     name?: string,
     description?: string,
+    pluginNames?: readonly string[],
+    directory?: { path: string; names: readonly string[] },
+    archive?: Buffer,
   ): Promise<AgentListItem> {
     if (!SEMANTIC_ID_PATTERN.test(agentId)) {
       throw new HttpError(
         400,
         "invalid_agent_id",
         `Agent id must be 2–64 characters: ${SEMANTIC_ID_RULE}.`,
+      );
+    }
+    if (archive !== undefined && (pluginNames?.length || directory)) {
+      throw new HttpError(
+        400,
+        "snapshot_with_plugins",
+        "Snapshot initialization and seeding are mutually exclusive: the package carries its own skills and hooks.",
       );
     }
     const taken =
@@ -255,11 +366,46 @@ export class AgentService {
       throw new HttpError(409, "agent_exists", `Agent id is already taken: ${agentId}.`);
     }
     const displayName = name ?? agentId;
+    // Both sources are resolved before a single file is written, so a name that has since left the
+    // library or the directory fails while the Agent still does not exist. Directory Skills are
+    // installed after the library plugins and so win a name collision: the user picked that
+    // directory for this Agent specifically, which is a narrower intent than "install the
+    // built-in one".
+    const librarySeed = resolveLibraryPlugins(pluginNames ?? []);
+    const directorySeed = directory
+      ? await resolveDirectorySkills(directory.path, directory.names)
+      : [];
     await coreCreateAgent({ root: this.root, projectId, agentId });
     try {
-      await this.agentConfig.updateConfig(projectId, agentId, {
-        config: { name: displayName, ...(description !== undefined ? { description } : {}) },
-      });
+      if (archive !== undefined) {
+        // Seed the fresh state from the snapshot package. No pre-import snapshot and no
+        // version confirmation: both guards protect existing State, and this Agent has
+        // none yet — its template state is not worth preserving.
+        await this.snapshots.importArchive(projectId, agentId, archive, {
+          confirm: true,
+          preSnapshot: false,
+        });
+        // Explicit name/description override the package's values; absent ones keep them.
+        // No id fallback here: the package is the identity being copied in.
+        if (name !== undefined || description !== undefined) {
+          await this.agentConfig.updateConfig(projectId, agentId, {
+            config: {
+              ...(name !== undefined ? { name } : {}),
+              ...(description !== undefined ? { description } : {}),
+            },
+          });
+        }
+      } else {
+        await this.agentConfig.updateConfig(projectId, agentId, {
+          config: { name: displayName, ...(description !== undefined ? { description } : {}) },
+        });
+      }
+      for (const plugin of librarySeed) {
+        await installPlugin(this.root, projectId, agentId, plugin);
+      }
+      for (const skill of directorySeed) {
+        await installSkill(this.root, projectId, agentId, skill);
+      }
     } catch (err) {
       // If initialization fails partway through, clean up the directory: an orphaned
       // directory would make retries with this agent id 409 forever.
@@ -270,22 +416,30 @@ export class AgentService {
     }
     const createdAt = new Date().toISOString();
     this.agents.insertOrIgnore({ projectId, agentId, createdAt });
-    // The init template ships with a default toolset and version number; read back the actual values.
+    // Read back the actual values: the init template ships a default toolset and version
+    // number, and a snapshot seed brings the package's own name, description, version,
+    // skills, schedules and memory.
     const meta = await this.agentConfig.readCardMeta(projectId, agentId);
+    const cardName = archive !== undefined ? (meta.name ?? agentId) : displayName;
+    const cardDescription = archive !== undefined ? meta.description : description;
+    const installed = await this.installedPlugins(projectId, agentId, loadLibraryPlugins());
     return {
       agentId,
-      name: displayName,
-      ...(description !== undefined ? { description } : {}),
+      name: cardName,
+      ...(cardDescription !== undefined ? { description: cardDescription } : {}),
       createdAt,
       updatedAt: createdAt,
       toolCount: meta.toolCount,
       version: meta.version,
       kernelOutdated: meta.kernelOutdated,
+      // The vault never travels in a snapshot, so this is 0 either way; the other counts
+      // are real reads because a package may carry any of them.
       vaultKeyCount: 0,
-      scheduleCount: 0,
-      // Read the real count: coreCreateAgent seeds the default skill set for default_agent.
-      skillCount: await this.skillCount(projectId, agentId),
-      memoryCount: 0,
+      scheduleCount: await this.scheduleCount(projectId, agentId),
+      skillCount: installed.skillCount,
+      hookCount: installed.hookCount,
+      pluginUpdates: installed.updates,
+      memoryCount: await this.memoryCount(projectId, agentId),
     };
   }
 }

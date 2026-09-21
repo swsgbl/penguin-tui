@@ -1,8 +1,8 @@
 /**
- * TUI application: wires the screen, transcript, editor and keymap to a Penguin Session.
+ * TUI application: wires the screen, transcript, editor and keymap to a server Session.
  *
  * The conversation logic mirrors `penguin chat` (commands/chat.ts) — same slash commands,
- * the same Ctrl-C state machine (decideSigint), the same runTask consumption loop — with
+ * the same Ctrl-C state machine (decideSigint), the same subscribe-POST-watch loop — with
  * the readline REPL replaced by a full-screen layout in the modern agent-CLI style: a
  * scrollable transcript, an animated status line (spinner + elapsed time while a task
  * runs), and a rounded accent-colored input box with a placeholder and a dim footer.
@@ -17,14 +17,7 @@ import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
-import {
-  agentsDir,
-  createAgent,
-  listInstalledSkills,
-  setDefaultModel,
-  userText,
-  VERSION,
-} from "@prismshadow/penguin-core";
+import { VERSION } from "@prismshadow/penguin-core";
 import {
   buildHandoffMessage,
   buildModelSwitchMessage,
@@ -34,14 +27,15 @@ import type {
   ApprovalDecision,
   DefaultChatThinkingLevel,
   OmniMessage,
-  Session,
   ToolCallPayload,
 } from "@prismshadow/penguin-core";
+import type {
+  SessionInfo,
+  SkillMetadataItem,
+} from "@prismshadow/penguin-server/api";
 import { dim, renderHistory } from "../render.js";
-import { runTask } from "../task-loop.js";
 import { parseGoalCommand } from "../goal-command.js";
 import {
-  configuredThinkingLevel,
   parseThinkingCommand,
   resolveThinkingLevel,
 } from "../thinking-command.js";
@@ -49,6 +43,24 @@ import { parseApprovalAnswer, resolveApprovalMode } from "../approval.js";
 import { applyLanguageToRc } from "../lang-config.js";
 import { PasteFilter } from "../input.js";
 import { decideSigint, type ChatState } from "../commands/chat.js";
+import {
+  ApiError,
+  resolveAgentId,
+  resolveConnection,
+  resolveProjectId,
+  resolveSessionRef,
+  ServerClient,
+} from "../client.js";
+import {
+  callerSessionContext,
+  createServerSession,
+  getSessionInfo,
+  getSessionMessages,
+  listAgentSessions,
+  listAgents,
+  resolveWorkspace,
+} from "../server-session.js";
+import { SessionStream, watchTask } from "../server-task.js";
 import { getMessages, resolveLanguage } from "../i18n.js";
 import type { Language, Messages } from "../i18n.js";
 import { TranscriptBuffer } from "./transcript.js";
@@ -57,13 +69,21 @@ import { mapKey } from "./keymap.js";
 import { pickModel } from "./model-picker.js";
 import { MAX_MENU_ROWS, SlashMenu, type SlashCommand } from "./slash-menu.js";
 import { SgrMouseFilter } from "./sgr-mouse.js";
-import { ACCENT, DIM, MAX_INPUT_ROWS, RESET, Screen, SPINNER_FRAMES } from "./screen.js";
+import {
+  ACCENT,
+  DIM,
+  MAX_INPUT_ROWS,
+  RESET,
+  Screen,
+  SPINNER_FRAMES,
+} from "./screen.js";
 import { TuiRenderer } from "./tui-renderer.js";
 import { displayWidth } from "./width.js";
 
 export interface TuiOptions {
   modelId?: string;
   provider?: string;
+  server?: string;
   projectId?: string;
   agentId?: string;
   workspace?: string;
@@ -88,38 +108,71 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   let t = t0;
   let currentLang: Language = resolveLanguage();
 
-  let agent = await createAgent({
-    ...(opts.agentId ? { agentId: opts.agentId } : {}),
-    ...(opts.projectId ? { projectId: opts.projectId } : {}),
-  });
+  const client = new ServerClient(
+    await resolveConnection({ server: opts.server }, t0),
+    t0,
+  );
+  const projectId = resolveProjectId(opts.projectId);
+  const agentId = resolveAgentId(opts.agentId);
 
-  let session: Session;
+  let session: SessionInfo;
+  let resumedMessages: OmniMessage[] | null = null;
   if (opts.resume !== undefined) {
     if (opts.workspace || opts.modelId || opts.provider) {
-      process.stderr.write(`${t.error(t.resumeNoOverride())}\n`);
+      process.stderr.write(`${t0.error(t0.resumeNoOverride())}\n`);
       process.exitCode = 1;
       return;
     }
-    const sessionId = typeof opts.resume === "string" ? opts.resume : await agent.latestSessionId();
+    let sessionId: string | undefined;
+    if (typeof opts.resume === "string") {
+      sessionId = await resolveSessionRef(client, projectId, opts.resume, t0);
+    } else {
+      // Most recent Session of the agent (the list is newest-first).
+      sessionId = (await listAgentSessions(client, projectId, agentId))[0]
+        ?.sessionId;
+    }
     if (!sessionId) {
-      process.stderr.write(`${t.error(t.resumeNoSession())}\n`);
+      process.stderr.write(`${t0.error(t0.resumeNoSession())}\n`);
       process.exitCode = 1;
       return;
     }
-    session = await agent.resumeSession({ sessionId });
+    session = await getSessionInfo(client, sessionId);
+    resumedMessages = await getSessionMessages(client, sessionId);
+    if (opts.approve !== undefined) {
+      await client.request("PATCH", `/api/sessions/${session.sessionId}`, {
+        approvalMode: mode,
+      });
+    }
   } else {
-    session = await agent.createSession({
-      workspaceDir: opts.workspace ?? process.cwd(),
-      ...(opts.modelId ? { modelId: opts.modelId } : {}),
-      ...(opts.provider ? { provider: opts.provider } : {}),
-      ...(flagThinking ? { thinkingLevel: flagThinking } : {}),
+    const caller = await callerSessionContext(client, t0);
+    session = await createServerSession(client, {
+      projectId,
+      agentId,
+      workspace: resolveWorkspace(opts.workspace, caller?.workspace),
+      ...(opts.modelId
+        ? { modelId: opts.modelId, provider: opts.provider }
+        : caller
+          ? { modelId: caller.modelId, provider: caller.provider }
+          : {}),
+      ...(opts.approve !== undefined
+        ? { approvalMode: mode }
+        : caller
+          ? { approvalMode: caller.approvalMode }
+          : {}),
     });
+    const pin = flagThinking ?? caller?.thinkingLevel;
+    if (pin) {
+      await client.request("PATCH", `/api/sessions/${session.sessionId}`, {
+        thinkingLevel: pin,
+      });
+      session = { ...session, thinkingLevel: pin };
+    }
   }
 
   let thinkingOverride: DefaultChatThinkingLevel | undefined =
     opts.resume !== undefined ? flagThinking : undefined;
   const sessionThinkingDefault = (): string =>
-    opts.resume === undefined && flagThinking ? flagThinking : configuredThinkingLevel(agent);
+    session.thinkingLevel ?? t.chatThinkingConfigured();
 
   // --- UI state ---
   const screen = new Screen(out);
@@ -127,10 +180,13 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const editor = new InputEditor();
   const menu = new SlashMenu();
   let commands: SlashCommand[] = t.tui.slashCommands();
-  let renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
+  let renderer = new TuiRenderer(transcript, t, {
+    collapseToolOutput: !verbose,
+  });
   let state: ChatState = "idle";
   let scrollBack = 0; // wrapped lines above the bottom edge; 0 = pinned to latest
-  let taskAbort: AbortController | null = null;
+  /** Set while a turn runs; Ctrl-C POSTs /abort through it exactly once per turn. */
+  let abortTurn: (() => void) | null = null;
   let taskStartedAt = 0;
   let spinnerTimer: NodeJS.Timeout | null = null;
   let spinnerTick = 0;
@@ -152,7 +208,8 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
    * highlight, Enter picks, Esc cancels (see the keypress handler). Declared here —
    * repaint reads it before the opener closures below are defined.
    */
-  let picker: { items: SlashCommand[]; onPick: (name: string) => void } | null = null;
+  let picker: { items: SlashCommand[]; onPick: (name: string) => void } | null =
+    null;
 
   const inputContentRows = (): number => {
     const inner = Math.max(4, screen.columns - 4);
@@ -174,7 +231,10 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     const inner = Math.max(4, screen.columns - 4);
     const view = wrapEditorView(editor.lines(), editor.cursor(), inner);
     const cap = MAX_INPUT_ROWS;
-    let top = Math.min(Math.max(0, view.cursorRow - cap + 1), Math.max(0, view.rows.length - cap));
+    let top = Math.min(
+      Math.max(0, view.cursorRow - cap + 1),
+      Math.max(0, view.rows.length - cap),
+    );
     if (view.cursorRow < top) top = view.cursorRow;
     return {
       rows: view.rows.slice(top, top + cap) as string[],
@@ -201,11 +261,13 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     if (state === "confirming-exit") {
       return `${ACCENT}?${RESET} ${t.confirmExit().trim()}`;
     }
-    if (scrollBack > 0) return `${DIM}${t.tui.statusScrolled(scrollBack)}${RESET}`;
+    if (scrollBack > 0)
+      return `${DIM}${t.tui.statusScrolled(scrollBack)}${RESET}`;
     return "";
   };
 
-  const footer = (): string => `${session.modelId} · ${session.workspaceDir} · ${t.tui.keyHints()}`;
+  const footer = (): string =>
+    `${session.modelId} · ${session.workspace} · ${t.tui.keyHints()}`;
 
   /** Slash-menu rows for the painter: aligned "name args  description", highlight relative to the window. */
   /** Rows the popup may take: never more than the screen has room for above the chrome. */
@@ -215,7 +277,8 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const menuModel = (): { rows: string[]; selected: number } => {
     if (!menu.isOpen()) return { rows: [], selected: 0 };
     const win = menu.window(menuCapRows());
-    const label = (c: SlashCommand): string => `${c.name}${c.argHint ? ` ${c.argHint}` : ""}`;
+    const label = (c: SlashCommand): string =>
+      `${c.name}${c.argHint ? ` ${c.argHint}` : ""}`;
     const labelWidth = Math.max(...win.rows.map((c) => displayWidth(label(c))));
     return {
       rows: win.rows.map((c) => {
@@ -225,7 +288,8 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
       selected: menu.selected() - win.top,
     };
   };
-  const menuRows = (): number => (menu.isOpen() ? menu.window(menuCapRows()).rows.length : 0);
+  const menuRows = (): number =>
+    menu.isOpen() ? menu.window(menuCapRows()).rows.length : 0;
 
   const repaint = (): void => {
     if (closed) return;
@@ -238,7 +302,12 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     const all = transcript.wrapped(width);
     const end = total - scrollBack;
     const viewport = all.slice(Math.max(0, end - vpRows), end);
-    while (viewport.length < vpRows) viewport.unshift("");
+    // Pad at the bottom (push), not the top (unshift): when the transcript is
+    // shorter than the viewport (startup), content sits at the TOP of the screen
+    // with blank space below — the banner is the first visible row, Claude Code's
+    // startup layout. When the transcript grows past the viewport, no padding is
+    // needed and natural bottom-pinned scrolling takes over.
+    while (viewport.length < vpRows) viewport.push("");
     const win = inputWindow();
     screen.paint({
       statusLine: statusLine(),
@@ -371,7 +440,10 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
 
     // Approval Q&A is answered with single keys, not an edited line.
     if (state === "approving" && pendingApproval) {
-      if (action.type === "ctrlC" || (action.type === "text" && /^(n|no)$/i.test(action.text))) {
+      if (
+        action.type === "ctrlC" ||
+        (action.type === "text" && /^(n|no)$/i.test(action.text))
+      ) {
         const resolve = pendingApproval;
         pendingApproval = null;
         state = "running";
@@ -451,7 +523,10 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
           schedulePaint();
           return;
         }
-        if (action.type === "submit" && !menu.isCompleteCommand(editor.value().trim())) {
+        if (
+          action.type === "submit" &&
+          !menu.isCompleteCommand(editor.value().trim())
+        ) {
           acceptMenu();
           schedulePaint();
           return;
@@ -463,9 +538,10 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
       case "ctrlC": {
         const sigint = decideSigint(state, !editor.isEmpty());
         if (sigint === "abort") {
-          if (taskAbort && !taskAbort.signal.aborted) {
+          if (abortTurn) {
             transcript.printLine(dim(t.taskInterrupted()));
-            taskAbort.abort();
+            abortTurn();
+            abortTurn = null;
           }
         } else if (sigint === "clear") {
           editor.clear();
@@ -480,16 +556,47 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
       }
       case "submit": {
         if (state !== "idle") {
-          // A line submitted mid-run becomes steering for the running Task (same as chat).
+          // Slash commands stay commands even mid-run; anything else a user submits
+          // while a task runs is steering for that Task (POST /steer). /lang and
+          // /help are pure UI; /exit and /quit close the TUI (the running Task
+          // continues server-side and stays resumable).
           const text = editor.value().trim();
           if (text.length > 0) {
             editor.commitHistory(text);
             editor.clear();
-            if (session.steer([userText(text)])) {
-              transcript.printLine(dim(t.steerQueued(text)));
-            } else {
-              queuedPrompt = text;
+            if (text === "/exit" || text === "/quit") {
+              closed = true;
+              finish();
+              break;
             }
+            if (text === "/help") {
+              for (const helpLine of t.tui.helpLines())
+                transcript.printLine(helpLine);
+              break;
+            }
+            if (text === "/lang" || text.startsWith("/lang ")) {
+              const value = text.slice("/lang".length).trim();
+              if (value === "") {
+                switchLanguage(currentLang === "en" ? "zh" : "en");
+              } else if (value === "en" || value === "zh") {
+                switchLanguage(value);
+              } else {
+                transcript.printLine(t.error(t.langInvalid(value)));
+              }
+              break;
+            }
+            // A 409 (the task just finished — the running->idle race) must not drop
+            // the line, so it becomes the next prompt.
+            void client
+              .request("POST", `/api/sessions/${session.sessionId}/steer`, {
+                text,
+              })
+              .then(() => {
+                transcript.printLine(dim(t.steerQueued(text)));
+              })
+              .catch(() => {
+                queuedPrompt = text;
+              });
           }
           break;
         }
@@ -532,11 +639,15 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
       // touch the input box. Inside a multi-line buffer the keys move the cursor instead
       // (clearly editing); input history lives on Ctrl-P / Ctrl-N.
       case "up":
-        if (editor.lines().length > 1 && editor.cursor().row > 0) editor.moveUp();
+        if (editor.lines().length > 1 && editor.cursor().row > 0)
+          editor.moveUp();
         else scrollBack += 3;
         break;
       case "down":
-        if (editor.lines().length > 1 && editor.cursor().row < editor.lines().length - 1) {
+        if (
+          editor.lines().length > 1 &&
+          editor.cursor().row < editor.lines().length - 1
+        ) {
           editor.moveDown();
         } else {
           scrollBack = Math.max(0, scrollBack - 3);
@@ -555,12 +666,19 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
         editor.moveEnd();
         break;
       case "pageUp":
-        scrollBack += Math.max(1, screen.viewportRows(inputContentRows(), menuRows()) - 1);
+        scrollBack += Math.max(
+          1,
+          screen.viewportRows(inputContentRows(), menuRows()) - 1,
+        );
         break;
       case "pageDown":
         scrollBack = Math.max(
           0,
-          scrollBack - Math.max(1, screen.viewportRows(inputContentRows(), menuRows()) - 1),
+          scrollBack -
+            Math.max(
+              1,
+              screen.viewportRows(inputContentRows(), menuRows()) - 1,
+            ),
         );
         break;
       case "ignored":
@@ -577,22 +695,28 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const finish = (): void => {
     out.off("resize", onResize);
     cleanup();
-    session.dispose();
     resolveDone();
+    // The server client's keep-alive connections and any open SSE stream keep the
+    // Node event loop alive after the UI is gone; exiting explicitly is the same
+    // contract `penguin chat` achieves by closing its readline interface.
+    process.exit(0);
   };
 
-  // --- Welcome banner + resumed history ---
+  // --- Welcome banner: the FIRST transcript content on each startup, scrolling
+  // naturally as interaction pushes it up (Claude Code's behavior) ---
   for (const line of t.tui.banner(
     VERSION,
-    agent.state.agentId,
+    session.agentId,
     session.modelId,
-    session.workspaceDir,
+    session.workspace,
   )) {
     transcript.printLine(line);
   }
-  if (session.resumedHistory) {
-    transcript.printLine(dim(t.resumedBanner(session.sessionId, session.resumedHistory.length)));
-    renderHistory(session.resumedHistory, transcript.writable, t, {
+  if (resumedMessages !== null) {
+    transcript.printLine(
+      dim(t.resumedBanner(session.sessionId, resumedMessages.length)),
+    );
+    renderHistory(resumedMessages, transcript.writable, t, {
       collapseToolOutput: !verbose,
       hideThinking: true,
     });
@@ -605,7 +729,44 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     (opts.projectId ? ` --project-id ${opts.projectId}` : "") +
     (opts.agentId ? ` --agent-id ${opts.agentId}` : "");
 
-  const interactivePrompt = (_tc: OmniMessage<ToolCallPayload>): Promise<ApprovalDecision> =>
+  /**
+   * One server-driven turn: subscribe, POST via `post`, watch to idle. Returns once the
+   * turn (or compaction/goal) has fully settled. Wires this turn's Ctrl-C to POST
+   * /abort exactly once.
+   */
+  const runTurn = async (
+    post: () => Promise<unknown>,
+    watch: { goal?: boolean } = {},
+  ): Promise<void> => {
+    const stream = new SessionStream(client, session.sessionId, t);
+    let aborted = false;
+    abortTurn = () => {
+      if (aborted) return;
+      aborted = true;
+      void client
+        .request("POST", `/api/sessions/${session.sessionId}/abort`)
+        .catch(() => undefined);
+    };
+    try {
+      await stream.waitReady();
+      await post();
+      await watchTask(stream, {
+        client,
+        sessionId: session.sessionId,
+        t,
+        renderer,
+        approvalPrompt: interactivePrompt,
+        ...(watch.goal ? { goal: { out: transcript.writable } } : {}),
+      });
+    } finally {
+      abortTurn = null;
+      stream.close();
+    }
+  };
+
+  const interactivePrompt = (
+    _tc: OmniMessage<ToolCallPayload>,
+  ): Promise<ApprovalDecision> =>
     new Promise((resolve) => {
       state = "approving";
       pendingApproval = (decision) => {
@@ -635,7 +796,9 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
             windowsHide: true,
             timeout: 10_000,
           });
-          transcript.printLine(dim(t.tui.langPersisted(t.tui.langPersistWhereEnv())));
+          transcript.printLine(
+            dim(t.tui.langPersisted(t.tui.langPersistWhereEnv())),
+          );
         } else {
           const { rcPath } = await applyLanguageToRc(lang, {
             shell: process.env.SHELL,
@@ -649,7 +812,10 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     })();
   };
 
-  const openPicker = (items: SlashCommand[], onPick: (name: string) => void): void => {
+  const openPicker = (
+    items: SlashCommand[],
+    onPick: (name: string) => void,
+  ): void => {
     picker = { items, onPick };
     editor.clear();
     schedulePaint();
@@ -660,97 +826,166 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     menu.update("", []);
   };
 
+  /** Fetched model list (DTO shape), cached for the picker and /model <ref>. */
+  const fetchModels = async (): Promise<
+    {
+      provider: string;
+      model_id: string;
+      isDefault: boolean;
+    }[]
+  > => {
+    const res = await client.request<
+      { models?: Array<{ provider: string; modelId: string }> } & {
+        defaultModel?: { provider: string; modelId: string };
+      }
+    >("GET", `/api/projects/${projectId}/models`);
+    return (res.models ?? []).map((m) => ({
+      provider: m.provider,
+      model_id: m.modelId,
+      isDefault:
+        res.defaultModel?.provider === m.provider &&
+        res.defaultModel?.modelId === m.modelId,
+    }));
+  };
+
+  let modelsCache: Awaited<ReturnType<typeof fetchModels>> | null = null;
+  const currentModels = async () => {
+    modelsCache ??= await fetchModels();
+    return modelsCache;
+  };
+
   const openModelPicker = (): void => {
-    const cfg = agent.projectConfig;
-    const items: SlashCommand[] = cfg.models.map((entry) => {
-      const isDefault =
-        cfg.default_model?.provider === entry.provider &&
-        cfg.default_model?.model_id === entry.model_id;
-      const isCurrent = entry.provider === session.provider && entry.model_id === session.modelId;
-      const marks = [
-        isDefault ? `* ${t.tui.modelDefault()}` : "",
-        isCurrent ? t.tui.modelCurrent() : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      return { name: `${entry.provider}/${entry.model_id}`, argHint: "", description: marks };
+    void currentModels().then((entries) => {
+      const items: SlashCommand[] = entries.map((entry) => {
+        const isCurrent =
+          entry.provider === session.provider &&
+          entry.model_id === session.modelId;
+        const marks = [
+          entry.isDefault ? `* ${t.tui.modelDefault()}` : "",
+          isCurrent ? t.tui.modelCurrent() : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return {
+          name: `${entry.provider}/${entry.model_id}`,
+          argHint: "",
+          description: marks,
+        };
+      });
+      openPicker(items, (name) => void switchModel(name));
     });
-    openPicker(items, (name) => void switchModel(name));
   };
 
   const switchModel = async (ref: string): Promise<void> => {
-    const pick = pickModel(agent.projectConfig.models, ref);
+    const pick = pickModel(await currentModels(), ref);
     if (!pick.ok) {
       transcript.printLine(
-        t.error(pick.reason === "ambiguous" ? t.tui.modelAmbiguous(ref) : t.tui.modelNotFound(ref)),
+        t.error(
+          pick.reason === "ambiguous"
+            ? t.tui.modelAmbiguous(ref)
+            : t.tui.modelNotFound(ref),
+        ),
       );
       return;
     }
-    if (pick.entry.provider === session.provider && pick.entry.model_id === session.modelId) {
-      transcript.printLine(dim(t.tui.modelSame(`${pick.entry.provider}/${pick.entry.model_id}`)));
+    if (
+      pick.entry.provider === session.provider &&
+      pick.entry.model_id === session.modelId
+    ) {
+      transcript.printLine(
+        dim(t.tui.modelSame(`${pick.entry.provider}/${pick.entry.model_id}`)),
+      );
       return;
     }
     // Models bind at Session creation, so switching starts a new Session (the /clear
     // flow); the transcript stays, the old Session stays resumable.
     try {
-      stagedOrigin = buildModelSwitchMessage({
+      const origin = buildModelSwitchMessage({
         sessionId: session.sessionId,
-        workspace: session.workspaceDir,
+        workspace: session.workspace,
         prevModelId: session.modelId,
         prevProvider: session.provider,
       });
-      const next = await agent.createSession({
-        workspaceDir: session.workspaceDir,
+      const next = await createServerSession(client, {
+        projectId,
+        agentId,
+        workspace: session.workspace,
         modelId: pick.entry.model_id,
         provider: pick.entry.provider,
-        ...(flagThinking ? { thinkingLevel: flagThinking } : {}),
+        approvalMode: session.approvalMode,
       });
-      if (resumable) {
-        transcript.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
+      const pin = session.thinkingLevel;
+      if (pin) {
+        await client.request("PATCH", `/api/sessions/${next.sessionId}`, {
+          thinkingLevel: pin,
+        });
       }
-      session.dispose();
-      session = next;
-      renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
+      if (resumable) {
+        transcript.printLine(
+          dim(t.resumeHint(resumeCommand(session.sessionId))),
+        );
+      }
+      session = pin ? { ...next, thinkingLevel: pin } : next;
+      renderer = new TuiRenderer(transcript, t, {
+        collapseToolOutput: !verbose,
+      });
       resumable = false;
-      transcript.printLine(t.tui.modelSwitched(`${pick.entry.provider}/${pick.entry.model_id}`));
+      stagedOrigin = origin;
+      transcript.printLine(
+        t.tui.modelSwitched(`${pick.entry.provider}/${pick.entry.model_id}`),
+      );
       // Persist the choice as the Project's default: a CLI "switch model" that resets on
       // the next launch is a trap (the Web app keeps per-conversation forks instead).
       try {
-        await setDefaultModel(agent.state.root, agent.state.projectId, {
-          provider: pick.entry.provider,
-          model_id: pick.entry.model_id,
-        });
+        await client.request(
+          "PUT",
+          `/api/projects/${projectId}/models/default`,
+          {
+            provider: pick.entry.provider,
+            modelId: pick.entry.model_id,
+          },
+        );
         transcript.printLine(dim(t.tui.modelSavedDefault()));
       } catch (err) {
         transcript.printLine(
-          dim(t.tui.modelDefaultSaveFailed(err instanceof Error ? err.message : String(err))),
+          dim(
+            t.tui.modelDefaultSaveFailed(
+              err instanceof Error ? err.message : String(err),
+            ),
+          ),
         );
       }
+      modelsCache = null;
     } catch (err) {
       // e.g. the picked provider has no API key — keep the current Session.
-      transcript.printLine(t.error(err instanceof Error ? err.message : String(err)));
+      transcript.printLine(
+        t.error(err instanceof Error ? err.message : String(err)),
+      );
     }
   };
 
   const openAgentPicker = (): void => {
-    void (async () => {
-      const dir = agentsDir(agent.state.root, agent.state.projectId);
-      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-      const items: SlashCommand[] = entries
-        .filter((e) => e.isDirectory())
-        .map((e) => e.name)
-        .sort()
-        .map((id) => ({
-          name: id,
-          argHint: "",
-          description: id === agent.state.agentId ? t.tui.modelCurrent() : "",
-        }));
-      openPicker(items, (id) => void handoffTo(id));
-    })();
+    void listAgents(client, projectId)
+      .then((agents) => {
+        const items: SlashCommand[] = agents
+          .map((a) => a.agentId)
+          .sort()
+          .map((id) => ({
+            name: id,
+            argHint: "",
+            description: id === session.agentId ? t.tui.modelCurrent() : "",
+          }));
+        openPicker(items, (id) => void handoffTo(id));
+      })
+      .catch((err: unknown) => {
+        transcript.printLine(
+          t.error(err instanceof Error ? err.message : String(err)),
+        );
+      });
   };
 
   const handoffTo = async (id: string): Promise<void> => {
-    if (id === agent.state.agentId) {
+    if (id === session.agentId) {
       transcript.printLine(dim(t.tui.agentSame(id)));
       return;
     }
@@ -758,36 +993,55 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     // whose first message is a [handoff_from] origin block naming this one.
     try {
       const origin = buildHandoffMessage({
-        agentId: agent.state.agentId,
+        agentId: session.agentId,
         sessionId: session.sessionId,
-        workspace: session.workspaceDir,
+        workspace: session.workspace,
       });
-      const nextAgent = await createAgent({
+      const next = await createServerSession(client, {
+        projectId,
         agentId: id,
-        projectId: agent.state.projectId,
+        workspace: session.workspace,
+        modelId: session.modelId,
+        provider: session.provider,
+        approvalMode: session.approvalMode,
       });
-      const next = await nextAgent.createSession({
-        workspaceDir: session.workspaceDir,
-      });
-      if (resumable) {
-        transcript.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
+      const pin = session.thinkingLevel;
+      if (pin) {
+        await client.request("PATCH", `/api/sessions/${next.sessionId}`, {
+          thinkingLevel: pin,
+        });
       }
-      session.dispose();
-      session = next;
-      agent = nextAgent;
-      renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
+      if (resumable) {
+        transcript.printLine(
+          dim(t.resumeHint(resumeCommand(session.sessionId))),
+        );
+      }
+      session = pin ? { ...next, thinkingLevel: pin } : next;
+      renderer = new TuiRenderer(transcript, t, {
+        collapseToolOutput: !verbose,
+      });
       resumable = false;
       selectedSkills.clear();
       stagedOrigin = origin;
       transcript.printLine(t.tui.agentHanded(id));
     } catch (err) {
-      transcript.printLine(t.error(err instanceof Error ? err.message : String(err)));
+      transcript.printLine(
+        t.error(err instanceof Error ? err.message : String(err)),
+      );
     }
   };
 
+  const fetchSkills = async (): Promise<SkillMetadataItem[]> => {
+    const res = await client.request<{ skills?: SkillMetadataItem[] }>(
+      "GET",
+      `/api/projects/${projectId}/agents/${session.agentId}/skills`,
+    );
+    return res.skills ?? [];
+  };
+
   const openSkillsPicker = (): void => {
-    void listInstalledSkills(agent.state.root, agent.state.projectId, agent.state.agentId).then(
-      (installed) => {
+    void fetchSkills()
+      .then((installed) => {
         if (installed.length === 0) {
           transcript.printLine(dim(t.tui.skillsNone()));
           return;
@@ -795,7 +1049,9 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
         const items: SlashCommand[] = installed.map((skill) => {
           const desc =
             currentLang === "zh"
-              ? (skill.shortDescriptionZh ?? skill.shortDescription ?? skill.description)
+              ? (skill.shortDescriptionZh ??
+                skill.shortDescription ??
+                skill.description)
               : (skill.shortDescription ?? skill.description);
           return {
             name: skill.name,
@@ -814,19 +1070,23 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
           }
           openSkillsPicker();
         });
-      },
-    );
+      })
+      .catch((err: unknown) => {
+        transcript.printLine(
+          t.error(err instanceof Error ? err.message : String(err)),
+        );
+      });
   };
 
   const openThinkingPicker = (): void => {
     const current = thinkingOverride ?? sessionThinkingDefault();
-    const items: SlashCommand[] = (["low", "medium", "high", "xhigh", "max"] as const).map(
-      (level) => ({
-        name: level,
-        argHint: "",
-        description: level === current ? t.tui.modelCurrent() : "",
-      }),
-    );
+    const items: SlashCommand[] = (
+      ["low", "medium", "high", "xhigh", "max"] as const
+    ).map((level) => ({
+      name: level,
+      argHint: "",
+      description: level === current ? t.tui.modelCurrent() : "",
+    }));
     openPicker(items, (level) => {
       thinkingOverride = level as DefaultChatThinkingLevel;
       transcript.printLine(t.thinkingSet(level));
@@ -865,7 +1125,8 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
         if (text.length === 0) continue;
 
         if (text === "/help") {
-          for (const helpLine of t.tui.helpLines()) transcript.printLine(helpLine);
+          for (const helpLine of t.tui.helpLines())
+            transcript.printLine(helpLine);
           continue;
         }
         if (text === "/lang" || text.startsWith("/lang ")) {
@@ -895,9 +1156,9 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
         }
         if (text.startsWith("/agent ")) {
           const arg = text.slice("/agent".length).trim();
-          const dir = agentsDir(agent.state.root, agent.state.projectId);
-          const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-          const ids = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+          const ids = (await listAgents(client, projectId)).map(
+            (a) => a.agentId,
+          );
           if (!ids.includes(arg)) {
             transcript.printLine(t.error(t.tui.agentNotFound(arg)));
           } else {
@@ -910,16 +1171,16 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
           continue;
         }
         if (text.startsWith("/skills ")) {
-          const args = text.slice("/skills".length).trim().split(/\s+/).filter(Boolean);
+          const args = text
+            .slice("/skills".length)
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
           if (args[0] === "off") {
             selectedSkills.clear();
             transcript.printLine(dim(t.tui.skillsCleared()));
           } else {
-            const installed = await listInstalledSkills(
-              agent.state.root,
-              agent.state.projectId,
-              agent.state.agentId,
-            );
+            const installed = await fetchSkills();
             for (const name of args) {
               if (!installed.some((skill) => skill.name === name)) {
                 transcript.printLine(t.error(t.tui.skillNotFound(name)));
@@ -963,56 +1224,89 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
         }
 
         state = "running";
-        taskAbort = new AbortController();
         startSpinner();
         schedulePaint();
         try {
           if (text === "/compact") {
+            // Proactive compaction: POST /compact, render its paired events from the
+            // stream; a 409 (nothing to compact) prints one line of feedback.
             const startedAt = Date.now();
-            let sawMessage = false;
             try {
-              for await (const msg of session.compact({ signal: taskAbort.signal })) {
-                sawMessage = true;
-                resumable = true;
-                renderer.handle(msg);
+              await runTurn(() =>
+                client.request(
+                  "POST",
+                  `/api/sessions/${session.sessionId}/compact`,
+                ),
+              );
+              resumable = true;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 409) {
+                transcript.printLine(t.compactNothing());
+              } else {
+                throw err;
               }
             } finally {
               renderer.endCompact(Date.now() - startedAt);
             }
-            if (!sawMessage) transcript.printLine(t.compactNothing());
           } else if (text === "/clear") {
-            const next = await agent.createSession({
-              workspaceDir: session.workspaceDir,
+            // Start over with a brand-new blank Session on the same Workspace and model;
+            // the old Session stays on the server (resumable).
+            const next = await createServerSession(client, {
+              projectId,
+              agentId,
+              workspace: session.workspace,
               modelId: session.modelId,
               provider: session.provider,
-              ...(flagThinking ? { thinkingLevel: flagThinking } : {}),
+              approvalMode: session.approvalMode,
             });
-            if (resumable)
-              transcript.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
-            session.dispose();
-            session = next;
-            renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
+            const pin = session.thinkingLevel;
+            if (pin) {
+              await client.request("PATCH", `/api/sessions/${next.sessionId}`, {
+                thinkingLevel: pin,
+              });
+            }
+            if (resumable) {
+              transcript.printLine(
+                dim(t.resumeHint(resumeCommand(session.sessionId))),
+              );
+            }
+            session = pin ? { ...next, thinkingLevel: pin } : next;
+            renderer = new TuiRenderer(transcript, t, {
+              collapseToolOutput: !verbose,
+            });
             resumable = false;
             transcript.printLine(t.clearDone());
-          } else if (text === "/goal" || text.startsWith("/goal:") || text.startsWith("/goal ")) {
+          } else if (
+            text === "/goal" ||
+            text.startsWith("/goal:") ||
+            text.startsWith("/goal ")
+          ) {
             const parsed = parseGoalCommand(text);
             if (!parsed.ok) {
               transcript.printLine(
                 t.error(
-                  parsed.reason === "budget" ? t.goalBudgetInvalid(parsed.value) : t.goalUsage(),
+                  parsed.reason === "budget"
+                    ? t.goalBudgetInvalid(parsed.value)
+                    : t.goalUsage(),
                 ),
               );
             } else {
               resumable = true;
-              await runTask(session, [userText(parsed.objective)], {
-                mode,
-                signal: taskAbort.signal,
-                ...(thinkingOverride ? { thinkingLevel: thinkingOverride } : {}),
-                renderer,
-                interactivePrompt,
-                t,
-                goal: { budget: parsed.budget, out: transcript.writable },
-              });
+              await runTurn(
+                () =>
+                  client.request(
+                    "POST",
+                    `/api/sessions/${session.sessionId}/tasks`,
+                    {
+                      input: [{ type: "text", text: parsed.objective }],
+                      ...(thinkingOverride
+                        ? { thinkingLevel: thinkingOverride }
+                        : {}),
+                      goal: { budget: parsed.budget },
+                    },
+                  ),
+                { goal: true },
+              );
             }
           } else {
             // Echo the submitted prompt into the transcript (history renders it as `> text`).
@@ -1021,24 +1315,37 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
             // A staged origin block (handoff / model switch) leads the conversation; selected
             // Skills wrap the text in a [use_skills] block (same marker blocks the Web sends).
             const body =
-              selectedSkills.size > 0 ? buildSkillsMessage([...selectedSkills], text) : text;
+              selectedSkills.size > 0
+                ? buildSkillsMessage([...selectedSkills], text)
+                : text;
             const input =
-              stagedOrigin !== null ? [userText(stagedOrigin), userText(body)] : [userText(body)];
+              stagedOrigin !== null
+                ? [
+                    { type: "text", text: stagedOrigin },
+                    { type: "text", text: body },
+                  ]
+                : [{ type: "text", text: body }];
             stagedOrigin = null;
-            await runTask(session, input, {
-              mode,
-              signal: taskAbort.signal,
-              ...(thinkingOverride ? { thinkingLevel: thinkingOverride } : {}),
-              renderer,
-              interactivePrompt,
-              t,
-            });
+            await runTurn(() =>
+              client.request(
+                "POST",
+                `/api/sessions/${session.sessionId}/tasks`,
+                {
+                  input,
+                  ...(thinkingOverride
+                    ? { thinkingLevel: thinkingOverride }
+                    : {}),
+                },
+              ),
+            );
           }
         } catch (err) {
-          transcript.printLine(t.error(err instanceof Error ? err.message : String(err)));
+          transcript.printLine(
+            t.error(err instanceof Error ? err.message : String(err)),
+          );
         } finally {
           stopSpinner();
-          taskAbort = null;
+          abortTurn = null;
           state = "idle";
           scrollBack = 0;
           schedulePaint();

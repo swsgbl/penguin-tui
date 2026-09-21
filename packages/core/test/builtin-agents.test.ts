@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { librarySkill, loadPreinstalledSkills } from "@prismshadow/penguin-skills";
+import { libraryPlugin, librarySkill, loadPreinstalledPlugins } from "../src/index.js";
 import {
   agentsMdPath,
   assembleSystemPrompt,
@@ -17,10 +17,16 @@ import {
   DEFAULT_AGENT_ID,
   DEFAULT_PROJECT_ID,
   listInstalledSkills,
-  loadOrInitAgentState,
+  loadAgentState,
   provisionProjectAgents,
   skillsDir,
 } from "../src/state/index.js";
+/** The skill names the preinstalled plugins ship, sorted — what default_agent's skills/ holds after initialization. */
+function preinstalledSkillNames(): string[] {
+  return loadPreinstalledPlugins()
+    .flatMap((p) => p.skills.map((s) => s.name))
+    .sort();
+}
 
 let tmpRoot: string;
 let prevHome: string | undefined;
@@ -45,7 +51,7 @@ const skillMdPath = (agentId: string, skillName: string): string =>
 
 describe("Skill installation policy", () => {
   it("a plain new Agent preinstalls no Skills and AGENTS.md is an empty file (guidance lives in the template's Suggested workflows)", async () => {
-    const state = await loadOrInitAgentState({ agentId: "some_agent" });
+    const state = await loadAgentState({ init: {}, agentId: "some_agent" });
     expect(await listInstalledSkills(tmpRoot, DEFAULT_PROJECT_ID, "some_agent")).toEqual([]);
 
     // The default AGENTS.md is empty: it carries no preset guidance (delegation and task
@@ -60,15 +66,18 @@ describe("Skill installation policy", () => {
   });
 
   it("a default_agent created directly without a preset (e.g. first CLI run) likewise gets the library's preinstalled set", async () => {
-    await loadOrInitAgentState({ agentId: DEFAULT_AGENT_ID });
+    await loadAgentState({ init: {}, agentId: DEFAULT_AGENT_ID });
     const names = (await listInstalledSkills(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID)).map(
       (s) => s.name,
     );
-    expect(names).toEqual(loadPreinstalledSkills().map((s) => s.name));
-    // `preinstall: false` library skills stay out of the preinstalled set (manual install only).
-    for (const name of ["remote-claude-code", "humanizer"]) {
-      expect(librarySkill(name)?.preinstall, name).toBe(false);
-      expect(names, name).not.toContain(name);
+    expect(names).toEqual(preinstalledSkillNames());
+    // Skills of `preinstall: false` plugins stay out of the preinstalled set (manual install only).
+    for (const [plugin, skill] of [
+      ["use-claude-code", "remote-claude-code"],
+      ["humanizer", "humanizer"],
+    ]) {
+      expect(libraryPlugin(plugin!)?.preinstall, plugin).toBe(false);
+      expect(names, skill).not.toContain(skill);
     }
   });
 });
@@ -80,18 +89,16 @@ describe("provisionProjectAgents", () => {
     expect(BUILTIN_AGENT_IDS).toEqual([DEFAULT_AGENT_ID]);
 
     // name/description are written into system_config; AGENTS.md is an empty file.
-    const state = await loadOrInitAgentState({ agentId: DEFAULT_AGENT_ID });
+    const state = await loadAgentState({ init: {}, agentId: DEFAULT_AGENT_ID });
     expect(state.systemConfig.name).toBe("General Agent");
     expect(state.systemConfig.description).toBeTruthy();
     expect(state.agentsMd).toBe("");
 
     const installed = await listInstalledSkills(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
-    expect(installed.map((s) => s.name).sort()).toEqual(
-      loadPreinstalledSkills().map((s) => s.name),
-    );
+    expect(installed.map((s) => s.name).sort()).toEqual(preinstalledSkillNames());
     // On-disk content matches the library's SKILL.md verbatim (install copies the full text).
     const sdkMd = await fs.readFile(skillMdPath(DEFAULT_AGENT_ID, "penguin-sdk"), "utf8");
-    expect(sdkMd).toBe(librarySkill("penguin-sdk")!.content);
+    expect(sdkMd).toBe(librarySkill("penguin-sdk")!.skill.content);
   });
 
   it("provision is idempotent: running it again does not change the result", async () => {
@@ -104,14 +111,12 @@ describe("provisionProjectAgents", () => {
     );
     expect(md).toBe("");
     const installed = await listInstalledSkills(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
-    expect(installed.map((s) => s.name).sort()).toEqual(
-      loadPreinstalledSkills().map((s) => s.name),
-    );
+    expect(installed.map((s) => s.name).sort()).toEqual(preinstalledSkillNames());
   });
 
   it("an existing Agent is not overwritten (the preset only applies at initialization)", async () => {
     const custom = "# AGENTS.md\n\nContent the user edited themselves\n";
-    await loadOrInitAgentState({ agentId: DEFAULT_AGENT_ID });
+    await loadAgentState({ init: {}, agentId: DEFAULT_AGENT_ID });
     await fs.writeFile(agentsMdPath(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID), custom, "utf8");
 
     await provisionProjectAgents();
@@ -126,7 +131,7 @@ describe("provisionProjectAgents", () => {
 
 describe("App Data Dir / Agent ID placeholders", () => {
   it("assembleSystemPrompt injects App Data Dir and Agent ID (Skill lookup uses app-data-dir-relative paths, no .penguin dependency)", async () => {
-    const state = await loadOrInitAgentState({ agentId: "env_agent" });
+    const state = await loadAgentState({ init: {}, agentId: "env_agent" });
     // Skill data provided (an empty list) so the {{SKILLS}} section — home of the skill
     // lookup path convention this test pins — renders.
     const prompt = assembleSystemPrompt(

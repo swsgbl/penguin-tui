@@ -21,14 +21,32 @@
 import path from "node:path";
 import { partialToolCallOutput } from "../../omnimessage/index.js";
 import type { OmniMessage } from "../../omnimessage/index.js";
-import type { EnvironmentServices, ToolDefinitionConfig } from "../../interfaces.js";
+import type { EnvironmentServices, ToolDefinitionConfig } from "../../interfaces/index.js";
 import type { BuiltinTool, ToolExecutionContext, ToolResult } from "./types.js";
-import { DEFAULT_EXEC_YIELD_MS, resultForExit } from "./command/index.js";
+import { DEFAULT_EXEC_YIELD_MS, isStopSignal, resultForExit } from "./command/index.js";
 import type { ManagedSession } from "./command/index.js";
 import { clampYield, reportLabel, tailForReport } from "./background/index.js";
+import { describeArgumentError, stringArgument } from "./tool-arguments.js";
 
 /** Tool name constant (used only inside this tool module, not exposed to Environment). */
 export const EXEC_COMMAND_NAME = "exec_command";
+
+/**
+ * The argument names that carry the shell text, in the order the tool reads them: `cmd`, the
+ * schema's name, then `command`, accepted as an alias. Models trained on harnesses whose
+ * shell tool takes `command` emit that name even while reading a schema that says `cmd`, and
+ * a call rejected for it tends to be re-issued unchanged — the model believes it followed
+ * the schema — so one session can spend most of its calls on the same mistake. The schema
+ * itself keeps naming `cmd` alone. Every reader of the shell text goes through this list:
+ * the command policy screens exactly the text the tool runs (internal/command-policy.ts),
+ * and the Web App's and CLI's previews fall back to the alias the same way.
+ */
+export const EXEC_COMMAND_TEXT_ARGUMENTS: readonly string[] = ["cmd", "command"];
+
+/** The alias table for argument explanations: `command` is `cmd` under another name, not an unknown argument. */
+const EXEC_COMMAND_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  cmd: EXEC_COMMAND_TEXT_ARGUMENTS.slice(1),
+};
 
 /**
  * exec_command built-in tool: parses arguments, resolves workdir, and delegates to
@@ -58,14 +76,22 @@ export function createExecCommandTool(
 
       if (!manager) {
         yield delta(`[${definition.name} unavailable: no command session manager configured]`);
-        return { stopReason: "failed" };
+        return { stopReason: "fatal" };
       }
 
-      const cmd = args["cmd"];
-      if (typeof cmd !== "string" || cmd.length === 0) {
-        yield delta(`Missing required argument "cmd" for ${definition.name}.`);
-        return { stopReason: "failed" };
+      const text = stringArgument(args, EXEC_COMMAND_TEXT_ARGUMENTS);
+      if (text === undefined || text.value.length === 0) {
+        yield delta(
+          describeArgumentError(
+            definition,
+            args,
+            { argument: "cmd", kind: "missing" },
+            { aliases: EXEC_COMMAND_ALIASES },
+          ),
+        );
+        return { stopReason: "fatal" };
       }
+      const cmd = text.value;
       // workdir defaults to workspaceDir; relative paths are resolved against workspaceDir.
       const rawWorkdir = args["workdir"];
       const workdir =
@@ -88,13 +114,13 @@ export function createExecCommandTool(
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         yield delta(`[spawn error: ${message}]`);
-        return { stopReason: "failed" };
+        return { stopReason: "fatal" };
       }
 
       // run_in_background: no collect window at all — register immediately, arm the completion
       // report, and hand back the process_id. When the foreground process exits, the report
       // reaches the conversation as a harness user message (see armCommandDoneReport); the
-      // model can still poll/steer it with input_command or stop it with kill_command meanwhile.
+      // model can still poll/steer it — or terminate it — with input_command meanwhile.
       if (background) {
         const id = manager.register(session);
         armCommandDoneReport(session, id, services);
@@ -102,7 +128,7 @@ export function createExecCommandTool(
           stopReason: "completed",
           note:
             `[command running in background with process_id ${id}; its completion will arrive ` +
-            `as a user message — no need to poll. Use input_command to interact or kill_command to stop it]`,
+            `as a user message — no need to poll. Use input_command to interact (kill: true stops it)]`,
         };
       }
 
@@ -128,7 +154,7 @@ export function createExecCommandTool(
         // Already exited: report exit status; process group cleanup (reaping any leftover
         // background children) is handled uniformly in finally.
         if (session.error) {
-          return { stopReason: "failed", note: `[spawn error: ${session.error.message}]` };
+          return { stopReason: "fatal", note: `[spawn error: ${session.error.message}]` };
         }
         return resultForExit(session.exit);
       } finally {
@@ -143,8 +169,17 @@ export function createExecCommandTool(
  * Arms the completion report of a background-launched command: when the foreground process
  * reaches a terminal state, the report (id, exit facts, tail of the yet-undelivered output)
  * goes to `services.backgroundDone` — the Session turns it into a harness user message.
- * `kill_command` disarms it first (a deliberate kill reports its outcome synchronously), and a
+ * input_command's kill disarms it first (a deliberate kill reports its outcome synchronously), and a
  * disposed Environment drops the event (see Environment.emitBackgroundDone).
+ *
+ * A stop still reports — the conversation has to learn the dev server it started is down —
+ * but as `stopped`, not `failed`: the user's stop button, a stop signal from outside (a
+ * Ctrl-C in the terminal sharing the process group, a `pkill`, a supervisor), the harness's
+ * own forced stops (a capacity eviction, an idle reap). Worded "failed — terminated by signal
+ * SIGTERM" they read like a crash, and the model's reasonable response to a crashed dev
+ * server is to start it again, undoing the stop somebody just asked for. Outcomes nobody
+ * asked for stay `failed`: a spawn error, a non-zero exit, a hard kill or a fault signal (an
+ * OOM kill, a segfault).
  */
 export function armCommandDoneReport(
   session: ManagedSession,
@@ -155,18 +190,20 @@ export function armCommandDoneReport(
   if (!notify) return;
   session.onceExited(() => {
     const exit = session.exit;
+    const stopped = session.error === null && (session.stopRequested || isStopSignal(exit?.signal));
     const failed =
-      session.error !== null || exit?.signal != null || (exit !== null && exit.code !== 0);
+      !stopped &&
+      (session.error !== null || exit?.signal != null || (exit !== null && exit.code !== 0));
     const detail = session.error
       ? `spawn error: ${session.error.message}`
       : exit?.signal != null
-        ? `terminated by signal ${exit.signal}`
+        ? `${stopped ? "stopped by" : "terminated by signal"} ${exit.signal}`
         : `exit code ${exit?.code ?? "unknown"}`;
     notify({
       kind: "command",
       id: processId,
       label: reportLabel(session.cmd),
-      status: failed ? "failed" : "completed",
+      status: stopped ? "stopped" : failed ? "failed" : "completed",
       detail,
       output: tailForReport(session.drainPending()),
     });

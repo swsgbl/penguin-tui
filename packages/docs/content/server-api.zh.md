@@ -33,16 +33,31 @@ packages/server/src
 
 ## 认证
 
-- Cookie 会话：`penguin_session`（HttpOnly、SameSite=Lax），有效期 7 天，滑动续期；
-- 密码以 scrypt 哈希存储；服务端只保存会话 Token 的 sha256，不落明文；
-- 不开放注册：启动时种子化内置管理员 `admin`，初始密码随机生成（形如 `penguin-1234`），在改掉之前保存在 `<root>/initial-admin-password` 中并于每次启动时打印到服务端控制台——自动化可用 `PENGUIN_SEED_ADMIN_PASSWORD` 固定——其余账号由管理员创建；
+- Cookie 会话：`penguin_session`（HttpOnly、SameSite=Lax），有效期 30 天，滑动续期；
+- 密码以 scrypt 哈希存储；会话是 `auth_sessions` 表中的一行，以随机 Cookie 令牌的 sha256 为键（原始令牌从不落库）；它跨重启存活、原地续期，logout 删除该行；
+- 不开放注册：启动时种子化内置管理员 `admin`，其初始密码随机生成、哈希后即丢弃，无人见过。在真正设置密码之前，每次启动都会打印一条首次登录链接用于认领账号（自动化场景可用 `PENGUIN_SEED_ADMIN_PASSWORD` 固定一个已知密码）。其余账号由管理员创建；
 - 仅限同源访问，未启用 CORS 中间件。
 
 ```bash
-# 密码用首次启动时打印的初始密码（或改过之后的密码）。
+# 密码用认领账号（首次登录链接）时设置的那个。
 curl -c cookies.txt -H "Content-Type: application/json" \
-  -d '{"userId":"admin","password":"penguin-1234"}' \
-  http://127.0.0.1:7364/api/auth/login
+  -d '{"userId":"admin","password":"<你的密码>"}' \
+  http://localhost:7364/api/auth/login
+```
+
+### 本机 API token（Bearer）
+
+所有受保护路由同时接受携带**本机 API token** 的 `Authorization: Bearer <token>`——这是 CLI（以及经 CLI 驱动 harness 的 Agent）用来替代登录的本机凭据：
+
+- 服务端每次启动铸造新 token 并写入 `<root>/api-token`（仅属主可读，`0600`）；新 token 铸造的那一刻，上一次启动的 token 即失效。
+- 有效的 Bearer 即以内置 `admin` 身份通过认证。这个等价关系是授权模型本身，不是疏漏：对数据根目录的本机文件系统访问本就等于管理员权限——能读 `api-token` 的人也能读旁边的 `web.db`，与 `penguin server reset-admin-password` 是同一条规则。
+- 服务端驱动的会话把当前 token 以 `PENGUIN_API_TOKEN` 注入每个工具子进程（连同 `PENGUIN_API_URL`、`PENGUIN_PROJECT_ID`、`PENGUIN_AGENT_ID`、`PENGUIN_SESSION_ID`），Agent 自己的 `penguin` / API 调用由此获得连回运行它的服务器的授权。
+- SSE 端点与其它路由一样接受该请求头（用 `fetch` 消费，不要用 `EventSource`——后者无法携带请求头）。
+- 写请求的 JSON-only Content-Type 检查对 Bearer 请求同样生效。
+
+```bash
+curl -H "Authorization: Bearer $(cat ~/.penguin/data/api-token)" \
+  http://127.0.0.1:7364/api/me
 ```
 
 ## 路由参考
@@ -53,8 +68,10 @@ curl -c cookies.txt -H "Content-Type: application/json" \
 | --- | --- | --- |
 | POST | /api/auth/login | 登录：`{userId, password}` → `{user}` |
 | POST | /api/auth/logout | 退出登录，返回 204 |
+| GET | /api/auth/claim?token=… | 兑换登录链接（首次登录链接，或桌面 shell 的一次性 token）：种下 Cookie 并跳转到 `/` |
+| GET | /api/install | 公开：`{installId}`——标识当前所服务数据根的不透明 id（`<root>/install-id`），在该根首次被使用时铸造。Web App 将其与自己存下的值比较，不一致时清除浏览器侧那些引用服务端实体的 UI 状态，因此更换数据根后不会再留下旧的 Workspace、草稿与置顶。`null` 表示服务端无法确定该 id，此时客户端不应改动任何内容。 |
 | GET | /api/me | 当前用户信息 |
-| PUT | /api/me/password | 修改密码：`{oldPassword, newPassword}` |
+| PUT | /api/me/password | 修改密码：`{oldPassword, newPassword}`；桌面会话与首次登录会话可省略 `oldPassword`——其当前密码是随机生成且从未展示过的 |
 | GET | /api/me/prefs | 读取 UI 偏好 |
 | PUT | /api/me/prefs | 写入 UI 偏好（浅合并） |
 
@@ -91,13 +108,46 @@ curl -c cookies.txt -H "Content-Type: application/json" \
 - PUT 校验：两者都必须是 1 到 200 之间的整数，且**生效后**的合计值（本次 PUT 给出的值，或本次不修改时的存量值）不得低于生效后的单个上限。其余一律 `400`，错误码 `invalid_attachment_limit`，且被拒绝的 PUT 不写入任何字段。
 - 不可配置项：单条消息的附件数量（20）与内嵌图片上限（20MB，超出返回 `413` `image_too_large`）。内嵌图片会写入轨迹，并在每次翻阅历史与恢复会话时被重新读取，因此刻意不随附件上限放宽；`GET /api/me` 会在 `uploadLimits` 下报告以上全部数值，客户端据此按当前生效的上限预先校验。
 
+### 机器（仅管理员）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | /api/projects/:projectId/machines | 本机，加上**服务端自身** `~/.ssh/config` 中的主机别名，附带**本 Project** 在每台上安装了什么、每台最近一次探测到的状态、本服务端会安装的版本，以及正在运行或最近一次的任务：`{machines: [{id, alias, machineId, installed, elsewhere?, local, connection, api, status}], imageVersion, job}`。`elsewhere` 表示该主机由别的 Project 装过——可以纳入，不必重装 |
+| POST | /api/projects/:projectId/machines/probe | 询问本 Project 已安装的机器各自的状态（每台一次 ssh 往返，并发 5）并返回带有最新状态的列表 |
+| POST | /api/projects/:projectId/machines/:machineId/install | 在该主机上安装当前构建，并把它归入本 Project；返回 `202` 与同样的响应体，此时任务已在运行。请求体 `{replaceProgram: true}` 用于回答任务给出的那个提议：即便版本已一致也照装不误，并重启它 |
+| POST | /api/projects/:projectId/machines/:machineId/connect | 把该机器的服务端拉起来，并**持有**对它的那唯一一条连接——一个 `ssh -T -D` 会话，不会因空闲而关闭，断了会自行重建，服务端重启或热推之后也会恢复；返回 `202` 与同样的响应体，此时连接任务已在运行。Windows 机器返回 `409` `connect_unsupported`：那边没有可以持有会话的 shell |
+| POST | /api/projects/:projectId/machines/:machineId/disconnect | 断开连接。远端服务端**保持运行**——那是那台机器自己的服务端，别人可能正在上面 |
+| POST | /api/projects/:projectId/machines/:machineId/restart | 停止该机器的服务端并在同一端口重新启动；返回 `202`，若已有任务在跑则 `409`。它值得成为一个独立操作，是因为一台机器的**文件**可以在它运行时被更新，而只有重启才能让进程与之相符 |
+| GET | /api/projects/:projectId/machines/:machineId/dirs?path= | 该机器上 `path` 的子目录，经由持有的连接读取——工作区选择器浏览的就是它。与代理一样，按机器**自身的 id** 寻址。机器未连接时返回 `404`：读取从不自行打开 ssh |
+| POST | /api/projects/:projectId/machines/:machineId/release | 把该机器移出本 Project；机器上已安装的程序保持不动 |
+
+无论个人服务端还是多用户服务端都仅限管理员：安装会以**服务端账户**的密钥派生 ssh，并在另一台机器上写入程序目录——这是所有者的能力，而非访客的。ssh 配置只读不写，也从不解析：列表就是配置的文本（无论声明了几百台主机都只是一次文件读取），而别名原样交给 ssh——它的含义由 ssh 自己按自己的配置、每次都重新决定。
+
+`imageVersion` 是将被推送的版本；为 `null` 表示本服务端根本没有安装镜像（只有从未被热推过的源码检出会是这种形态），此时任何安装都会以 `409` `no_install_image` 拒绝。该版本取自当前运行的安装自身：热推过的服务端推送它正在运行的 bundle（`0.0.0-hmr.<cli>.<web>`），tarball 或打包安装则推送自己的程序树，因此两端的一致是构造性的。
+
+`installed` 是**本服务端**最近一次在该机器上完成的安装——`{version, at}`，从未安装过则为 `null`。它持久化在数据根目录下，因此能跨重启、跨热推、跨「在别的机器上安装」而保留；它记录的是本端做过什么，而非对远端的实地探查，所以被手工清空的远端仍显示为已安装，直到下一次安装将其修正。安装失败不写入任何记录。
+
+`machineId` 是该机器**自身**的 id——由运行在那里的服务端铸造的 16 位 base64url 字符（其 `machine` 表），跨改名、改别名与重装都保持不变，是所有存储引用应当指向的东西。该机器上的服务端尚未启动过时为 `null`，因为还没有任何东西铸造过它；它与 `status` 在同一次往返中获取，并记录在安装记录旁。同一主机的两个别名会报告相同的 `machineId`。
+
+`local` 标记服务端自身所在的机器。它始终出现在列表中、始终是已安装、始终在运行——它就是正在应答的那一个——并且永远不是安装目标：对它 `POST …/install` 返回 `409` `self_install`。
+
+`status` 为 `{state, checkedAt, port?, detail?}`，`state` 取 `running` / `stopped` / `unreachable` 之一；该机器尚未被探测时为 `null`。没有单独的 ssh 状态：ssh 是传输方式，因此连不上的机器就是 `unreachable`，并在 `detail` 中保留 OpenSSH 自己的原话。`GET` 从不发起探测——它只报告最近一次的答案——因为一次探测是每台机器一次 ssh 往返，而列表本身只是配置文件的文本。真正花费这些往返的是 `POST /api/machines/probe`，且只针对安装过的机器。
+
+已连接机器的 API 可通过本源上的 `/server/<machineId>/api/…` 访问，经由本服务端持有的那一条 ssh 会话拨达——是该会话内部的一个 channel（走它的 SOCKS 端口），从不是第二条连接。以机器自身的 id 而非它被访问时所用的 ssh 别名寻址：别名只存在于某一份配置文件中，若以它为键，一旦有人重命名主机，该机器的 URL 就会随之改变；而 id 是 base64url，放在路径中无需任何百分号编码。**仅限管理员**，且只有一个身份：请求在对端以那台机器的管理员身份发出，会话由本服务端通过自己的 ssh 权限铸造（在机器上执行 `penguin auth token`）——浏览器的 cookie 不会过去，机器的 cookie 也不会回来。只有 `/api` 会被转发——前端始终是本地的。
+
+安装是任务而非请求：它要探测对端，可能下载并校验一份 Node 运行时，再经 scp 复制镜像——最坏情况以分钟计。`POST` 启动后立即返回，客户端轮询 `GET` 读取 `job.log`，其中是对端自己的原话（ssh 的诊断、远端安装器的输出）。连接（`POST …/connect`）与重启（`POST …/restart`）是同一形状的任务，以 `job.kind`（`install` / `connect` / `restart`）区分。运行期间 `job.result` 为 `null`，结束后安装为 `{ok: true, installed: "installed" | "already-installed", version}`、连接与重启为 `{ok: true, connected: true}`，失败为 `{ok: false, step, message, canReplaceProgram?}`——`canReplaceProgram` 标记一种下一步是「无论如何都安装程序」的失败（`POST …/install` 带 `{replaceProgram: true}`），只提供选项而不自动执行，因为它会重启一个别人可能正在用的服务端。同一时刻只允许一个任务；任务存于内存，热推与重启都不保留，重跑即是恢复手段——每一步都是幂等的。
+
+在任何 ssh 运行之前就能判定的拒绝各有错误码：`409` `install_running`、`404` `unknown_machine`、`409` `no_install_image`，以及 `409` `self_install`——本服务端不会把这份构建盖到自己正在运行的程序目录上。除 `local` 那一行之外，指回本机的别名（`Host localhost`、本机的第二个名字）一旦被探测到报出本服务端自己的 id，同样会被拒绝。
+
 ### 版本与在线更新
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | /api/version | 当前运行版本：`{version, buildDate}`（`buildDate` 是当前运行版本的发布日期，构建时打入、无需联网；开发/源码构建以及打入机制之前的发布版为 null） |
+| GET | /api/version | 当前运行构建的身份，外加该根目录被推送的 harness：`{version, describe, channel, buildDate, commit, branch, dirty, runtime, harness}`，与 `penguin version --json` 输出同一份记录。`harness` 描述该数据根目录的 HMR store（`{source, pushedAt, bundles}`，其中 `source` 为推送方 checkout 的 `{repo, revision}`），从未被推送过时为 null。`describe` 是单行身份（发布版为 `v0.2.3`，源码构建为 `v0.2.3-14-g9e8f7d6-dirty`）；`channel` 取 `release` 或 `source`；`buildDate`（UTC yyyy-mm-dd）与 `commit` 在构建时打入、无需联网，源码构建以及打入机制之前的发布版为 null；`branch` 与 `dirty` 记录源码构建的 git 位置，发布版为 null |
 | GET | /api/version/update-check | 对比 GitHub 最新 Release 与当前版本：`{currentVersion, latestVersion, updateAvailable, releaseUrl, publishedAt, checkedAt, disabled?, error?}`；`?force=1`（手动「检查更新」）绕过 TTL 缓存，结果照常写入缓存 |
-| POST | /api/version/update | **仅管理员。**在服务器上执行 CLI 在线更新（`penguin update --yes`）：`{status, output, needsRestart}` |
+| GET | /api/version/update | **仅管理员。**在线更新任务的状态：`{state: idle \| running \| done, targetVersion, phase?, percent?, output, result?, startedAt?, finishedAt?}`——运行中带 `phase`（`resolving` / `downloading` / `installing`）与 `percent`（从安装器的进度条读出）；结束后带 `result`（`{status, reason?, output, needsRestart}`）。更新弹窗在任务运行期间轮询它 |
+| POST | /api/version/update | **仅管理员。**启动在线更新任务——在服务器上后台运行 `penguin update --yes`——已有任务在跑则并入；应答与 GET 完全一致。已结束的任务可以再次启动（即重试） |
+| POST | /api/version/restart | **仅管理员。**请求进程在优雅关闭后以托管进程约定的重启退出码退出，由 `penguin server \| penguin web` 在已安装的版本上重新拉起：`{restarting: true}`；没有托管进程时为 `{restarting: false, reason: "no_supervisor"}` |
 
 `update-check` 是服务端唯一的对外网络请求，并且严格失败兜底：查询失败仍返回 200，只是设置 `error`（`network` / `rate_limited` / `bad_response`）且 `latestVersion` 为 null；结果在内存中缓存（成功 1 小时、失败 10 分钟）；设置 `PENGUIN_UPDATE_CHECK=off` 可完全关闭该查询（返回 `disabled: true`，不发起任何网络请求）。更新的 `status` 为 `updated`（需重启服务才能运行新版本）、`failed` 或 `unsupported` —— 后者包括服务不是通过 `penguin server|web` 启动（`reason: "not_launched_via_cli"`），以及 CLI 自身拒绝执行（源码运行、无法识别的安装方式、Windows）；`output` 携带 CLI 输出的末尾片段。
 
@@ -129,6 +179,25 @@ curl -c cookies.txt -H "Content-Type: application/json" \
 
 `PUT /models` 同时会使该 Project 已缓存的 Session 运行时失效（与 vault 更新同一套生效语义）：进行中的运行不做热替换，但该 Project 下任何 Session 的下一个 Task 都会重新装载并读到新的 `api_key` / `base_url`。它还会向该 Project 已打开的 Session 通道发布 `credentials_updated` 事件（见下文「流式推送」），且模型响应携带 `updatedAt`（配置文件 mtime）——Web App 用它与最近一次鉴权失败的时间比较，决定鉴权失败的输入框是否继续禁用。
 
+#### 授权新建 API key
+
+仅限 Owner，但供应商跳回的 `GET /callback` 例外——它无需会话即可应答，且只能把跳回时带来的授权码存到流程上，详见下文。若某个供应商分组在内置目录中声明了授权流程，用户可以在浏览器里授权并**新建**一个 API key，不必再去控制台复制。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | /api/projects/:projectId/model-oauth/start | 开启一次流程：`{provider, mode?: callback\|manual}` → `{flowId, authorizeUrl}` |
+| GET | /api/projects/:projectId/model-oauth/callback | 供应商跳回的地址（`?flow=&code=`）：把授权码存到流程上，并返回一个 HTML 页面；`HEAD` 返回 405 |
+| GET | /api/projects/:projectId/model-oauth/:flowId | 轮询流程状态，并顺带兑换已存下的授权码、写入 key：`{status: pending\|done\|error, provider, error?}` |
+| POST | /api/projects/:projectId/model-oauth/:flowId/code | 兑换用户粘贴的授权码：`{code}` → `{ok, applied?, error?}` |
+
+PKCE 的 verifier 在服务端生成、只在内存中保留十分钟，绝不下发到客户端；新建出的 key 直接写入该分组的模型，不回传、不记录日志、也不出现在 URL 中。一次流程只属于某个 Project 下的某个用户且只能用一次：第二次兑换会被拒绝，`/start`、`/:flowId`、`/:flowId/code` 也拒绝该 Owner 以外的任何人。
+
+`GET /callback` 是唯一的例外，且只能如此。环回地址上的 OAuth 跳转由供应商所跳转的那个浏览器送达，而它未必就是发起流程的那一个——桌面端 shell 会把授权页交给**系统**浏览器打开，系统浏览器并不持有该应用来源的 Cookie。因此这一条路径挂载在会话校验之外，改以 flow id 作为凭据：32 字节随机数，十分钟有效，只能存入一次，只对开启该流程的那个 Project 生效，且只服务于确实要了跳回地址的流程（`manual` 流程会被拒绝，它压根没拿到过跳回地址）。
+
+这条路由能做的事还有第二重边界：它只把授权码存到流程上，此外什么都不做。与供应商的兑换、以及写入该 Project 模型的动作，都发生在 `GET /:flowId`——Owner 自己的轮询，仍在会话校验之内。因此没有 Owner 主动查询流程状态，就不会有 key 落进任何 Project；兑换失败也在那里以 `{status: error, error}` 报出，而不是显示在跳回页面上。周边的一切同样不在豁免之内：更长的路径、其它任何请求方法（该字面路径上的 `HEAD` 返回 405），以及另外三条同级路由，仍然都需要会话。
+
+`mode: manual` 不传回调地址，授权页改为显示一次性授权码供用户手动带回，适用于跳转回不来的部署。无论由哪条路由完成兑换，流程完成后同样会使缓存的运行时失效并发布 `credentials_updated`，与 `PUT /models` 一致。
+
 ### Agent
 
 以下路径均省略前缀 `/api/projects/:projectId`。
@@ -147,8 +216,15 @@ curl -c cookies.txt -H "Content-Type: application/json" \
 | POST | /agents/:agentId/memory/scopes/:key/import | 把这样一份文档写回（仅 owner）：`{payload, mode?, confirm?}`。`mode` 为 `skip`（缺省，只添加作用域尚未有的名字）、`overwrite`（覆盖同名文件）或 `replace`（并删除文档中没有的文件）；任何会覆盖或删除的操作都需要 `confirm`，否则返回 409 `memory_import_confirm_required` |
 | GET | /agents/:agentId/export | 导出 Agent State 快照（tar.gz 下载） |
 | POST | /agents/:agentId/import | 导入快照：`{dataBase64, confirm?}`；版本冲突且未确认时返回 409 |
-| GET / POST | /agents/:agentId/skills | 已安装 Skill 列表 / 安装 |
+| GET | /agents/:agentId/skills | 已安装 Skill 列表（从库安装走 `/plugins`） |
 | DELETE | /agents/:agentId/skills/:name | 卸载 Skill |
+| POST | /agents/:agentId/plugins | 按名称安装库内插件——各自的 Skill 与钩子包，重装即更新。`{ names }` → 201 `{ skills, hooks }`；404 `unknown_plugin` 时什么都不写 |
+| GET | /agents/:agentId/hooks | 已安装钩子包：名称、描述、版本、钩子点、所属插件的图标 |
+| POST | /agents/:agentId/hooks/archive | 从 zip 安装钩子包：`{dataBase64, overwrite?}`——hooks.json 与脚本在根目录或唯一顶层目录内，清单列出的每条命令都须指向包内文件；未带 overwrite 而同名已装时 409 `hook_exists` |
+| GET | /agents/:agentId/hooks/:name/archive | 把已安装的钩子包导出为 zip（可原样经 POST 导回） |
+| GET | `/api/plugins`（全局） | 按分类列出插件库——每个插件带其 Skill 元数据与钩子点（任意已登录用户） |
+| GET | `/api/plugins/:plugin/files`（全局） | 单个库内插件携带的全部文件，按路径键入的文本——各 Skill 的可安装 SKILL.md 与参考文件在 `skills/<name>/` 下，钩子脚本在 `hooks/` 下——供插件详情弹窗的文件浏览器使用（任意已登录用户） |
+| DELETE | /agents/:agentId/hooks/:name | 卸载钩子包 |
 | GET | /agents/:agentId/benchmarks | Benchmark 评分数据（只读） |
 
 ### Schedule
@@ -164,8 +240,8 @@ Schedule 写操作仅限 Owner。新建 Session 模式的任务，`modelId` 与 
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | /agents/:agentId/sessions | Session 列表（含运行状态） |
-| POST | /agents/:agentId/sessions | 创建 Session：`{modelId?, provider?, workspace?, approvalMode?}` → 201 |
+| GET | /agents/:agentId/sessions | Session 列表（含运行状态）；无论由哪个客户端创建，所有行都会列出 |
+| POST | /agents/:agentId/sessions | 创建 Session：`{modelId?, provider?, workspace?, approvalMode?, client?}` → 201。`client` 是存入索引行的创建客户端标记（CLI 传 `"cli"`，缺省 `"web"`）——仅作来源信息，绝不参与列表过滤 |
 | GET | /dirs?path= | 服务器端目录浏览（Workspace 选择器数据源） |
 
 创建 Session 时，`modelId` 与 `provider` 要么成对给出、要么都不给：给出完整二元组即指定模型，两个都省略则取 Project 默认模型，只给一个返回 400。Workspace 默认自动创建临时工作区，审批模式默认 `allow-all`。
@@ -175,7 +251,8 @@ Schedule 写操作仅限 Owner。新建 Session 模式的任务，`modelId` 与 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | /usage | 用量统计，查询参数 `from`、`to`、`fromTs`/`toTs`（ISO 时间戳界定的滑动窗口，须成对给出；`minute` 精度必需）、`groupBy`、`granularity`（时间序列精度 `minute` / `hour` / `day` / `week` / `month`，默认 `day`；范围 × 精度过大的组合会被拒绝）、`agentId`、`provider`、`modelId` |
-| GET | /usage/errors | 异常明细表分页（按时间倒序）：`offset`、`limit`，以及与看板一致的 `from` / `to` / `agentId` 过滤 → `{items, total}` |
+| GET | /usage/errors | 异常明细表分页（按时间倒序）：`offset`、`limit`，以及与看板一致的 `from` / `to` / `fromTs` / `toTs` / `agentId` 过滤，另可选 `kind`（`unexpected` / `expected`）→ `{items, total}` |
+| DELETE | /usage/errors | 清空当前筛选下的异常明细：`from` / `to` / `fromTs` / `toTs` / `agentId`，与读取所用的同一组（不接受 `kind`，面板没有该控件）→ `{deleted}`。此处 `from` 与 `to` 必填（缺一即 400）——开区间等于整段历史而非一次筛选。仅 Project owner；删除的触及范围与调用者的读取范围相同，故管理员的清空同时带走其读取所含的无归属异常，成员的清空从不涉及 |
 | GET | /agents/:agentId/traces | Trace 文件的日期 → Session 下钻结构 |
 | GET | /agents/:agentId/traces/:sessionId/:index | 读取 Trace 事件（`offset` / `limit` 分页） |
 | GET | /agents/:agentId/traces/:sessionId/:index/analysis | Trace 性能分析结果 |
@@ -191,15 +268,15 @@ Trace 下载对任意成员开放；导入仅限 owner（同 Agent 快照导入�
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | / | Session 信息（单会话 GET 额外携带 `tracePath`：最新 Trace 文件的绝对路径；列表行不含） |
-| PATCH | / | 更新：`{approvalMode?, thinkingLevel?, archived?, title?}`。`thinkingLevel` 将思考等级固定在该 Session 上并持久化：此后凡是自身未携带等级的运行都改用它，而不再回落到 Agent 配置；读取时由 `SessionInfo.thinkingLevel` 返回（缺省即从未固定） |
+| PATCH | / | 更新：`{approvalMode?, thinkingLevel?, archived?, title?}`。`thinkingLevel` 将思考等级钉在该 Session 上并持久化，自下一次 LLM 请求起生效——思考等级是软限制参数：允许中途更换，代价是提供商的缓存失效，因此选择器会建议先压缩；读取时由 `SessionInfo.thinkingLevel` 返回（缺省即从未钉住：按 Agent 配置生效） |
 | DELETE | / | 删除 Session（连同 Trace 与暂存文件） |
-| GET | /messages | 完整 OmniMessage 历史；Task 运行期间响应额外携带 `live`（进行中的流式尾部，见下） |
+| GET | /messages | 无参数时返回完整 OmniMessage 历史；`tailLimit=n` 或 `before=<游标>&limit=n` 改为读取一个按 Task 切分的窗口（自带 Web App 打开对话只读最近 50 轮，滚动到顶部再续载），此时响应携带 `page`（下一页游标 `before`、窗口前的轮数 `earlierTurns` 与累计统计 `prior`）。Task 运行期间响应额外携带 `live`（进行中的流式尾部，见下） |
 | POST | /fork | 从一条已完成的模型回复分叉空闲 Session：`{position:{fileIndex,ordinal}}` → `{session}` |
 | GET | /stream | SSE 事件流（见下节） |
-| POST | /tasks | 发起 Task：`{input: TaskInputPart[], thinkingLevel?, queueIfBusy?}` → 202。带 `queueIfBusy` 时，运行中的 Session 会把输入暂存为跟进消息（`queued: true`），空闲后按序自动作为普通 Task 发出；`task_state` 事件携带排队数。`file` 类型的输入会写入 Session scratchpad，以 `[attached file: <路径>]` 行交给模型（见下方请求体）。带 `goal: {budget?}` 时该输入转为发起目标循环：必须含非空文字（一张图说明不了目标），随行的图片一律折叠成 scratchpad 路径行写入目标文本、与模型是否支持视觉无关，而 `file` 会被拒绝——没有东西能把它折进每轮重注入的目标里——见[目标模式](/goal-mode) |
+| POST | /tasks | 发起 Task：`{input: TaskInputPart[], queueIfBusy?}` → 202。带 `queueIfBusy` 时，运行中的 Session 会把输入暂存为跟进消息（`queued: true`），空闲后按序自动作为普通 Task 发出；`task_state` 事件携带排队数。`file` 类型的输入会写入 Session scratchpad，以 `[attached file: <路径>]` 行交给模型（见下方请求体）。带 `goal: {budget?}` 时该输入转为发起目标循环（Agent 未安装 `goal` 插件则 409 `goal_plugin_not_installed`）：必须含非空文字（一张图说明不了目标），随行的图片一律折叠成 scratchpad 路径行写入目标文本、与模型是否支持视觉无关，而 `file` 会被拒绝——没有东西能把它折进每轮重注入的目标里——见[目标模式](/goal-mode) |
 | POST | /steer | 运行中插话：`{text, images?}` 为运行中的 Task 排队一条消息（作为独立的 `[user_steering]` 用户消息随下一轮送达，图片紧随其后）→ 202；两个字段任一非空即可成消息，都为空则 400；无 Task 运行返回 409 `not_running` |
 | DELETE | /steer/:steerId | 撤回一条尚未送达的插话（id 随 `task_state` 的 `pendingSteering` 下发）：从队列中撤出 → 200，返回其原始内容 `{text, images, files}`（文件从 scratchpad 读回为 data URL，磁盘副本随之删除），供输入框恢复编辑；已送达模型则 409 `not_pending` |
-| DELETE | /follow-ups/:followUpId | 撤回一条排队中的跟进消息（id 随 `task_state` 的 `pendingFollowUps` 下发）：在自动发出前移除 → 200，返回其原始内容 `{text, images, files, thinkingLevel?}`；已自动发出则 409 `not_pending` |
+| DELETE | /follow-ups/:followUpId | 撤回一条排队中的跟进消息（id 随 `task_state` 的 `pendingFollowUps` 下发）：在自动发出前移除 → 200，返回其原始内容 `{text, images, files}`——排队中的跟进消息一律带有该内容，与其入队路径无关；已自动发出则 409 `follow_up_started` |
 | POST | /approvals/:toolCallId | 审批决定：`{decision}` 取 `allow` 或 `deny` → 204 |
 | POST | /abort | 中断当前 Task：已触发返回 202，无任务返回 204 |
 | POST | /retry-now | 重连倒计时上的「立即重试」：跳过进行中的退避等待、立刻发起下一次重试（重试计数不变）→ 200 `{skipped}`——`skipped:false` 表示当前没有等待可跳过（良性空操作，非错误） |
@@ -254,6 +331,51 @@ Workspace 文件可能由 Agent 生成，`GET /files/content` 一律按不可信
 
 文件名始终以 `filename*=UTF-8''` 形式携带（百分号编码）。`preview=1` 是预览跳转在没有独立预览源时的回退目标：文档保留真实类型，可以正常渲染并执行脚本，但沙箱刻意不含 `allow-same-origin`，因此它落在一个不透明源里，既拿不到本源的 Cookie，也调不动 API。这份隔离也正是那里 `localStorage`、`document.cookie` 与第三方 embed 全都不可用的原因。
 
+### 消息绑定（飞书、Telegram、QQ、微信）
+
+Session 可以接入消息软件机器人——目前的渠道是飞书、Telegram、QQ 与微信，各自挂在 `/messaging/<channel>` 之下。一个 Session **每个渠道至多保存一份配置**（多份可同时保存），其中**至多一个渠道处于启用状态**——启用的渠道持有在线连接。启用即把机器人账号绑定到该 Session，停用即解除绑定，因此同一个应用或机器人可以同时保存在任意多个 Session 上，只有启用是互斥的。发给机器人的消息以普通用户输入在该 Session 上发起 Task——与在网页输入框里输入完全一致（无标记块；忙碌时排入 follow-up 队列）——完成的回复再转发回对应会话，并按渠道文本上限分段（Telegram 硬上限 4096 字符）。飞书经 SDK 的 WebSocket 长连接接收事件，Telegram 用 `getUpdates` 长轮询，QQ 以 `GROUP_AND_C2C_EVENT` intent 保持平台的 WebSocket 网关连接，微信用 `ilink/bot/getupdates` 长轮询——四者都无需公网回调地址。保存与连接是两件事：PUT 只保存凭据，连接由独立的 state 接口开关。路径同上表，省略 `/api/sessions/:sessionId` 前缀。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | /messaging | 渠道无关读取：该 Session **每一份**已保存的渠道配置（`channel` 判别字段、密钥掩码、逐行 `enabled` 意图 + `linePerMessage` + `finalReplyOnly` + `renderMarkdown` + 连接运行状态 + `lastChatKnown`）。渠道感知的绑定编辑器只加载这一个 |
+| GET | /messaging/feishu | `{binding, status}` 形态下的飞书配置（未保存时为 null） |
+| PUT | /messaging/feishu | 保存凭据：`{appId, appSecret?, baseDomain?, clearAppSecret?, linePerMessage?, finalReplyOnly?, renderMarkdown?}`。`appSecret` 省略或留空则保持已存值；`clearAppSecret: true` 清除已存密钥（新输入的密钥优先于清除标记；启用中返回 409 `messaging_disable_before_clear`——清除后配置行与非密钥字段保留）；`baseDomain` 默认 `https://open.feishu.cn`。不带连接副作用——唯一例外：**已启用**绑定的连接器会用新凭据重启，保证存储配置与在线连接永不背离。保存不会与其他 Session 冲突，唯一例外正源于这次重启：把**已启用**的绑定改指到另一个 Session 已启用的账号上，返回 409 `account_enabled_elsewhere`，否则那次重启就会绕过启用闸门、把第二条在线连接接到同一账号上 |
+| POST | /messaging/feishu/state | 连接开关：`{enabled}`——启用即用**已存凭据**建立连接，停用即断开。该 Session 另一渠道已启用时返回 409 `another_channel_enabled`，同一账号已在**其他 Session** 上启用时返回 409 `account_enabled_elsewhere`（两者都是「先停用那一个」——后者不透露持有方的任何信息，它可能位于调用方看不到的 Project）；已存配置没有密钥时返回 400 `feishu_secret_required`。新配置默认停用；服务端启动只连接已启用的配置 |
+| DELETE | /messaging/feishu | 整体删除该渠道的配置（含 App Secret；另一渠道不受影响）。仅为 API 完整性保留——Web 界面的移除入口是清除标记 |
+| POST | /messaging/feishu/test | 用请求携带的草稿值做凭据探测，缺省字段回落到已存配置 → `{ok, latencyMs?, error?}`（凭据被拒是 `ok: false`，不是 HTTP 错误） |
+| POST | /messaging/feishu/test-message | 向最近一次收到消息的会话发送一条固定测试文本；在飞书里给机器人发过消息之前返回 409 `feishu_no_chat` |
+| GET | /messaging/telegram | 同一形态下的 Telegram 配置（`botId`、`botTokenMasked`） |
+| PUT | /messaging/telegram | 保存凭据：`{botToken?, clearBotToken?, linePerMessage?, finalReplyOnly?, renderMarkdown?}`——整份凭据就是 @BotFather 签发的一条 `<机器人 id>:<密钥>` Token（省略或留空则保持已存值；读不出数字 id 时返回 400 `telegram_token_invalid`；清除标记与飞书同口径，清除后配置保留其机器人身份）。保存与启用的分离一致；把已启用绑定的 Token 换成另一个 Session 已启用的机器人时，同样返回 409 `account_enabled_elsewhere`，其余情况不存在跨 Session 的保存冲突 |
+| POST | /messaging/telegram/state | 与飞书开关同一契约（无已存 Token 时返回 400 `telegram_token_required`） |
+| DELETE | /messaging/telegram | 整体删除该渠道的配置（含 Bot Token）。仅为 API 完整性保留 |
+| POST | /messaging/telegram/test | 凭据探测（`getMe`），草稿 Token 缺省回落到已存值 → `{ok, latencyMs?, botUsername?, groupPrivacy?, error?}`——成功时报出 Token 登录到的机器人；当 @BotFather 的 Group Privacy 处于开启状态（默认如此，此时机器人在它不担任管理员的群里收不到任何普通消息）时报出 `groupPrivacy: true` |
+| POST | /messaging/telegram/test-message | 向最近一次收到消息的会话发送一条固定测试文本；在 Telegram 里给机器人发过消息之前返回 409 `telegram_no_chat` |
+| GET | /messaging/qq | 同一形态下的 QQ 配置（`appId`、`appSecretMasked`） |
+| PUT | /messaging/qq | 保存凭据对：`{appId, appSecret?, clearAppSecret?, linePerMessage?, finalReplyOnly?, renderMarkdown?}`——QQ 开放平台「开发设置」页的 App ID 与 App Secret。留空保持、清除标记、保存与启用分离都与飞书 PUT 同口径；把一条已启用绑定的 App ID 换成另一个 Session 已启用的账号时，同样返回 409 `account_enabled_elsewhere`，此外保存不会跨 Session 冲突；没有域名字段，因为 API v2 只有一个接口域名 |
+| POST | /messaging/qq/state | 与其他开关同一契约（无已存密钥时返回 400 `qq_secret_required`） |
+| DELETE | /messaging/qq | 整体删除该渠道的配置（含 App Secret）。仅为 API 完整性保留 |
+| POST | /messaging/qq/test | 凭据探测（换取 app access token）→ `{ok, latencyMs?, error?}`。不报出账号名：平台没有能识别机器人身份的接口 |
+| POST | /messaging/qq/scan | 发起扫码连接：服务端用新生成、且不外传的 AES 密钥注册一个绑定任务 → `{taskId, qrUrl, pollMs}`。把 `qrUrl` 渲染成二维码；它由 QQ 客户端打开，浏览器不会请求它。该 Session 的 QQ 连接处于启用状态时返回 409 `messaging_disable_before_scan`——扫码会在在线连接器底下换掉整对凭据；平台拒绝时返回 502 `qq_scan_failed` |
+| POST | /messaging/qq/scan/poll | `{taskId}` → `{status, appId?, binding?}`。`completed` 表示服务端已解密 App Secret 并**保存**了绑定（启用仍是独立动作）；`expired` 表示需重新建任务。未知、属于其他 Session 或已完成的任务返回 404 `qq_scan_task_unknown` |
+| POST | /messaging/qq/scan/cancel | `{taskId}`——用户中途离开时丢弃该任务，立即忘记其密钥，而不是等待过期清扫 |
+| POST | /messaging/qq/test-message | 向最近一次收到消息的会话发送一条固定测试文本；在 QQ 里给机器人发过消息之前返回 409 `qq_no_chat`；没有可回复的近期消息时返回 502 `qq_send_failed`（见下） |
+| GET | /messaging/wechat | 同一形态下的微信配置（`botId`、`botTokenMasked`） |
+| PUT | /messaging/wechat | **只**保存投递偏好：`{clearBotToken?, linePerMessage?, finalReplyOnly?, renderMarkdown?}`。这是本组唯一不携带凭据的 PUT——微信机器人的 Bot Token 只能由扫码产生，没有可供复制的后台——因此它以已有绑定为前提，绑定不存在时返回 400 `wechat_token_required`。清除开关与其他渠道一致（启用中返回 409 `messaging_disable_before_clear`；被清除的配置保留行与机器人身份，只有重新扫码才能再次连接） |
+| POST | /messaging/wechat/state | 与其他开关同一契约（无已存 Token 时返回 400 `wechat_token_required`） |
+| DELETE | /messaging/wechat | 整体删除该渠道的配置（含 Bot Token）。仅为 API 完整性保留 |
+| POST | /messaging/wechat/test | 凭据探测（以扫码账号身份调用 `ilink/bot/getconfig`）→ `{ok, latencyMs?, error?}`。这是唯一**不接受请求体**的探测：本渠道没有可填写的字段，只能探测已存绑定（没有则返回 400 `wechat_token_required`）。不报出账号名——该探测既不识别机器人，也不识别人 |
+| POST | /messaging/wechat/scan | 发起扫码连接——在本渠道这是**唯一**的绑定方式 → `{taskId, qrUrl, pollMs}`。把 `qrUrl` 渲染成二维码；它由微信打开，服务端从不请求它。平台自身的轮询句柄——也就是能换取 Bot Token 的那个——留在服务端，`taskId` 是服务端另行签发的替代句柄。连接启用中返回 409 `messaging_disable_before_scan`；平台拒绝时返回 502 `wechat_scan_failed` |
+| POST | /messaging/wechat/scan/poll | `{taskId}` → `{status, botId?, binding?}`。`status` 取值为 `pending`、`scanned`、`need_verify_code`、`blocked`、`expired`、`already_bound`、`completed`。`completed` 表示服务端已**保存**绑定（启用仍是独立动作）；`already_bound` 不是失败——该机器人已被绑定，没有签发新凭据。它并不说明绑定在**哪里**：本流程不向平台提供任何已持有的 token 列表，因此无法区分「绑定在本服务」与「绑定在别处」。任务未知、属于其他 Session 或已结算时返回 404 `wechat_scan_task_unknown`。与 QQ 不同，**重叠的**轮询返回 `pending` 而非 404：上游是长轮询，一次调用会跨越客户端的多个轮询间隔 |
+| POST | /messaging/wechat/scan/verify | `{taskId, verifyCode}` → 204。微信在手机上显示的配对码。平台把它作为状态查询的参数，因此它随**下一次**轮询携带而不单独发起请求，本接口只做记录——配对码错误会表现为下一次轮询再次返回 `need_verify_code` |
+| POST | /messaging/wechat/scan/cancel | `{taskId}`——用户中途离开时丢弃该任务，立即忘记其句柄，而不是等待过期清扫 |
+| POST | /messaging/wechat/test-message | 向最近一次收到消息的会话发送一条固定测试文本；在微信里给机器人发过消息之前返回 409 `wechat_no_chat` |
+
+没有已存密钥的配置（被清除过的）不返回掩码字段，也无法启用。`linePerMessage`、`finalReplyOnly` 与 `renderMarkdown` 是仅有的三个不属于凭据的已存字段。开启 `linePerMessage` 后，转发的助手回复中每个非空行各自作为一条消息发出（空行忽略，单行仍按长度上限分段，超出每条回复的消息条数上限的部分合并为最后一条）。开启 `finalReplyOnly` 后，一次运行只转发它**最后**完成的那条助手消息，并在运行结束时发送，而不是每完成一条就转发一条——运行过程中在工具调用之间写下的记录留在网页端；随回复发送的文件也只从这条最终消息中读取提及，因为聊天只收到了它。两者可叠加：同时开启时，被按行拆分的就是这条最终回复。两者默认均为 false，PUT 省略则保持已存值，且都不作用于通知与测试消息——审批提醒尤其不属于回复，无论 `finalReplyOnly` 如何都会立即到达。开启 `renderMarkdown` 后，转发回复中的 Markdown 按各渠道自身的标记语言渲染，而不是把字符原样发出；它**默认为 true**，PUT 省略同样保持已存值，同样不作用于通知与测试消息。各渠道各自渲染力所能及的部分，其余按既定方式降级而非泄漏源码：Telegram 使用 `parse_mode: "HTML"`，没有标题、列表和表格（标题渲染为一行粗体，列表符号作为文本保留，表格改用 `<pre>` 块）；飞书发送携带 JSON 2.0 富文本组件的交互卡片，全部构件均可渲染，超长表格改为代码块以免整行被静默丢弃；QQ 使用 `msg_type: 2` 自定义 markdown，没有代码格式也没有表格（代码块按转义后的普通文本行发出，表格按其行发出）；微信自己就读 Markdown，因此渲染是**做减法**而不是翻译——客户端不会呈现的部分保留文字、去掉标记（四级以上的标题、CJK 两侧的强调，以及内联图片，后者改为链接）。分段随该设置改变：在块边界切分，跨消息的代码块会重新加围栏，因此任何一条消息都不会打开一个它没有闭合的构件。**渠道拒绝的格式化发送会退回为同一条消息的纯文本发送**，因此该设置只可能损失排版，绝不会损失回复。唯一的跨 Session 规则按渠道内机器人账号计，且只作用于连接：一个账号只有一条事件流，因此至多一个 Session 能将其启用。飞书的账号身份是 `app_id`，Telegram 是 Token 冒号前的数字机器人 id（换发 Token 也不会改变），微信则是扫码返回的机器人 id。读取与两个测试接口对任意 Project 成员开放；PUT、state 开关与 DELETE 仅限所有者（与 Vault 同口径——绑定写操作携带或作用于密钥）。密钥永不回传。删除 Session 会连带删除其全部渠道配置。入站处理文本、图片与文件：图片按普通 `image_url` 输入部分送入，单张受服务端的内联图片上限约束，总量再受每个绑定一个滚动窗口的字节预算约束——内联图片会原样写入 Trace，而这条路径不像网页输入框，前面没有任何鉴权。文件按输入框的另一种附件形态送入——写进该 Session 的 Scratchpad，并以 `[attached file: <path>]` 行交给模型，其字节不进入对话——上限沿用管理员可设的单个文件与单条消息附件上限（与经过鉴权的上传同一组数值），并再取渠道自身更紧的那个上限（Telegram 不向机器人提供超过 20MB 的文件）。飞书取 `file` 消息类型，Telegram 取 `document` 字段：发送者主动**以文件形式**发出的那一个，也是 Telegram 各媒体字段中唯一携带发送者原始文件名的。在这两个渠道上，视频、音频与语音有意不予送达——下游没有任何环节能解码或转写它们，而发送者真正想交给智能体的东西，只要按文件发送就会到达。微信是例外，且仅仅因为解码由平台自己完成：语音消息随附它自己的转写文本，视频则作为普通文件到达。附件**确实会被送达**的消息（图片、文件），其说明文字即该消息的文本；其他媒体类型的说明文字则不是——其字节并不会送达，仅凭说明文字运行只会让模型对一个它从未收到的文件侃侃而谈。图片超过单张上限、超出窗口预算与渠道拒绝下载分别回复三种不同的双语提示；文件超过单个上限、一条消息的文件总量超限与渠道拒绝下载同样各有其提示。它们都不会把半条消息交给模型；因机器人自身权限被拒时，提示会点名所需权限并带上渠道给出的授权链接——飞书通常正是此种情况（接收消息与下载其中的附件是两项独立权限）。其余类型仍收到双语的“暂不支持”回复。出站方向，一次运行结束后会在回复文本之后发送该回复**提及且由本次运行产出**的文件——回复中形如路径、能解析到 Workspace 之内、确实存在、且修改时间不早于本次运行开始的片段，出现在回复的任何位置皆可（「提及」挑出这次真正要交付的那个产物；「修改时间」则确保一条可被会话中任何人引导的回复不会变成读取原语——拒绝粘贴某个文件的回复同样会点到它的名字）——图片按图片发送、其余按文件发送，且按**读取时实际拿到的文件名**分类，而非回复中写下的那个名字；每次运行最多 5 个，单个图片上限 10MB、单个文件上限 30MB（取两个渠道各自限制中更紧的一个）。被提及的文件凡是没送到，都会在会话中说明原因——超过上限、超出数量上限、Workspace 内没有该文件、渠道拒绝上传——唯独「本次运行没有写过」是静默跳过的，因为回复中提到自己读过的配置文件属于常态。Telegram 建立连接时先清空积压：无连接期间发来的消息会被跳过，与飞书“错过的事件即消失”同口径。绑定的运行时状态另外报出该连接**实际见到**的情况——`lastInboundAt`（最近一条消息到达的时间；自本次连接建立以来还没有收到过时该字段缺席）、`lastDeliveryError`（`{at, stage, detail}`，`stage` 为 `inbound` 表示消息已到达但其 Task 没能开始，为 `send` 表示回复没能送达聊天；后续的成功不会把它清掉），以及 `lastConnectionError`（`{at, detail}`，最近一次连接失败，并在连接恢复之后依然保留——不同于属于 `error` 状态、状态一离开就被抹掉的 `lastError`）。三者都只存在于进程内，且每次（重新）建立连接都会清空——重新启用连接或再保存一次凭证，都会开启一条新连接——所以 `lastInboundAt` 缺席只意味着「本次连接以来没有收到过」，而不是「从来没有收到过」。它们的存在是因为一个扣着消息不投递的渠道，表现出来正是 `connected` 且毫无报错。
+**QQ 是只能被动回复的渠道，这改变了「送达」的含义。** 平台不提供本产品可用的主动推送：每一条外发消息都是携带入站 `msg_id` 的*被动回复*，有效期只有几分钟，且单聊对同一条消息最多 4 条回复（群聊 5 条）。由此有三点在 API 上可见。一次运行完成的助手消息超过该额度时会被**合并**——前 `budget - 1` 条随完成即时发出，其余合并为最后一条送达，内容不丢。`linePerMessage` 的拆分上限**收敛到该额度**，而不是渠道无关的 20；被平台拒绝的 `renderMarkdown` 发送，其纯文本重试会再占用一次额度。`finalReplyOnly` 在这里有利有弊：它把一次运行的额度消耗压到最低——只发一条；但被动回复的有效期只有几分钟，把回复扣到运行结束才发，等于把这个窗口花在了运行本身上，运行时长超过窗口时将什么都送不出去，而逐条转发至少能把窗口之内完成的部分发出去。而没有可回复对象的发送——在网页端发起的对话，或窗口关闭之后的回复——会被**拒绝而非主动推送**：测试接口上表现为 502 `qq_send_failed`，转发回复则记为一条 `messaging_send_failed` 错误记录。QQ 的账号身份是 App ID。该渠道拒绝外发文件：平台的富媒体接口要求为文件提供公网可达地址。
+**微信只承载单聊，但媒体能力是四个渠道里最全的。** 该机器人渠道完全不接收群消息：在群里 @机器人的消息根本不会到达本 API，因此单聊正常、群聊沉默是渠道形态而非配置错误。作为交换，它是这里唯一能**双向**传输文字、图片与文件的渠道——回复中的图片与附件会上传到平台 CDN（每个文件一把 AES-128-ECB 密钥），以真正的图片和文件到达，而不是被拒绝。两类入站消息被折叠处理：语音消息按微信自带的语音转文字结果进入对话，视频按文件到达；微信没能转写的语音则以共用的「不支持」提示回到聊天。
+
+**扫码连接不会把机密交给浏览器。** 让这套流程安全的东西都留在服务端——解密 QQ App Secret 的 AES 密钥，以及换取微信 Bot Token 的轮询句柄——在服务端生成、持有、使用并丢弃；客户端只拿到任务句柄、待绘制的 URL 与状态。任务只存在于内存，归属发起它的 Session，按 Session 单独限量（一个调用方的扫码任务挤不掉另一个调用方的），并被「解决它的那一次轮询」认领掉，因此重放得到的是 404 而不是第二次绑定。对同一任务的并发轮询在 QQ 上同样是 404；在微信上返回 `pending`，因为上游是一次跨越客户端多个轮询间隔的长轮询。所有扫码路由都仅限 Project 所有者——无论调用方实际输入了多少内容，这个流程的终点都是一份存下来的凭据。
+
 ### 独立源预览
 
 Files 面板内的 HTML 渲染视图（iframe）与“新页面打开”都走 `GET /files/preview-redirect?path=`：先鉴权，再签发一枚短时效 HMAC 令牌，然后 302 跳转到**另一个源**：
@@ -278,8 +400,7 @@ GET  /preview/<token>/<相对路径>              （不鉴权，令牌即凭证
 // POST /api/sessions/:sessionId/tasks —— 发起一个 Task
 interface TaskCreateRequest {
   input: TaskInputPart[];
-  // 本次 Task 的思考等级（逐轮参数，六档之一；非法值 400）；缺省 = 先回退到该 Session 固定的档位，再回退到 Agent 配置
-  thinkingLevel?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+  // 思考等级不是 Task 参数：它属于模型上下文——用 PATCH 钉在 Session 上，此后开启的每个上下文都以钉住的等级运行
 }
 type TaskInputPart =
   | { type: "text"; text: string }
@@ -308,7 +429,7 @@ Web 的 `/model` 模型切换没有专用接口：它按 `/agent` 交接的方�
 | 通道 | 路径 | 内容 |
 | --- | --- | --- |
 | Session 级 | GET /api/sessions/:sessionId/stream | 该 Session 的消息流与运行事件 |
-| 用户级 | GET /api/events | `hello` 握手与跨 Session 通知（session_state / schedule_fired / schedule_queued / session_created） |
+| 用户级 | GET /api/events | `hello` 握手与跨 Session 通知（session_state / session_background / schedule_fired / schedule_queued / session_created） |
 
 ### 传输格式
 
@@ -320,6 +441,7 @@ export type ServerEvent =
   | { type: "task_state"; state: "idle" | "running" | "compacting" }
   | { type: "session_title"; sessionId: string; title: string }
   | { type: "session_state"; sessionId: string; state: "idle" | "running" | "compacting"; lastActiveAt: string; hasTrace: boolean }
+  | { type: "session_background"; sessionId: string; processes: number; subagents: number }
   | { type: "resync_required" }
   | { type: "credentials_updated" }
   | { type: "hello" }
@@ -334,8 +456,9 @@ export type ServerEvent =
 | task_state | Session 运行状态翻转（idle / running / compacting） |
 | session_title | 首轮后模型生成的标题已持久化 |
 | session_state | `task_state` 在用户通道上的对应事件：同一次运行状态翻转，带上 `sessionId`，因此会话列表的每一行都能保持实时，而不只是客户端当前打开的那个会话。事件还携带重绘该行所需的行字段，无需重新拉取列表 —— 刚刚写入的 `lastActiveAt`，以及 `hasTrace`（状态为 running 或 compacting 时必为 true，因为正在运行的会话必然已经启动过 Task）。仅发往该 Project 拥有者与成员的用户通道 |
+| session_background | 某个 Session 的后台任务计数发生变化——命令超过 yield 窗口转入后台或以 `run_in_background` 启动、进程退出或被停止、后台子智能体开始一轮、结束一轮或被释放。携带此刻的 `SessionInfo.backgroundTasks`（`processes` = 仍在运行的后台命令会话数，`subagents` = 已转后台、正在跑一轮的子会话数），归零时同样推送，列表据此即可撤下标记而无需重新拉取；列表行与单条查询在计数为零时省略该字段。受众与 `session_state` 相同 |
 | resync_required | Last-Event-ID 已被缓冲区淘汰，客户端须重新拉取历史 |
-| credentials_updated | Project 模型凭据已变更（`PUT /models`）：缓存运行时已失效，客户端应清除鉴权失败的输入框禁用态 |
+| credentials_updated | Project 模型凭据已变更（`PUT /models`，或一次完成的授权新建 key 流程）：缓存运行时已失效，客户端应清除鉴权失败的输入框禁用态 |
 | hello | 用户通道连接握手 |
 | session_created | 新 Session 注册（如子 Agent 会话） |
 | schedule_fired | 定时任务已触发并发送 |

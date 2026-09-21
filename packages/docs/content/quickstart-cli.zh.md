@@ -34,7 +34,7 @@ penguin -v
 可以在 Web UI 的模型页完成，也可以用 CLI：
 
 ```bash
-penguin config model add --provider deepseek --model-id deepseek-v4-flash --api-key sk-... --set-default
+penguin config model add --provider deepseek --model-id deepseek-flash --api-key sk-... --set-default
 ```
 
 - 模型引用始终是 `(provider, model_id)` 二元组，因此 `--provider` 与 `--model-id` 均为必填——Provider 绝不由模型 id 推断。内置分组见[模型与 Provider](/models)。
@@ -46,7 +46,7 @@ penguin config model add --provider deepseek --model-id deepseek-v4-flash --api-
 penguin web
 ```
 
-服务运行在 http://127.0.0.1:7364 并自动打开浏览器（`--no-open` 跳过）。首次登录使用 `admin`，初始密码（形如 `penguin-1234`）在改掉之前每次启动服务端都会以边框提示打印，请立即修改密码。`penguin server` 启动同一进程的 headless 版本。
+服务运行在 http://127.0.0.1:7364 并自动打开浏览器（`--no-open` 跳过）。账号是 `admin`，此时它还没有密码：服务端会以边框提示打印一条首次登录链接，打开即以登录态进入，随后设置密码即可。在密码被设置之前该链接一直有效（上限 30 天，重启会打印新的），可以重复打开。`penguin server` 启动同一进程的 headless 版本。
 
 界面的完整说明见 [Web App 指南](/web-app)。
 
@@ -57,6 +57,8 @@ penguin run -m "创建 hello.txt，内容为 Hello, Penguin"
 ```
 
 Workspace 默认为当前目录，可用 `--workspace /path` 指定；目标目录必须已存在。
+
+`run`、`chat` 与其余会话命令都是服务端的瘦客户端：本机有服务器运行时直接附着，没有时静默拉起一个（连接本机无需登录——连接规则见 [CLI 参考](/cli)）。它们创建的一切同样出现在 Web App 里，也可以在终端用 `penguin ls` / `penguin logs` / `penguin input` 继续操作这些会话。
 
 ## 交互式对话
 
@@ -84,7 +86,7 @@ penguin chat
 
 脚本按平台下载 `penguin-{linux,darwin}-{x64,arm64}.tar.gz`——即标准安装包：包内封入程序负载（捆绑官方 Node.js 运行时）、负载的 SHA256 校验文件与同一个安装器。下载后先对照 Release 发布的 `.sha256` 校验外层，再校验包内封入的负载 checksum，然后才进入暂存安装。其他 POSIX 平台**不会自动回退**：脚本会退出并提示先安装 Node.js >= 24、再携带 `--universal` 重新执行，改用不含运行时的 `penguin-universal.tar.gz` 安装包（Windows 使用专属安装器，而不是 `--universal`）。
 
-稳定入口默认使用 `PENGUIN_DOWNLOAD_SOURCE=auto`：优先选择已完整上传并验证的 OSS 不可变版本目录；元数据或下载不可用时，回退到同一版本的 GitHub Release。也可以将该变量设为 `oss` 或 `github` 来强制指定来源。安装器只显示来源名称，不在常规输出中打印镜像的完整 URL。
+稳定入口默认使用 `PENGUIN_DOWNLOAD_SOURCE=auto`：先经已完整上传并验证的 OSS 不可变版本目录确定目标版本，元数据不可用时回退到同一版本的 GitHub Release。至于由哪个源提供安装包，则由实测决定，而非预设：安装器先对 GitHub 上的测速文件计时，达到 256 KB/s 即保持 GitHub；只有低于该值时才测量 OSS 镜像，且仅当镜像快出 1.5 倍以上才切换——仅快一点的镜像不值得其带宽成本，而较慢的 GitHub 下载仍可续传。设置 `PENGUIN_DOWNLOAD_SPEED_PROBE=0` 可跳过测速，设置 `PENGUIN_DOWNLOAD_SOURCE` 为 `oss` 或 `github` 可强制指定来源。安装器只显示来源名称，不在常规输出中打印镜像的完整 URL。
 
 `penguin.ooo` 稳定入口每次执行时都会解析当前稳定版本。从 GitHub 或 OSS 的版本化 Release 中直接下载的独立安装脚本会写入该 Release tag，并默认安装同一版本，确保安装器与安装包格式匹配；如需覆盖，可显式设置 `PENGUIN_VERSION`（POSIX 也可使用 `--version`）。Windows 上固定版本，在运行安装器前设置环境变量：
 
@@ -129,7 +131,7 @@ pnpm install && pnpm build
 | 安装目录 | 默认 `~/.penguin`，可用环境变量 `PENGUIN_INSTALL_DIR` 覆盖 |
 | 命令入口 | 创建符号链接 `~/.local/bin/penguin`（若 `~/.local/bin` 不在 PATH 上，脚本会给出提示） |
 | 版本选择 | 环境变量 `PENGUIN_VERSION=vX.Y.Z`，或脚本参数 `--version vX.Y.Z`；稳定入口默认安装最新 Release，版本化 Release 安装器默认安装自身 tag |
-| 下载来源 | `PENGUIN_DOWNLOAD_SOURCE=auto`（默认）、`oss` 或 `github`；自动模式优先 OSS，并按同一版本回退到 GitHub |
+| 下载来源 | `PENGUIN_DOWNLOAD_SOURCE=auto`（默认）、`oss` 或 `github`；自动模式对测速文件计时，除非 OSS 镜像明显更快，否则保持免费的 GitHub 下载，并按同一版本回退到另一个源（`PENGUIN_DOWNLOAD_SPEED_PROBE=0` 可跳过测速） |
 | 本地压缩包 | `PENGUIN_ARCHIVE=<file>` 或 `--archive <file>`；接受 Release 安装包（凭包内封入的负载 checksum 自校验），或旁边带 `<file>.sha256` 的负载 / 旧版程序压缩包（重命名的旧版文件可用平台标准名称的 `.sha256`） |
 | 完整性校验 | 始终进行：在线下载对照发布的 `.sha256` 校验，安装包负载对照包内封入的 checksum 校验 |
 | 升级 | 重新执行安装脚本即可，文件原子替换 |
@@ -164,7 +166,7 @@ pnpm install && pnpm build
 | `@prismshadow/penguin-cli` | 命令行工具，提供 `penguin` 命令 |
 | `@prismshadow/penguin-core` | SDK，程序化创建 Agent 与 Session |
 | `@prismshadow/penguin-server` | Web 服务，含 Web UI 静态资源 |
-| `@prismshadow/penguin-skills` | Skill 集合 |
+| `@penguinharness/*` | 内置插件，一插件一包（Skill 与会话钩子）；由 core 加载 |
 
 全部包以 Apache-2.0 协议发布。
 

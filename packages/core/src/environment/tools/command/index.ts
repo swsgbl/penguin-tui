@@ -2,9 +2,10 @@
  * Barrel for the long-running command session module.
  */
 export { CommandSessionManager } from "./session-manager.js";
-export { ManagedSession, resultForExit } from "./session.js";
+export { ManagedSession, isStopSignal, resultForExit } from "./session.js";
 export type { ProcessExit, SpawnOptions } from "./session.js";
 export { resolveShell, sessionShell } from "./shell.js";
+export { pathPrependPrefix, prependPathEnv } from "./path-prepend.js";
 export type { ShellInvocation, ResolveShellOptions } from "./shell.js";
 export {
   DEFAULT_EXEC_YIELD_MS,

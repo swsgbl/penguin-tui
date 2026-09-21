@@ -12,7 +12,7 @@ import {
 } from "../src/omnimessage/index.js";
 import type { OmniMessage } from "../src/omnimessage/index.js";
 import { BUILTIN_TOOL_FACTORIES } from "../src/environment/tools/registry.js";
-import type { ToolConfig, ToolDefinitionConfig } from "../src/interfaces.js";
+import type { ToolConfig, ToolDefinitionConfig } from "../src/interfaces/index.js";
 
 /** Tool config for exec_command (permission/maxOutputLength adjustable). */
 function execTool(overrides: Partial<ToolDefinitionConfig> = {}): ToolDefinitionConfig {
@@ -185,6 +185,66 @@ describe("Environment.executeTool — basic file write", () => {
   });
 });
 
+describe("Environment.executeTool — exec_command reads `command` as `cmd`", () => {
+  it("runs a call that carries the shell text as `command`", async () => {
+    const env = new Environment({ workspaceDir: tmp, toolConfig: makeToolConfig() });
+    const messages = await collect(
+      env.executeTool({
+        toolCall: toolCall({
+          name: "exec_command",
+          arguments: JSON.stringify({ command: "printf 'via-alias' > note.txt" }),
+          toolCallId: "call_alias",
+        }),
+      }),
+    );
+    const last = messages[messages.length - 1]!.payload as { type: string; stop_reason?: string };
+    expect(last.type).toBe("tool_call_output");
+    expect(last.stop_reason).toBe("completed");
+    expect(await readFileEventually(path.join(tmp, "note.txt"), "via-alias")).toBe("via-alias");
+    env.dispose();
+  });
+
+  it("runs `cmd` when both names are present", async () => {
+    const env = new Environment({ workspaceDir: tmp, toolConfig: makeToolConfig() });
+    const messages = await collect(
+      env.executeTool({
+        toolCall: toolCall({
+          name: "exec_command",
+          arguments: JSON.stringify({
+            cmd: "printf 'from-cmd' > note.txt",
+            command: "printf 'from-command' > note.txt",
+          }),
+          toolCallId: "call_both",
+        }),
+      }),
+    );
+    const last = messages[messages.length - 1]!.payload as { stop_reason?: string };
+    expect(last.stop_reason).toBe("completed");
+    expect(await readFileEventually(path.join(tmp, "note.txt"), "from-cmd")).toBe("from-cmd");
+    env.dispose();
+  });
+
+  it("explains a `command` of the wrong type as `cmd` received under its alias", async () => {
+    const env = new Environment({ workspaceDir: tmp, toolConfig: makeToolConfig() });
+    const messages = await collect(
+      env.executeTool({
+        toolCall: toolCall({
+          name: "exec_command",
+          arguments: JSON.stringify({ command: 42 }),
+          toolCallId: "call_alias_type",
+        }),
+      }),
+    );
+    const last = messages[messages.length - 1]!.payload as { output: string; stop_reason?: string };
+    expect(last.stop_reason).toBe("fatal");
+    expect(last.output).toContain(
+      'argument "cmd" (received as "command") must be a string, but a number was received.',
+    );
+    expect(last.output).not.toContain("Not a parameter");
+    env.dispose();
+  });
+});
+
 describe("Environment.executeTool — vault env injection", () => {
   it("injects vault entries into the command env; hardened entries are not overridable", async () => {
     const env = new Environment({
@@ -206,6 +266,72 @@ describe("Environment.executeTool — vault env injection", () => {
     // an interactive hang must not be overridable).
     expect(last.output).toContain("pager=cat");
     env.dispose();
+  });
+
+  it("reconfigure replaces the toolset and the vault as a whole; commands spawned afterwards see the new vault", async () => {
+    const env = new Environment({
+      workspaceDir: tmp,
+      toolConfig: makeToolConfig(),
+      vault: { PENGUIN_VAULT_TEST_KEY: "old-value" },
+    });
+    try {
+      expect((await env.listTools()).map((t) => t.name)).toEqual(["exec_command"]);
+
+      // A context without exec_command: the tool is neither listed nor executable.
+      env.reconfigure({ toolConfig: { customTools: [], mcpServers: [] }, vault: {} });
+      expect(await env.listTools()).toEqual([]);
+      expect(env.toolPermission("exec_command")).toBeUndefined();
+      const gone = await collect(
+        env.executeTool({
+          toolCall: toolCall({
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: "echo nope" }),
+            toolCallId: "call_gone",
+          }),
+        }),
+      );
+      expect((gone[gone.length - 1]!.payload as { output?: string }).output).toContain(
+        "Unknown tool: exec_command",
+      );
+
+      // Re-equipped with the tool and a new vault: a command spawned now carries the new
+      // values (and only those — the replaced entry is gone, not merged).
+      env.reconfigure({
+        toolConfig: makeToolConfig(),
+        vault: { PENGUIN_VAULT_TEST_KEY: "new-value", PENGUIN_VAULT_ADDED: "added" },
+      });
+      expect(env.toolPermission("exec_command")).toBe("rw");
+      const messages = await collect(
+        env.executeTool({
+          toolCall: toolCall({
+            name: "exec_command",
+            arguments: JSON.stringify({
+              cmd: 'echo "k=$PENGUIN_VAULT_TEST_KEY added=$PENGUIN_VAULT_ADDED"',
+            }),
+            toolCallId: "call_revault",
+          }),
+        }),
+      );
+      const last = messages[messages.length - 1]!.payload as { output?: string };
+      expect(last.output).toContain("k=new-value added=added");
+
+      // An empty vault clears it (the vault is replaced as a whole, never merged).
+      env.reconfigure({ toolConfig: makeToolConfig(), vault: {} });
+      const cleared = await collect(
+        env.executeTool({
+          toolCall: toolCall({
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: 'echo "k=[$PENGUIN_VAULT_TEST_KEY]"' }),
+            toolCallId: "call_cleared",
+          }),
+        }),
+      );
+      expect((cleared[cleared.length - 1]!.payload as { output?: string }).output).toContain(
+        "k=[]",
+      );
+    } finally {
+      env.dispose();
+    }
   });
 
   it("leaves the command env untouched when no vault is configured", async () => {
@@ -257,7 +383,7 @@ describe("Environment.executeTool — edit file", () => {
 });
 
 describe("Environment.executeTool — maxOutputLength truncation", () => {
-  it("keeps standalone Environment's legacy truncation behavior without archive config", async () => {
+  it("keeps standalone Environment truncation-only (head and tail windows, no archive) without scratchpad config", async () => {
     const env = new Environment({
       workspaceDir: tmp,
       toolConfig: makeToolConfig(execTool({ maxOutputLength: 5 })),
@@ -272,11 +398,12 @@ describe("Environment.executeTool — maxOutputLength truncation", () => {
       }),
     );
     const output = (messages[messages.length - 1]!.payload as { output: string }).output;
-    expect(output).toContain("[output truncated: exceeded 5 chars]");
+    // Budget 5 splits into a 2-char head and a 3-char tail around the counting marker.
+    expect(output).toBe("ab\n[output truncated: kept first 2 and last 3 of 26 chars]\nxyz");
     expect(output).not.toContain("[output archived:");
   });
 
-  it("truncates front-to-back, archives the received output, and keeps stream == complete", async () => {
+  it("keeps head and tail windows, archives the received output, and keeps stream == complete", async () => {
     const maxOutputLength = 50;
     const env = new Environment({
       workspaceDir: tmp,
@@ -297,15 +424,20 @@ describe("Environment.executeTool — maxOutputLength truncation", () => {
     const last = messages[messages.length - 1]!;
     expect((last.payload as { type?: string }).type).toBe("tool_call_output");
     const output = (last.payload as { output: string }).output;
-    // Truncates front-to-back: the head is kept, and the truncation marker is appended at the
-    // tail (the marker does not count toward the limit).
+    // The budget splits into head and tail windows around a marker carrying kept and total
+    // counts (the marker and notes do not count toward the limit).
     expect(output.startsWith("1\n2\n3\n")).toBe(true);
-    const marker = `[output truncated: exceeded ${maxOutputLength} chars]`;
-    expect(output).toContain(marker);
-    expect(output.indexOf(marker)).toBe(maxOutputLength + 1);
+    const marker = output.match(/\[output truncated: kept first 25 and last 25 of (\d+) chars\]/);
+    expect(marker).not.toBeNull();
+    expect(output.indexOf(marker![0])).toBe(26); // right after the 25-char head + newline
+    // The tail window surfaces the end of the run without reading the archive.
+    expect(output).toContain("100000");
     const savedPath = recoveryPath(output);
     expect(savedPath).toBeDefined();
-    expect(await readFile(savedPath!, "utf8")).toMatch(/100000\r?\n$/);
+    const archived = await readFile(savedPath!, "utf8");
+    expect(archived).toMatch(/100000\r?\n$/);
+    // The marker's total equals the full text the archive preserved (ASCII: chars == bytes).
+    expect(Number(marker![1])).toBe(archived.length);
     // Even when truncated, concatenating the streamed deltas == the complete content (the
     // excess part is never forwarded).
     const streamed = messages
@@ -383,7 +515,12 @@ describe("Environment.executeTool — maxOutputLength truncation", () => {
       stop_reason?: string;
     };
     expect(complete.stop_reason).toBe("completed");
-    expect(complete.output.startsWith(expected.slice(0, maxOutputLength))).toBe(true);
+    expect(complete.output.startsWith(expected.slice(0, 25))).toBe(true);
+    expect(complete.output).toContain(
+      `[output truncated: kept first 25 and last 25 of ${expected.length} chars]`,
+    );
+    // The visible tail window carries the end of the output.
+    expect(complete.output).toContain("\nEND\n");
     const savedPath = recoveryPath(complete.output);
     expect(savedPath).toBeDefined();
     if (process.platform === "win32") {
@@ -597,6 +734,8 @@ describe("Environment.executeTool — maxOutputLength truncation", () => {
       );
       const complete = messages[messages.length - 1]!.payload as { output: string };
       expect(complete.output).toContain("head and tail kept");
+      // The visible tail window ends with the intact trailing surrogate pair.
+      expect(complete.output).toContain("-END-🐧");
       const savedPath = recoveryPath(complete.output);
       expect(savedPath).toBeDefined();
       const archived = await readFile(savedPath!, "utf8");
@@ -647,7 +786,12 @@ describe("Environment.executeTool — maxOutputLength truncation", () => {
       const savedPath = recoveryPath(complete.output);
       expect(savedPath).toBeDefined();
       expect(await readFile(savedPath!, "utf8")).toBe(source);
-      expect(complete.output.startsWith(source.slice(0, 20))).toBe(true);
+      // The full-message basis gets the same head/tail windows as the streamed path.
+      expect(complete.output.startsWith(source.slice(0, 10))).toBe(true);
+      expect(complete.output).toContain(
+        `[output truncated: kept first 10 and last 10 of ${source.length} chars]`,
+      );
+      expect(complete.output).toContain("-END");
       expect(complete.stop_reason).toBe("completed");
       const streamed = messages
         .filter(
@@ -660,6 +804,117 @@ describe("Environment.executeTool — maxOutputLength truncation", () => {
       expect(streamed).toBe(complete.output);
       env.dispose();
       expect(await readFile(savedPath!, "utf8")).toBe(source);
+    } finally {
+      delete BUILTIN_TOOL_FACTORIES[NAME];
+    }
+  });
+
+  it("flushes withheld text verbatim when the total stays within budget", async () => {
+    const NAME = "__band_tool__";
+    BUILTIN_TOOL_FACTORIES[NAME] = (definition) => ({
+      name: NAME,
+      definition,
+      async *execute(_args, ctx) {
+        for (const piece of ["alpha-", "beta-", "gamma"]) {
+          yield partialToolCallOutput({
+            eventType: "delta",
+            output: piece,
+            toolCallId: ctx.toolCallId,
+          });
+        }
+      },
+    });
+    try {
+      const sessionScratchpadDir = path.join(tmp, "scratch");
+      const env = new Environment({
+        workspaceDir: tmp,
+        toolConfig: {
+          customTools: [{ name: NAME, description: "band", permission: "r", maxOutputLength: 20 }],
+          mcpServers: [],
+        },
+        sessionScratchpadDir,
+      });
+      const messages = await collect(
+        env.executeTool({
+          toolCall: toolCall({ name: NAME, arguments: "{}", toolCallId: "band" }),
+        }),
+      );
+      const complete = messages[messages.length - 1]!.payload as {
+        output: string;
+        stop_reason?: string;
+      };
+      // 16 chars: past the 10-char head window but within the 20-char budget. The part past the
+      // head arrives as a finalization flush — complete result, no marker, no archive.
+      expect(complete.output).toBe("alpha-beta-gamma");
+      expect(complete.stop_reason).toBe("completed");
+      await expect(
+        access(path.join(sessionScratchpadDir, "truncated-tool-output")),
+      ).rejects.toThrow();
+      const streamed = messages
+        .filter(
+          (m) =>
+            (m.payload as { type?: string }).type === "partial_tool_call_output" &&
+            (m.payload as { event_type?: string }).event_type === "delta",
+        )
+        .map((m) => (m.payload as { output?: string }).output ?? "")
+        .join("");
+      expect(streamed).toBe(complete.output);
+    } finally {
+      delete BUILTIN_TOOL_FACTORIES[NAME];
+    }
+  });
+
+  it("keeps surrogate pairs whole at both window cuts", async () => {
+    const NAME = "__surrogate_cut_tool__";
+    // Budget 8 → 4-char head, 4-char tail. The first delta ends exactly at the head window with
+    // a high surrogate; its low half arrives in the next delta together with the overflow.
+    const deltas = ["abc\ud83d", `\udc27${"x".repeat(20)}`];
+    BUILTIN_TOOL_FACTORIES[NAME] = (definition) => ({
+      name: NAME,
+      definition,
+      async *execute(_args, ctx) {
+        for (const piece of deltas) {
+          yield partialToolCallOutput({
+            eventType: "delta",
+            output: piece,
+            toolCallId: ctx.toolCallId,
+          });
+        }
+      },
+    });
+    try {
+      const env = new Environment({
+        workspaceDir: tmp,
+        toolConfig: {
+          customTools: [
+            { name: NAME, description: "surrogate", permission: "r", maxOutputLength: 8 },
+          ],
+          mcpServers: [],
+        },
+        sessionScratchpadDir: path.join(tmp, "scratch"),
+      });
+      const messages = await collect(
+        env.executeTool({
+          toolCall: toolCall({ name: NAME, arguments: "{}", toolCallId: "surrogate" }),
+        }),
+      );
+      const complete = messages[messages.length - 1]!.payload as { output: string };
+      // The pairable high surrogate is withheld instead of closing the head, so the visible
+      // result carries no half characters; the dropped pair stays intact in the archive.
+      expect(complete.output).toContain("[output truncated: kept first 3 and last 4 of 25 chars]");
+      expect(/[\ud800-\udfff]/.test(complete.output)).toBe(false);
+      const savedPath = recoveryPath(complete.output);
+      expect(savedPath).toBeDefined();
+      expect(await readFile(savedPath!, "utf8")).toBe("abc🐧" + "x".repeat(20));
+      const streamed = messages
+        .filter(
+          (m) =>
+            (m.payload as { type?: string }).type === "partial_tool_call_output" &&
+            (m.payload as { event_type?: string }).event_type === "delta",
+        )
+        .map((m) => (m.payload as { output?: string }).output ?? "")
+        .join("");
+      expect(streamed).toBe(complete.output);
     } finally {
       delete BUILTIN_TOOL_FACTORIES[NAME];
     }
@@ -685,7 +940,7 @@ describe("Environment.executeTool — relaxed tool contract", () => {
           output: "result",
           toolCallId: ctx.toolCallId,
         });
-        return { stopReason: "failed" as const };
+        return { stopReason: "fatal" as const };
       },
     });
     try {
@@ -710,7 +965,7 @@ describe("Environment.executeTool — relaxed tool contract", () => {
       };
       expect(complete.type).toBe("tool_call_output");
       expect(complete.output).toBe("partial result");
-      expect(complete.stop_reason).toBe("failed"); // Finish reason reported via the return value
+      expect(complete.stop_reason).toBe("fatal"); // Finish reason reported via the return value
       expect((out[out.length - 2]!.payload as { event_type?: string }).event_type).toBe("stop");
     } finally {
       delete BUILTIN_TOOL_FACTORIES[NAME];
@@ -784,7 +1039,7 @@ describe("Environment.executeTool — relaxed tool contract", () => {
           output: "broken",
           toolCallId: ctx.toolCallId,
         });
-        return { stopReason: "failed" as const, images: ["data:image/png;base64,AAAA"] };
+        return { stopReason: "fatal" as const, images: ["data:image/png;base64,AAAA"] };
       },
     });
     try {
@@ -803,7 +1058,7 @@ describe("Environment.executeTool — relaxed tool contract", () => {
       const complete = out[out.length - 1]!.payload as { stop_reason?: string; images?: string[] };
       // Only a normal completion carries images: a failed finish drops them (neither the
       // stream nor the complete message carries them), keeping the finish handling simple.
-      expect(complete.stop_reason).toBe("failed");
+      expect(complete.stop_reason).toBe("fatal");
       expect(complete.images).toBeUndefined();
       for (const m of out) {
         const p = m.payload as { type?: string };
@@ -901,7 +1156,7 @@ describe("Environment.executeTool — timeoutMs (PRN-013)", () => {
       stop_reason?: string;
     };
     expect(last.type).toBe("tool_call_output");
-    expect(last.stop_reason).toBe("failed");
+    expect(last.stop_reason).toBe("fatal");
     // Kept-prior-output is asserted only where the shell can win the race: a Git-Bash login
     // shell on Windows needs several hundred ms to start, so nothing is printed before a
     // sub-250ms timeout there — the timeout mechanics above are still fully exercised.
@@ -951,6 +1206,32 @@ describe("Environment.executeTool — timeoutMs (PRN-013)", () => {
   });
 });
 
+describe("Environment — stored entries for tools removed since (read_image / describe_image)", () => {
+  it("skips them at assembly: not listed to the model, and a call by the old name gets the unknown-tool reply", async () => {
+    const stale: ToolDefinitionConfig[] = [
+      { name: "read_image", description: "old", forModel: "vision", permission: "r" },
+      { name: "describe_image", description: "old", forModel: "text-only", permission: "r" },
+    ];
+    const env = new Environment({
+      workspaceDir: tmp,
+      toolConfig: { customTools: [execTool(), ...stale], mcpServers: [] },
+    });
+    expect((await env.listTools()).map((t) => t.name)).toEqual(["exec_command"]);
+    const messages = await collect(
+      env.executeTool({
+        toolCall: toolCall({
+          name: "read_image",
+          arguments: '{"source":"a.png"}',
+          toolCallId: "call_stale",
+        }),
+      }),
+    );
+    const last = messages[messages.length - 1]!.payload as { output: string; stop_reason?: string };
+    expect(last.stop_reason).toBe("fatal");
+    expect(last.output).toContain("Unknown tool: read_image");
+  });
+});
+
 describe("Environment.executeTool — robustness", () => {
   it("returns an explanatory output for an unknown tool name without throwing", async () => {
     const env = new Environment({
@@ -988,7 +1269,7 @@ describe("Environment.executeTool — robustness", () => {
     expect(payload.type).toBe("tool_call_output");
     expect(payload.output).toContain("Unknown tool: not_a_real_tool"); // Complete content matches
     expect(payload.tool_call_id).toBe("call_unknown");
-    expect(payload.stop_reason).toBe("failed");
+    expect(payload.stop_reason).toBe("fatal");
   });
 
   /** Runs one tool call and returns the payload of the last complete tool_call_output. */
@@ -1015,14 +1296,14 @@ describe("Environment.executeTool — robustness", () => {
       const payload = await runTool(args, `call_badjson_${i}`);
       expect(payload.type).toBe("tool_call_output");
       expect(payload.output, args).toContain("not valid JSON");
-      expect(payload.stop_reason).toBe("failed");
+      expect(payload.stop_reason).toBe("fatal");
     }
   });
 
   it("tells the model the arguments were empty", async () => {
     const payload = await runTool("", "call_emptyargs");
     expect(payload.output).toContain("arguments field is empty");
-    expect(payload.stop_reason).toBe("failed");
+    expect(payload.stop_reason).toBe("fatal");
   });
 
   it("never returns an empty tool output", async () => {
@@ -1053,7 +1334,14 @@ describe("Environment.executeTool — robustness", () => {
     const last = messages[messages.length - 1]!;
     const payload = last.payload as { type: string; output: string };
     expect(payload.type).toBe("tool_call_output");
-    expect(payload.output).toContain("Missing required argument");
+    // The whole output is a correction guide: the fault, the names received, the schema's
+    // parameters, and the shape of a correct call (see tool-arguments.test.ts for the format).
+    expect(payload.output).toContain(
+      'exec_command was not run: required argument "cmd" is missing.',
+    );
+    expect(payload.output).toContain("Arguments received: workdir.");
+    expect(payload.output).toContain("- cmd (string, required");
+    expect(payload.output).toContain('Call exec_command again with "cmd" provided');
   });
 
   it("reports a non-zero exit code in the final output", async () => {
@@ -1078,7 +1366,7 @@ describe("Environment.executeTool — robustness", () => {
       stop_reason?: string;
     };
     expect(payload.output).toContain("[exit code: 3]");
-    expect(payload.stop_reason).toBe("failed");
+    expect(payload.stop_reason).toBe("fatal");
     // The exit-code marker is also produced via streaming (renderable by the frontend); the
     // streamed deltas concatenated == the complete content (short output here, no truncation).
     const streamed = messages
@@ -1190,9 +1478,9 @@ describe("Environment structure invariant on tool throw (PRN-012)", () => {
       const noteDelta = out[2]!.payload as { output?: string };
       expect(noteDelta.output).toContain("kaboom"); // The error marker is produced via a streamed delta
       const stop = out[3]!.payload as { stop_reason?: string };
-      expect(stop.stop_reason).toBe("failed");
+      expect(stop.stop_reason).toBe("fatal");
       const complete = out[4]!.payload as { stop_reason?: string; output?: string };
-      expect(complete.stop_reason).toBe("failed");
+      expect(complete.stop_reason).toBe("fatal");
       expect(complete.output).toContain("kaboom");
       expect(complete.output).toContain("working"); // Keeps the partial content already streamed.
       // Concatenating the streamed deltas == the complete content (relevant for frontend rendering).

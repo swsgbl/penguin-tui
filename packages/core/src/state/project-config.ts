@@ -27,7 +27,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
-import type { CommandPolicyConfig, CommandPolicyRule, ThinkingLevelName } from "../interfaces.js";
+import type {
+  CommandPolicyConfig,
+  CommandPolicyRule,
+  ThinkingLevelName,
+} from "../interfaces/index.js";
+import { atomicWriteFile } from "../internal/atomic-write.js";
 import { DEFAULT_COMMAND_POLICY_RULES } from "./command-policy-defaults.js";
 import { canonicalClientType, presetModelEntries } from "./model-catalog.js";
 import { projectConfigPath } from "./paths.js";
@@ -89,9 +94,9 @@ export interface ModelEntry {
   /**
    * Whether image input is supported (vision/multimodal); defaults to supported. For a model
    * tagged `false` (e.g. DeepSeek): images from conversation input are saved to the session
-   * scratchpad and handed over as a file path spliced into the text, and the image-reading tool
-   * switches to describe_image (a vision model reads on its behalf) — the image never directly
-   * enters that session's history.
+   * scratchpad and handed over as a file path spliced into the text, and read_file has the
+   * Project's vision model read an image on its behalf instead of returning it — the image
+   * never directly enters that session's history.
    */
   vision?: boolean;
   /**
@@ -168,7 +173,7 @@ export interface ProjectConfig {
   /** Paired reference to the default Model; must point to an entry in `models`. */
   default_model?: ModelRef;
   /**
-   * The vision model used by read_image to read on behalf of a session model (when a session
+   * The vision model used by read_file to read images on behalf of a session model (when a session
    * model with `vision=false` reads an image, it's handed to this model to describe and the tool
    * returns text); must point to an entry in `models` (a paired reference). Unconfigured by
    * default — models that don't support images won't be able to read images.
@@ -200,7 +205,16 @@ export interface ProjectConfig {
  */
 export function defaultProjectConfig(): ProjectConfig {
   return {
-    default_model: { provider: "deepseek", model_id: "deepseek-v4-flash" },
+    // DeepSeek V4.1 Flash, which the vendor serves under the bare name `deepseek-flash`: the
+    // current generation of the Flash series, at the same price and schedule as the V4 rows
+    // it replaces, and it reads images — so a new Project can take a pasted screenshot
+    // without anyone having to notice why it could not. Its catalog row pins the
+    // `deepseek-v4` client and the vendor endpoint (AgentHub 0.4.11 routes DeepSeek on that
+    // substring, which the bare id lacks), and presetModelEntries copies both into the new
+    // Project, so the default is routable as written. A Project's default is copied in at
+    // creation and owned by it from then on, so this reaches new Projects alone; an existing
+    // one keeps whatever it stored, and "sync presets" never touches the stored default.
+    default_model: { provider: "deepseek", model_id: "deepseek-flash" },
     // The factory command-policy rules are seeded like the model presets: copied into the
     // new project's config and owned by it from then on — later factory changes never
     // rewrite an existing file. Spread to keep the module-level constant frozen.
@@ -421,8 +435,8 @@ export function renderProjectConfigToml(data: Record<string, unknown>): string {
 /**
  * Saves the Project config: writes the full table to the single config file
  * `.project_config.toml`. The file contains secrets like api_key, so it's written to disk with
- * mode 0600 (a hidden file blocks `ls`, not reads; mode only takes effect on creation, so chmod
- * converges an existing file too).
+ * mode 0600 (a hidden file blocks `ls`, not reads); the atomic write applies that mode to every
+ * replacement, so an existing file converges to it as well.
  */
 export async function saveProjectConfig(
   root: string,
@@ -431,11 +445,10 @@ export async function saveProjectConfig(
 ): Promise<void> {
   const file = projectConfigPath(root, projectId);
   await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, renderProjectConfigToml({ ...cfg }), {
-    encoding: "utf8",
+  await atomicWriteFile(file, renderProjectConfigToml({ ...cfg }), {
     mode: 0o600,
+    followSymlinks: true,
   });
-  await fs.chmod(file, 0o600);
 }
 
 /**
@@ -579,7 +592,7 @@ export async function setDefaultModel(
 }
 
 /**
- * Sets the vision model used to read images on behalf of read_image, and saves. The target
+ * Sets the vision model used to read images on behalf of read_file, and saves. The target
  * reference must exist in `models` and not be tagged `vision=false` (a model that doesn't support
  * images can't read on someone's behalf); throws otherwise.
  */

@@ -1,26 +1,31 @@
 /**
  * Shared "what did the user actually write" extraction for a user_text item, mirroring
- * MessageItem's parse chain (handoff / model-switch → goal → scheduled → skills →
- * attachment lines) without any rendering. Input history and the conversation outline both
+ * MessageItem's parse chain (handoff / model-switch → scheduled → skills → attachment
+ * lines) without any rendering. Harness-injected inputs never reach this parse: both
+ * callers skip them on the item's `sender` stamp. Input history and the conversation outline both
  * need this reduction, and each re-implementing the chain would drift from the renderer the
  * moment a new protocol block is added — this module is the single non-rendering copy.
  */
 import {
+  parseBackgroundTaskDoneMessage,
   parseHandoffMessage,
   parseModelSwitchMessage,
   parseScheduledMessage,
 } from "./agent-handoff";
-import { parseGoalMessage } from "./goal-use";
 import { parseSkillsMessage } from "./skill-use";
 import { splitAttachments } from "../../lib/attachments";
 
 export interface UserMessageBody {
   /** What remains once protocol blocks and attachment lines are stripped: the text the user wrote (trimmed; may be empty for e.g. an image-only message). */
   body: string;
-  /** Set when the message is a [goal] round re-send; round 1 carries the user's own objective, later rounds are the loop's re-injection. */
-  goalRound?: number;
   /** True when the message was injected by a scheduled-task trigger rather than typed into the composer. */
   scheduled: boolean;
+  /**
+   * True when the message is a background completion notice ([background_task_done] block);
+   * `body` is then the harness-written report text after the block — a readable outline
+   * title for the notice's turn, but never something the user typed (input history skips it).
+   */
+  backgroundDone?: boolean;
 }
 
 /**
@@ -30,15 +35,18 @@ export interface UserMessageBody {
  */
 export function parseUserMessageBody(raw: string): UserMessageBody | null {
   if (parseHandoffMessage(raw) || parseModelSwitchMessage(raw)) return null;
-  const goal = parseGoalMessage(raw);
-  const afterGoal = goal ? goal.rest : raw;
-  const scheduled = parseScheduledMessage(afterGoal);
-  const afterScheduled = scheduled ? scheduled.rest : afterGoal;
+  // Same position as MessageItem's chain: a completion notice renders as a banner and
+  // carries no goal/scheduled/skills blocks — the report text is all there is.
+  const backgroundDone = parseBackgroundTaskDoneMessage(raw);
+  if (backgroundDone) {
+    return { body: backgroundDone.rest.trim(), scheduled: false, backgroundDone: true };
+  }
+  const scheduled = parseScheduledMessage(raw);
+  const afterScheduled = scheduled ? scheduled.rest : raw;
   const skills = parseSkillsMessage(afterScheduled);
   const { text } = splitAttachments(skills ? skills.rest : afterScheduled);
   return {
     body: text.trim(),
-    ...(goal ? { goalRound: goal.round } : {}),
     scheduled: scheduled !== null,
   };
 }

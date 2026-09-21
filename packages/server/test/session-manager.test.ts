@@ -39,6 +39,7 @@ import type {
   OmniMessage,
   TextPayload,
 } from "@prismshadow/penguin-core";
+import type { ServerEvent } from "../src/api/types.js";
 import { openDatabase } from "../src/db/database.js";
 import { HttpError } from "../src/http/errors.js";
 import { SessionsRepo } from "../src/db/repos/sessions.js";
@@ -275,30 +276,79 @@ describe("session-manager", () => {
     expect(recordedErrors.map((e) => e.code)).toContain("session_touch_failed");
   });
 
-  it("startTask forwards thinkingLevel into session.run options (per-turn, this Task only)", async () => {
+  it("startTask carries no thinking level: the manager assigns runtime state instead", async () => {
     sessions.updateApprovalMode("session-1", "allow-all");
-    const seen: (string | undefined)[] = [];
+    const runOpts: Record<string, unknown>[] = [];
     const fake: RuntimeSession = {
       sessionId: "session-1",
       toolPermission: () => "rw",
+      thinkingLevel: undefined,
       generateTitle: async () => ({ title: null, usage: null }),
       compactability: () => "ok" as const,
       steer: () => false,
       skipReconnectWait: () => false,
-      async *run(_input: OmniMessage[], opts: { thinkingLevel?: string }) {
-        seen.push(opts.thinkingLevel);
+      async *run(_input: OmniMessage[], opts: Record<string, unknown>) {
+        runOpts.push(opts);
         yield assistantText("ok");
       },
       async *compact(): AsyncGenerator<OmniMessage> {},
     };
     const manager = makeManager(loaderOf(fake));
-    await manager.startTask("session-1", [userText("a")], { thinkingLevel: "high" });
-    await waitFor(() => manager.statusOf("session-1") === "idle" && seen.length === 1);
-    // Omitted on the next Task, with nothing pinned on the Session row either: nothing is
-    // forwarded and core falls back to the Agent config.
-    await manager.startTask("session-1", [userText("b")]);
-    await waitFor(() => manager.statusOf("session-1") === "idle" && seen.length === 2);
-    expect(seen).toEqual(["high", undefined]);
+    await manager.startTask("session-1", [userText("a")]);
+    await waitFor(() => manager.statusOf("session-1") === "idle" && runOpts.length === 1);
+    expect("thinkingLevel" in runOpts[0]!).toBe(false);
+    // What the Web App's in-chat picker writes reaches the loaded runtime as a plain
+    // assignment (core applies it from the next request); a Session that is not loaded is a
+    // no-op — the loader assigns the row's level when it loads.
+    manager.setThinkingLevel("session-1", "xhigh");
+    manager.setThinkingLevel("session-nowhere", "low");
+    expect(fake.thinkingLevel).toBe("xhigh");
+  });
+
+  it("setThinkingLevel reaches a live child session through its parent's runtime", async () => {
+    sessions.updateApprovalMode("session-1", "allow-all");
+    const childPins: [string, string][] = [];
+    const fake: RuntimeSession = {
+      ...approvalFakeSession("session-1"),
+      setBackgroundSubagentThinkingLevel: (childSessionId, level) => {
+        if (childSessionId !== "child-1") return false;
+        childPins.push([childSessionId, level]);
+        return true;
+      },
+    };
+    const manager = makeManager(loaderOf(fake));
+    await manager.startTask("session-1", [userText("a")]);
+    await waitFor(() => manager.statusOf("session-1") === "idle");
+    // A child has an index row and a panel picker of its own but no entry: the PATCH lands
+    // on the child Session inside the parent runtime. An unknown id stays a no-op.
+    manager.setThinkingLevel("child-1", "high");
+    manager.setThinkingLevel("child-nowhere", "low");
+    expect(childPins).toEqual([["child-1", "high"]]);
+  });
+
+  it("a thinking-level PATCH racing the runtime load reaches the loaded runtime", async () => {
+    sessions.updateApprovalMode("session-1", "allow-all");
+    const fake: RuntimeSession = { ...approvalFakeSession("session-1"), thinkingLevel: undefined };
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    // The loader applies the row it was handed — a snapshot taken before the await.
+    const loader: SessionLoader = {
+      load: async (row) => {
+        await gate;
+        if (row.thinkingLevel) fake.thinkingLevel = row.thinkingLevel;
+        return fake;
+      },
+    };
+    const manager = makeManager(loader);
+    const started = manager.startTask("session-1", [userText("a")]);
+    // The PATCH route's two writes land while the load is in flight: the row updates, the
+    // runtime assignment finds no entry yet.
+    sessions.updateThinkingLevel("session-1", "xhigh");
+    manager.setThinkingLevel("session-1", "xhigh");
+    release();
+    await started;
+    await waitFor(() => manager.statusOf("session-1") === "idle");
+    expect(fake.thinkingLevel).toBe("xhigh");
   });
 
   it("a background notice arriving while idle auto-starts a task carrying the taken notices", async () => {
@@ -465,8 +515,7 @@ describe("session-manager", () => {
         agent_state: dir,
         workspace: dir,
       },
-      bootstrap: async () => ({ tools: await environment.listTools(), llm, mcp: [] }),
-      mcpServers: [],
+      bootstrap: async () => ({ llm }),
       environment,
       imagesDir: path.join(dir, "images"),
       modelHasVision: true,
@@ -502,36 +551,6 @@ describe("session-manager", () => {
     }
   });
 
-  it("a level pinned on the Session applies to later Tasks that carry none (a request's own level still wins)", async () => {
-    sessions.updateApprovalMode("session-1", "allow-all");
-    const seen: (string | undefined)[] = [];
-    const fake: RuntimeSession = {
-      sessionId: "session-1",
-      toolPermission: () => "rw",
-      generateTitle: async () => ({ title: null, usage: null }),
-      compactability: () => "ok" as const,
-      steer: () => false,
-      skipReconnectWait: () => false,
-      async *run(_input: OmniMessage[], opts: { thinkingLevel?: string }) {
-        seen.push(opts.thinkingLevel);
-        yield assistantText("ok");
-      },
-      async *compact(): AsyncGenerator<OmniMessage> {},
-    };
-    const manager = makeManager(loaderOf(fake));
-    // What the Web App's in-chat picker writes (PATCH /api/sessions/:id).
-    sessions.updateThinkingLevel("session-1", "xhigh");
-    await manager.startTask("session-1", [userText("a")]);
-    await waitFor(() => manager.statusOf("session-1") === "idle" && seen.length === 1);
-    await manager.startTask("session-1", [userText("b")], { thinkingLevel: "low" });
-    await waitFor(() => manager.statusOf("session-1") === "idle" && seen.length === 2);
-    // Re-pinning applies from the next Task on.
-    sessions.updateThinkingLevel("session-1", "medium");
-    await manager.startTask("session-1", [userText("c")]);
-    await waitFor(() => manager.statusOf("session-1") === "idle" && seen.length === 3);
-    expect(seen).toEqual(["xhigh", "low", "medium"]);
-  });
-
   it("LLM / tool failures in the message stream are persisted via drive (source=llm / environment, with the current Session context)", async () => {
     sessions.updateApprovalMode("session-1", "allow-all");
     const captured: ErrorRecordArgs[] = [];
@@ -551,10 +570,15 @@ describe("session-manager", () => {
         yield toolCallOutput({
           output: "ls: /nope\n[tool error] exit code 2",
           toolCallId: "tc-1",
-          stopReason: "failed",
+          stopReason: "fatal",
         });
-        yield requestEnd("failed");
-        yield abortEvent("llm request error: 500 upstream");
+        // The ladder's terminal failure: no retry planned (no retry_in_ms), the run ends
+        // on this record — no abort event follows.
+        yield requestEnd("retryable", {
+          attempt: 6,
+          errorCode: "network",
+          errorMessage: "500 upstream",
+        });
       },
       async *compact(): AsyncGenerator<OmniMessage> {},
     };
@@ -563,12 +587,12 @@ describe("session-manager", () => {
     await waitFor(() => manager.statusOf("session-1") === "idle" && captured.length >= 2);
 
     expect(captured.map((a) => [a.source, a.code, a.kind])).toEqual([
-      ["environment", "tool_failed:write_file", "expected"], // error fed back to the model; the Agent adjusts on its own
-      ["llm", "llm_failed", "unexpected"], // the abort follows it: the retries did not recover it, so a human is needed
+      ["environment", "tool_fatal:write_file", "expected"], // error fed back to the model; the Agent adjusts on its own
+      ["llm", "llm_failed", "unexpected"], // nothing followed it: the retries did not recover it, so a human is needed
     ]);
     expect(captured[0]!.ctx).toEqual({ projectId: "p1", agentId: "a1", sessionId: "session-1" });
     expect(String(captured[0]!.err)).toContain("[tool error] exit code 2");
-    expect(String(captured[1]!.err)).toBe("llm request error: 500 upstream"); // the abort's real reason
+    expect(String(captured[1]!.err)).toBe("llm request failed after 5 retries: 500 upstream");
   });
 
   it("mutual exclusion: startTask again while running → 409 task_in_progress; compact → 409", async () => {
@@ -1051,6 +1075,21 @@ describe("session-manager", () => {
     expect((err as { code: string }).code).toBe("workspace_missing");
   });
 
+  it("shutdown disposes each Session's environment, so background commands die with the App", async () => {
+    // A hot swap that skipped this would orphan e.g. a dev server the conversation
+    // started: the OS process keeps running while the successor's freshly resumed
+    // Session starts with an empty process list — the stop control has gone blind.
+    const fake = approvalFakeSession("session-1");
+    let disposed = 0;
+    (fake as { dispose?: () => void }).dispose = () => {
+      disposed++;
+    };
+    const manager = makeManager(loaderOf(fake));
+    manager.adopt(ROW, fake);
+    await manager.shutdown();
+    expect(disposed).toBe(1);
+  });
+
   it("rejects new Tasks once shutdown is set (503 shutting_down)", async () => {
     const manager = makeManager(loaderOf(approvalFakeSession("session-1")));
     await manager.shutdown();
@@ -1114,6 +1153,48 @@ describe("session-manager", () => {
     await manager.startTask("session-1", [userText("c")]);
     await waitFor(() => manager.statusOf("session-1") === "idle");
     expect(loads).toBe(1);
+  });
+
+  it("invalidateAgentRuntimes: the discarded runtime's background-task count is published as cleared", async () => {
+    // The discard path drops the entry WITHOUT disposing it, so the replacement resumes with
+    // empty registries. The counts move without any core ping to carry them: without the
+    // publish below, a Session list that had drawn the background-task mark would sit on a
+    // count nothing can move again, while a plain list fetch already reports none.
+    const withProcess: RuntimeSession = {
+      ...approvalFakeSession("session-1"),
+      listBackgroundCommands: () => [
+        {
+          processId: "proc-11111111",
+          pid: 4242,
+          cmd: "pnpm dev",
+          cwd: "/tmp/w",
+          startedAt: Date.UTC(2026, 8, 2, 10, 0, 0),
+          running: true,
+        },
+      ],
+    };
+    const published: ServerEvent[] = [];
+    const manager = new SessionManager({
+      sessions,
+      channels,
+      sources,
+      loader: loaderOf(approvalFakeSession("session-1")),
+      recorder: { record: async () => undefined },
+      notifyProjectUsers: (_projectId, event) => published.push(event),
+      log: () => {},
+    });
+    sessions.updateApprovalMode("session-1", "allow-all");
+    manager.adopt(ROW, withProcess);
+    expect(manager.backgroundTasksOf("session-1")).toEqual({ processes: 1, subagents: 0 });
+
+    manager.invalidateAgentRuntimes("p1", "a1");
+    await manager.startTask("session-1", [userText("a")]);
+    await waitFor(() => manager.statusOf("session-1") === "idle");
+
+    expect(published.filter((e) => e.type === "session_background")).toEqual([
+      { type: "session_background", sessionId: "session-1", processes: 0, subagents: 0 },
+    ]);
+    expect(manager.backgroundTasksOf("session-1")).toBeUndefined();
   });
 
   it("invalidateAgentRuntimes mid-run: the in-flight Task keeps its runtime; the first Task after it finishes re-resumes", async () => {

@@ -17,9 +17,16 @@
  * such as \`<app_data_dir>\`, \`<agent_id>\`, \`<session_id>\` — these are **not substituted**;
  * the model fills in the actual values from the Environment section itself.
  */
-import { SUBAGENT_THINKING_LEVELS } from "../interfaces.js";
-import type { MCPServerConfig, ThinkingLevelName, ToolDefinitionConfig } from "../interfaces.js";
+import { SUBAGENT_THINKING_LEVELS } from "../interfaces/index.js";
+import type {
+  MCPServerConfig,
+  ThinkingLevelName,
+  ToolDefinitionConfig,
+} from "../interfaces/index.js";
 import type { CompactionMode } from "../omnimessage/types.js";
+// The seeded compaction threshold is declared beside the derivation that caps it, so the
+// default and the cap cannot drift apart.
+import { DEFAULT_MAX_CONTEXT_LENGTH } from "../llm/context-limits.js";
 import { KERNEL_VERSION } from "./kernel-history.js";
 
 /** Docs: /docs/configuration § "System prompt placeholders". */
@@ -95,21 +102,6 @@ export const SKILLS_PLACEHOLDER = "{{SKILLS}}";
 export const SCHEDULES_PLACEHOLDER = "{{SCHEDULES}}";
 /** Inside `schedules.prompt` only: the current schedule-file names, one `- name` per line (SCHEDULE_LIST_EMPTY_NOTE when none exist). */
 export const SCHEDULE_LIST_PLACEHOLDER = "{{SCHEDULE_LIST}}";
-
-/**
- * Seeded `compaction.max_context_length`: the context-token threshold newly created Agents
- * start with. Set high on purpose, because the model's own `context_window` is the backstop:
- * the effective threshold is the smaller of this value and the window minus
- * COMPACTION_HEADROOM, taken at use (see llm/context-limits.ts). A window with no room for
- * this value plus that headroom therefore decides the trigger point, so a small-window model
- * still compacts inside its window rather than never; on a roomier window — nearly every
- * built-in catalog entry — this value is what fires. A model entry with no usable
- * `context_window` falls back to the assumed window (128000), which is a different number
- * from this one and must not be conflated with it.
- *
- * Persisted per-agent in system_config.yaml — existing agents keep their stored value.
- */
-export const DEFAULT_MAX_CONTEXT_LENGTH = 256000;
 
 /**
  * Context compaction config (the `compaction` section of `system_config.yaml`).
@@ -192,6 +184,18 @@ export interface SchedulesConfig {
   enabled?: boolean;
   /** The `{{SCHEDULES}}` block: the file-based task-management guidance carrying the `{{SCHEDULE_LIST}}` roster injection point. Defaults to the built-in value. */
   prompt?: string;
+}
+
+/**
+ * Hook config (the `hooks` section of `system_config.yaml`). One Agent-level switch, toggled
+ * on the Web App's Hooks tab. No prompt: a hook package is scripts run at the loop's hook
+ * points, not text injected into the context. With it off the packages stay installed — listed
+ * and exportable — and a Session created from then on assembles no hooks at all.
+ * Docs: /docs/skills § "Hook packages".
+ */
+export interface HooksConfig {
+  /** Whether a new Session consults the installed hook packages; defaults to true. */
+  enabled?: boolean;
 }
 
 /** Stands in for an index placeholder when the `MEMORY.md` does not exist yet or is blank — the model is told the store is empty rather than being handed nothing. */
@@ -316,11 +320,30 @@ export const DEFAULT_SKILLS_PROMPT = LEGACY_SKILLS_SECTION;
 /**
  * Built-in default Schedules Prompt: what `{{SCHEDULES}}` expands to — teaches the model to
  * manage scheduled tasks as TOML files with its ordinary file tools (there is no dedicated
- * tool), in template-example form like DEFAULT_MEMORY_PROMPT: the directory as a literal
- * angle-bracket pattern resolvable from the Environment section, a fenced example, the field
- * rules schedule-file.ts enforces, the hygiene rules, then the current roster via
- * `{{SCHEDULE_LIST}}`. Stored per-Agent in `system_config.yaml` and editable on the Web App's
- * Schedules tab.
+ * tool), in template-example form like DEFAULT_MEMORY_PROMPT: the directory and the target
+ * Session as literal angle-bracket patterns resolvable from the Environment section, a fenced
+ * example, the field rules schedule-file.ts enforces, the hygiene rules, then the current
+ * roster via `{{SCHEDULE_LIST}}`. Stored per-Agent in `system_config.yaml` and editable on the
+ * Web App's Schedules tab.
+ *
+ * The target guidance is deliberate: `session_id` set to the Environment section's Session ID
+ * makes a task the user arranged in conversation report back into that same conversation
+ * rather than into a fresh Session nobody is watching. It is guidance only — schedule-file.ts
+ * still opens a new Session for a file carrying no `session_id`, so the format's own default
+ * is untouched. It does make the self-directed loop the ordinary shape, which is what the
+ * `end_at` / one-shot / small-work hygiene line pays for: a periodic task firing into its own
+ * Session grows that Session's context on every trigger and ends only when someone ends it.
+ * The `end_at` half of that line is conditional on purpose: an open-ended reminder bounded by
+ * an invented date stops on that date with no event and no error record, so the section asks
+ * for a bound only when the request has a horizon, and for the reply to say so otherwise.
+ *
+ * The section also spells out where this Session is the wrong target. A Session is not the
+ * durable identity of a conversation — switching model or agent opens a new one, and deleting
+ * the conversation stops a task bound to it (the next fire records a missing-session error and
+ * marks the task invalid) — so work meant to outlive the conversation belongs in the
+ * new-Session form. And a subagent renders this same section against its own short-lived
+ * Session, so it is told to omit the field (the `run_subagent` self-test the system prompt
+ * already uses).
  */
 export const DEFAULT_SCHEDULES_PROMPT = `# Scheduled Tasks
 Prompts delivered to this agent on a timer: TOML files you manage with the file tools, in \`<app_data_dir>/agents/<agent_id>/agent_state/schedule/\` (create the directory if it does not exist). One task per file; the file name minus \`.toml\` is the task's name (letters, digits, \`_\` and \`-\` only). The server re-reads the directory within about 30 seconds — creating, editing or deleting a file is all it takes, there is nothing to register.
@@ -330,9 +353,13 @@ prompt = "Check yesterday's build results and summarize the failures"
 enabled = true
 start_at = 2026-08-01T09:00:00Z
 period = "12h"
+end_at = 2026-09-01T09:00:00Z
+session_id = "<session_id>"
 \`\`\`
 
-Field rules: \`prompt\` (required) is the message sent when the task fires. \`enabled\` defaults to false — set it to true explicitly or the task never runs. \`start_at\` (required) is the first trigger time, an ISO 8601 instant. \`period\` is a fixed interval like \`30m\` / \`12h\` / \`7d\` (5 minutes minimum); omit it for a one-shot task. \`end_at\` (optional) must be later than start_at; a periodic task stops after it. Each trigger starts a new Session by default: \`workspace\` (optional) picks its working directory, and \`provider\` + \`model_id\` pick its model — always both or neither; omit both to use the Project's default model. Setting \`session_id\` instead sends the prompt into an existing Session, and cannot be combined with workspace / provider / model_id.
+Field rules: \`prompt\` (required) is the message sent when the task fires. \`enabled\` defaults to false — set it to true explicitly or the task never runs. \`start_at\` (required) is the first trigger time, an ISO 8601 instant. \`period\` is a fixed interval like \`30m\` / \`12h\` / \`7d\` (5 minutes minimum); omit it for a one-shot task. \`end_at\` (optional) must be later than start_at; a periodic task stops after it. \`session_id\` picks where the prompt is delivered, and by default it is this Session: write the id from the Environment section's Session ID line, so every trigger arrives in the conversation you are in now, with its context intact. If \`run_subagent\` is not in your tool list, you are the subagent: nobody is watching your Session, so omit \`session_id\` unless your caller gave you an id to target. Omit it when the user asks for a separate Session, or when the task is better off starting clean — a nightly report that should not inherit this conversation's history. Omit it as well for anything that has to outlive this conversation: this Session is not permanent — switching the model or the agent opens a new one, and deleting the conversation strands a task bound to it, which then stops firing. Each trigger then opens a new Session, in which \`workspace\` (optional) picks the working directory and \`provider\` + \`model_id\` pick the model — always both or neither; omit both to use the Project's default model. \`session_id\` cannot be combined with workspace / provider / model_id.
+
+A repeating task aimed at this Session grows its context on every trigger and nothing ends it on its own: give it an \`end_at\` when the request has a natural horizon; when the user wants it open-ended, leave \`end_at\` off and say in your reply that it will run until they remove it. Use a one-shot task for a one-time reminder, and keep the work each trigger asks for small.
 
 Check the current tasks below before creating one so you never duplicate an existing task; change a task by editing its file in place; delete the file when a task is obsolete.
 
@@ -382,6 +409,8 @@ export interface SystemConfig {
   skills?: SkillsConfig;
   /** Scheduled-tasks section injection (enabled by default; only reaches the prompt through `{{SCHEDULES}}`). */
   schedules?: SchedulesConfig;
+  /** Whether new Sessions run the installed hook packages (enabled by default; nothing prompt-side). */
+  hooks?: HooksConfig;
   tools?: {
     /** Built-in system tool configuration (per-entry fields incl. the `call_description` toggle live on ToolDefinitionConfig). */
     builtin?: ToolDefinitionConfig[];
@@ -425,6 +454,7 @@ Some messages carry system-synthesized \`[tag]...[/tag]\` blocks — not user te
 # File system
 - Angle-bracket names such as \`<app_data_dir>\` and \`<session_id>\` are placeholders — substitute the values from the Environment section.
 - You work inside the user's folder (\`CWD\`). For each file you create or update there, mention its workspace-relative path in backticks (e.g. \`src/app.py\`) so the user can open it.
+- Search from \`CWD\` down; walking the user's home or the whole filesystem is rarely worth its cost. When a path does not resolve, prefer narrowing — reason about the project's layout — over widening the search root.
 - The App Data Dir is PenguinHarness's data root — every agent's files and the project-level data, none of it supplied by the user, so never treat it as task input. \`CWD\` may itself be a temporary Workspace inside it: that one folder is the task's, the rest is not.
 - Your Agent State is \`<app_data_dir>/agents/<agent_id>/agent_state/\`; it holds \`skills/\`, and its \`AGENTS.md\` is already in your context. Another agent's is the same path under its id — reach it directly.
 - Keep intermediates in this Session's scratchpad, \`<app_data_dir>/agents/<agent_id>/scratchpad/<session_id>/\`, but always place final deliverables in the workspace (under \`CWD\`) — what stays in the scratchpad is not part of your output.
@@ -566,7 +596,10 @@ export const DEFAULT_COMPACTION_PROMPT =
 
 /**
  * Default built-in system tools: file reading/editing/writing first, then bash execution
- * and subagent spawning.
+ * and subagent spawning. No entry carries a `forModel` annotation: `read_file` serves vision
+ * and text-only models alike (it reads images too, deciding at runtime whether to return
+ * image content or a vision model's description), so the per-model-class filter stays a
+ * config feature for entries that need it.
  * Docs: /docs/tools § "Built-in tools".
  */
 function defaultBuiltinTools(): ToolDefinitionConfig[] {
@@ -574,30 +607,41 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
     {
       name: "read_file",
       description:
-        "Read a text file and return its content with line numbers (cat -n style) — the preferred " +
-        "way to inspect a file. Returns up to 2000 lines starting at the given offset; for longer " +
-        "files call again with offset to continue. Use the image tools for images and the shell " +
-        "tool for binary files.",
+        "Read a file — the preferred way to inspect one. A text file comes back with line numbers " +
+        "(cat -n style), up to 2000 lines starting at offset; for a longer file call again with " +
+        "offset to continue. An image (png/jpeg/gif/webp up to 5MB; file_path may also be an " +
+        "http(s) URL) is returned as image content for you to view, or — when the current model " +
+        "cannot view images — described in text by the project's vision model, which answers " +
+        "`prompt`. Other binary files are rejected: use the shell tool for those.",
       parameters: {
         type: "object",
         properties: {
           file_path: {
             type: "string",
-            description: "Path to the file to read; absolute, or relative to the workspace.",
+            description:
+              "Path to the file to read; absolute, or relative to the workspace. For an image, an http(s) URL is accepted too.",
           },
           offset: {
             type: "number",
-            description: "1-based line number to start reading from; defaults to 1.",
+            description:
+              "1-based line number to start reading from; defaults to 1. Ignored for images.",
           },
           limit: {
             type: "number",
-            description: "Max lines to read; defaults to 2000.",
+            description: "Max lines to read; defaults to 2000. Ignored for images.",
+          },
+          prompt: {
+            type: "string",
+            description:
+              "A question about an image (e.g. transcribe the text, describe the chart, locate a UI element), answered by the vision model when the current model cannot view images; defaults to a detailed description. Ignored for text files.",
           },
         },
         required: ["file_path"],
       },
       permission: "r",
-      timeoutMs: 30000,
+      // Wide enough for an image read through the vision model: one download or file read plus
+      // one one-shot vision request.
+      timeoutMs: 60000,
       // Wider than the other tools' cap: a 2000-line window of code rarely fits in 16k characters.
       maxOutputLength: 64000,
     },
@@ -691,7 +735,7 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
           run_in_background: {
             type: "boolean",
             description:
-              "Run the command in the background: return a process_id immediately without waiting. When it exits, its result arrives as an automatic user message — no polling needed. Use for long builds or work you want to continue past; interact via input_command, stop via kill_command. Defaults to false.",
+              "Run the command in the background: return a process_id immediately without waiting. When it exits, its result arrives as an automatic user message — no polling needed. Use for long builds or work you want to continue past; interact via input_command (kill: true terminates it). Defaults to false.",
           },
         },
         required: ["description", "cmd"],
@@ -704,7 +748,7 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
     {
       name: "input_command",
       description:
-        "Interact with a running command session started by exec_command: write to its stdin, send Ctrl-C, or poll for new output. Identify the session with its process_id.",
+        "Interact with a running command session started by exec_command: write to its stdin, send Ctrl-C, poll for new output, or terminate it with kill: true. Identify the session with its process_id.",
       parameters: {
         type: "object",
         properties: {
@@ -722,42 +766,23 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
             description:
               'Characters to write to the command\'s stdin. Send "\\u0003" alone to deliver Ctrl-C (SIGINT); mixing it with other characters is an error. Empty (the default) writes nothing and only polls for new output and exit status.',
           },
+          kill: {
+            type: "boolean",
+            description:
+              "Terminate the command session: kills the whole process group (SIGTERM, then SIGKILL), returns any output not yet delivered, and removes the session — an already-exited session is just removed with its recorded exit status. Defaults to false.",
+          },
           yield_time_ms: {
             type: "number",
             description:
-              "How long to wait for new output or exit before returning. Non-empty writes default to 250; empty polls default to 120000 so one poll waits out most builds (output still streams as it arrives, and the wait ends early on exit — pass a smaller value to peek at a long-lived process). Minimum 250, capped below the tool timeout.",
+              "How long to wait for new output or exit before returning. Non-empty writes default to 250; empty polls default to 110000 so one poll waits out most builds (output still streams as it arrives, and the wait ends early on exit — pass a smaller value to peek at a long-lived process). Minimum 250, capped below the tool timeout.",
           },
         },
         required: ["description", "process_id"],
       },
       permission: "rw",
       call_description: true,
-      // An empty poll can wait out a build/test run (the yield ceiling is derived from timeoutMs, clamped inside the tool).
-      timeoutMs: 130000,
-      maxOutputLength: 16000,
-    },
-    {
-      name: "kill_command",
-      description:
-        "Terminate a background command session started by exec_command: kills the whole process group (SIGTERM, then SIGKILL) and returns any output not yet delivered. Also removes an already-exited session. Identify the session with its process_id.",
-      parameters: {
-        type: "object",
-        properties: {
-          description: {
-            type: "string",
-            description:
-              "Required, and emit it first, before the other arguments: it is shown to the user while the call runs. One short sentence describing what this call is doing and why, written in the user's language.",
-          },
-          process_id: {
-            type: "string",
-            description: "The process_id returned by exec_command for the command session.",
-          },
-        },
-        required: ["description", "process_id"],
-      },
-      permission: "rw",
-      call_description: true,
-      timeoutMs: 30000,
+      // Same tier as exec_command; an empty poll's default wait (110000) sits under it (the yield ceiling is derived from timeoutMs, clamped inside the tool).
+      timeoutMs: 120000,
       maxOutputLength: 16000,
     },
     {
@@ -807,7 +832,7 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
           run_in_background: {
             type: "boolean",
             description:
-              "Start the subagent in the background: return a subagent_id immediately without waiting. When it finishes, its answer arrives as an automatic user message — no polling needed. Good for dispatching parallel subtasks; interact via input_subagent, stop via kill_subagent. Defaults to false.",
+              "Start the subagent in the background: return a subagent_id immediately without waiting. When it finishes, its answer arrives as an automatic user message — no polling needed. Good for dispatching parallel subtasks; message or steer it mid-run (and abort its current run) via input_subagent. Defaults to false.",
           },
         },
         required: ["description", "prompt"],
@@ -821,7 +846,7 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
     {
       name: "input_subagent",
       description:
-        "Interact with a background subagent started by run_subagent: poll for new output, or send a follow-up prompt once it is idle to continue the same subagent session. Identify the session with its subagent_id. Pending tool approvals of the subagent are surfaced while this tool is waiting.",
+        "Talk to a subagent started by run_subagent, exactly like a user talking to an agent: a prompt sent while it is RUNNING is delivered mid-run as a steering message (use it to correct course without waiting); sent while it is idle, the prompt continues the same session as a follow-up task. Set abort=true to stop the current run (the session survives; combine with a prompt to interrupt and redirect). The output is the subagent's most recent complete reply. A subagent session is never destroyed: a subagent_id whose session was released resumes automatically when you message it. Pending tool approvals of the subagent are surfaced while this tool is waiting.",
       parameters: {
         type: "object",
         properties: {
@@ -837,7 +862,12 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
           prompt: {
             type: "string",
             description:
-              "A follow-up task for the subagent, delivered as a new user message on the same session. Only accepted when the subagent is idle (its previous run finished). Empty (the default) sends nothing and only polls for new output and status.",
+              "A message for the subagent. While it is running, it is injected mid-run as a steering interjection the subagent absorbs at its next step (course corrections, extra context, an early stop request). While it is idle, it starts a follow-up task on the same session. Empty (the default) sends nothing and only polls for new output and status.",
+          },
+          abort: {
+            type: "boolean",
+            description:
+              "Abort the subagent's CURRENT run, like a user pressing stop: the run ends but the session stays available for steering and follow-up prompts. With a non-empty prompt, the aborted run settles first and the prompt then starts a fresh run — interrupt and redirect. Defaults to false; a no-op when the subagent is already idle.",
           },
           yield_time_ms: {
             type: "number",
@@ -851,88 +881,6 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
       call_description: true,
       // Same generous timeout tier as run_subagent: an empty poll can wait a long time for the subagent to wrap up.
       timeoutMs: 600000,
-      maxOutputLength: 16000,
-    },
-    {
-      name: "kill_subagent",
-      description:
-        "Terminate a background subagent started by run_subagent: aborts its run (denying its pending approvals), returns any answer text not yet delivered, and removes the session. Also removes an idle background subagent, freeing its slot. Identify the session with its subagent_id.",
-      parameters: {
-        type: "object",
-        properties: {
-          description: {
-            type: "string",
-            description:
-              "Required, and emit it first, before the other arguments: it is shown to the user while the call runs. One short sentence describing what this call is doing and why, written in the user's language.",
-          },
-          subagent_id: {
-            type: "string",
-            description: "The subagent_id returned by run_subagent for the background subagent.",
-          },
-        },
-        required: ["description", "subagent_id"],
-      },
-      permission: "rw",
-      call_description: true,
-      timeoutMs: 30000,
-      maxOutputLength: 16000,
-    },
-    // The image-reading tools are mutually exclusive based on the session model's type
-    // (marked via each entry's forModel, filtered at assembly time): read_image is designed
-    // for vision models (the image is fed back as image content); describe_image is designed
-    // for text-only models (the image plus the prompt are sent to the Project's configured
-    // vision model, vision_model, whose text answer becomes the tool output).
-    {
-      name: "read_image",
-      forModel: "vision",
-      description:
-        "Read an image and return it as image content for you to view. Accepts an http(s) URL " +
-        "or a local file path (relative paths resolve against the workspace). " +
-        "Supports png/jpeg/gif/webp up to 5MB.",
-      parameters: {
-        type: "object",
-        properties: {
-          source: {
-            type: "string",
-            description:
-              "Image to read: an http(s) URL, or a local file path (absolute, or relative to the workspace).",
-          },
-        },
-        required: ["source"],
-      },
-      permission: "r",
-      timeoutMs: 60000,
-      maxOutputLength: 16000,
-    },
-    {
-      name: "describe_image",
-      forModel: "text-only",
-      description:
-        "Describe an image and return a TEXT description of it. The current model does not accept " +
-        "images directly, so the image is analyzed by the project's configured vision model and " +
-        "you get its text answer back. Use `prompt` to ask exactly what you need to know about " +
-        "the image (e.g. transcribe text, describe a chart, locate a UI element). Accepts an " +
-        "http(s) URL or a local file path (relative paths resolve against the workspace). " +
-        "Supports png/jpeg/gif/webp up to 5MB.",
-      parameters: {
-        type: "object",
-        properties: {
-          source: {
-            type: "string",
-            description:
-              "Image to read: an http(s) URL, or a local file path (absolute, or relative to the workspace).",
-          },
-          prompt: {
-            type: "string",
-            description:
-              "What to ask about the image; the vision model answers this. Defaults to a detailed description.",
-          },
-        },
-        required: ["source"],
-      },
-      permission: "r",
-      // Includes one vision-model request, so the timeout is slightly wider than plain image reading.
-      timeoutMs: 90000,
       maxOutputLength: 16000,
     },
   ];
@@ -959,7 +907,13 @@ export function defaultSystemConfig(): SystemConfig {
     model: {
       max_tokens: 32000,
       thinking_level: "medium",
-      timeoutMs: 120000,
+      // Idle budget between two upstream events, not a cap on how long a response may take
+      // (see GenerativeModelConfig.requestTimeoutMs). It has to cover the wait for the FIRST
+      // event, which is where a model that keeps its reasoning off the wire spends its whole
+      // thinking phase: requests ask for thought summaries so most models stream something,
+      // but the ones that accept the flag and return nothing still go silent, and 120s used
+      // to cut them off mid-thought.
+      timeoutMs: 300000,
     },
     compaction: {
       max_context_length: DEFAULT_MAX_CONTEXT_LENGTH,

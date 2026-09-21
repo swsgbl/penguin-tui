@@ -16,9 +16,9 @@
 #   one version per tag, multiple versions coexist. Releases up to v0.1.5 shipped raw program
 #   archives under the same names plus *-offline wrappers; the installers keep accepting that
 #   legacy layout for pinned versions.
-# - publish-npm: publish the whole chain (@prismshadow/penguin-skills -> @prismshadow/penguin-core
+# - publish-npm: publish the whole chain (the @penguinharness/* plugin packages -> @prismshadow/penguin-core
 #   -> @prismshadow/penguin-server -> @prismshadow/penguin-cli) to npm at the tag version.
-#   skills/core serve the penguin-sdk Skill's `npm install`; server ships the built web assets inside
+#   core serves the penguin-sdk Skill's `npm install`; server ships the built web assets inside
 #   the package (web-dist/, its default web dir falls back to it), so `npm install -g
 #   @prismshadow/penguin-cli` alone yields a working `penguin` incl. the Web UI (needs Node >= 24).
 #   The publish flow mirrors AgentHub's publish.yml: OIDC trusted publishing (environment: npm +
@@ -38,6 +38,10 @@
 #   to immutable releases/<tag>/ keys in Alibaba Cloud OSS through GitHub OIDC. The GitHub Environment
 #   `oss-production` supplies the provider/role ARNs and OSS settings. latest.json is uploaded last and only
 #   when the tag is still GitHub's current latest Release. Manual retries also work after a Release exists.
+# - docker: build and push the official image (Docker Hub hiyouga/penguinharness, linux/amd64 +
+#   linux/arm64) from the tag's own source, independently of npm. The build/publish steps live in
+#   docker.yml, which the same PR-time smoke job exercises and which also publishes `latest` from
+#   every push to main; this workflow only decides when the release tags are published.
 name: Release
 
 on:
@@ -144,7 +148,7 @@ jobs:
           if [ -f package.json ]; then
             PKG_V="$(node -p 'require("./package.json").version')"
             if [ "$PKG_V" != "$V" ]; then
-              MSG="tag $TAG does not match the repo version $PKG_V; bump root + packages/*/package.json and core VERSION during release prep, then re-tag (see CONTRIBUTING.md)."
+              MSG="tag $TAG does not match the repo version $PKG_V; bump root + packages/*/package.json + plugins/*/package.json and core VERSION during release prep, then re-tag (see .github/CONTRIBUTING.md)."
               if [ "${EVENT_NAME:-}" = "push" ]; then
                 echo "error: $MSG" >&2
                 exit 1
@@ -179,6 +183,19 @@ jobs:
           # BRE: the unescaped | in these patterns is literal (grep/sed default to POSIX BRE, where | is not alternation).
           grep -q 'export const BUILD_DATE: string | null = ' packages/core/src/index.ts
           sed -i "s/export const BUILD_DATE: string | null = [^;]*/export const BUILD_DATE: string | null = \"$D\"/" packages/core/src/index.ts
+          # The commit is what separates two builds of the same version, which BUILD_DATE cannot:
+          # a release and a same-day rebuild share a date. GITHUB_SHA is the checked-out tag's sha
+          # and needs no git, which matters because the checkout is shallow and carries no tags.
+          # Absence is tolerated rather than guarded, on both arms: tags predating this constant
+          # must stay rebuildable, and a replay outside Actions has no GITHUB_SHA to stamp.
+          if ! grep -q 'export const BUILD_COMMIT: string | null = ' packages/core/src/index.ts; then
+            echo "Legacy tag without a BUILD_COMMIT constant; leaving the commit unstamped."
+          elif [ -z "${GITHUB_SHA:-}" ]; then
+            echo "GITHUB_SHA is unset; leaving the commit unstamped."
+          else
+            sed -i "s/export const BUILD_COMMIT: string | null = [^;]*/export const BUILD_COMMIT: string | null = \"$GITHUB_SHA\"/" packages/core/src/index.ts
+            grep -Fq "export const BUILD_COMMIT: string | null = \"$GITHUB_SHA\"" packages/core/src/index.ts
+          fi
 
       - name: Build (tsup + vite)
         run: pnpm build
@@ -186,29 +203,14 @@ jobs:
       # lib/: the CLI and its production deps (including workspace core/server/skills, all build outputs);
       # Use pnpm's current deploy implementation with injected workspace packages; the hoisted target layout
       # avoids deeply nested .pnpm/node_modules paths that exceed Windows PowerShell 5.1's legacy MAX_PATH limit.
-      # bin/penguin launcher: resolve its own real path (following symlinks) -> default PENGUIN_WEB_DIST to
-      # the sibling web/ -> use the bundled runtime (node/bin/node) if present, else fall back to system node.
+      # bin/penguin is scripts/launchers/penguin, shipped verbatim — it is the one spelling of
+      # the payload layout (lib/dist/penguin.js, web/, an optional node/), and the shape
+      # scripts/test-installer.sh pins.
       - name: Assemble penguin/ (lib + web + bin)
         run: |
           pnpm --config.node-linker=hoisted --filter @prismshadow/penguin-cli --prod deploy "$PWD/out/penguin/lib"
           cp -r packages/web/dist out/penguin/web
-          mkdir -p out/penguin/bin
-          cat > out/penguin/bin/penguin <<'EOF'
-          #!/bin/sh
-          SELF="$0"
-          while [ -h "$SELF" ]; do
-            DIR="$(cd "$(dirname "$SELF")" && pwd)"
-            SELF="$(readlink "$SELF")"
-            case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
-          done
-          DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
-          export PENGUIN_WEB_DIST="${PENGUIN_WEB_DIST:-$DIR/web}"
-          if [ -x "$DIR/node/bin/node" ]; then
-            exec "$DIR/node/bin/node" "$DIR/lib/dist/penguin.js" "$@"
-          fi
-          exec node "$DIR/lib/dist/penguin.js" "$@"
-          EOF
-          chmod +x out/penguin/bin/penguin
+          install -D -m 755 scripts/launchers/penguin out/penguin/bin/penguin
 
       # Program payloads: linux runtimes use .tar.xz, darwin .tar.gz (nodejs.org naming);
       # node/ is only lightly trimmed (drop share/doc and share/man, keep the rest). Payloads
@@ -241,14 +243,9 @@ jobs:
           tar -czf payloads/universal.tar.gz -C out penguin
 
       # Windows payload: same lib/ + web/ layout, but a .zip (the native format), the official
-      # win-x64 Node runtime — whose zip has node.exe at the ARCHIVE ROOT, not bin/ — and a
-      # cmd launcher replacing the sh one (resolves its own dir, defaults PENGUIN_WEB_DIST to
-      # the sibling web\, prefers the bundled node\node.exe, falls back to system node).
-      # Deliberately NO penguin.ps1 launcher: PowerShell prefers .ps1 over .cmd on PATH, and
-      # client Windows defaults to the Restricted execution policy, so shipping one makes the
-      # plain `penguin` command fail with "running scripts is disabled" out of the box. Batch
-      # files are exempt from the policy and both PowerShell and cmd.exe resolve penguin.cmd,
-      # which forwards all args and the exit code.
+      # win-x64 Node runtime — whose zip has node.exe at the ARCHIVE ROOT, not bin/ — and
+      # penguin.cmd replacing the sh launcher (see scripts/launchers/penguin.cmd, including why
+      # there is deliberately no penguin.ps1).
       #
       # It also bundles MinGit under git\, so exec_command has a POSIX shell even on a machine
       # with no Git for Windows: the shims advertise git\usr\bin\sh.exe as PENGUIN_BUNDLED_SHELL
@@ -273,23 +270,12 @@ jobs:
           # Fail loudly here rather than shipping a package whose shell silently does not exist.
           test -f out/penguin/git/usr/bin/sh.exe
           test -f out/penguin/git/etc/profile
-          rm -f out/penguin/bin/penguin
           printf '{"schemaVersion":1,"target":"win32-x64"}\n' > out/penguin/package-manifest.json
-          cat > out/penguin/bin/penguin.cmd <<'EOF'
-          @echo off
-          setlocal
-          set "DIR=%~dp0.."
-          if not defined PENGUIN_WEB_DIST set "PENGUIN_WEB_DIST=%DIR%\web"
-          if exist "%DIR%\git\usr\bin\sh.exe" set "PENGUIN_BUNDLED_SHELL=%DIR%\git\usr\bin\sh.exe"
-          if exist "%DIR%\node\node.exe" (
-            "%DIR%\node\node.exe" "%DIR%\lib\dist\penguin.js" %*
-          ) else (
-            node "%DIR%\lib\dist\penguin.js" %*
-          )
-          exit /b %ERRORLEVEL%
-          EOF
-          # cmd.exe is only fully reliable with CRLF batch files.
-          sed -i 's/$/\r/' out/penguin/bin/penguin.cmd
+          # The Windows package ships penguin.cmd INSTEAD of the sh launcher: a bare `penguin`
+          # on PATH would be picked up by Git Bash and run the wrong thing. The committed file
+          # is CRLF (.gitattributes), the only form cmd.exe is fully reliable with.
+          rm -f out/penguin/bin/penguin
+          install -D -m 644 scripts/launchers/penguin.cmd out/penguin/bin/penguin.cmd
           (cd out && zip -qr ../payloads/win32-x64.zip penguin)
 
       # The canonical artifacts: each payload is sealed with its checksum and the native
@@ -580,7 +566,7 @@ jobs:
           if [ -f package.json ]; then
             PKG_V="$(node -p 'require("./package.json").version')"
             if [ "$PKG_V" != "$V" ]; then
-              MSG="tag $TAG does not match the repo version $PKG_V; bump root + packages/*/package.json and core VERSION during release prep, then re-tag (see CONTRIBUTING.md)."
+              MSG="tag $TAG does not match the repo version $PKG_V; bump root + packages/*/package.json + plugins/*/package.json and core VERSION during release prep, then re-tag (see .github/CONTRIBUTING.md)."
               if [ "${EVENT_NAME:-}" = "push" ]; then
                 echo "error: $MSG" >&2
                 exit 1
@@ -594,7 +580,22 @@ jobs:
           # BRE: the unescaped | in these patterns is literal (grep/sed default to POSIX BRE, where | is not alternation).
           grep -q 'export const BUILD_DATE: string | null = ' packages/core/src/index.ts
           sed -i "s/export const BUILD_DATE: string | null = [^;]*/export const BUILD_DATE: string | null = \"$D\"/" packages/core/src/index.ts
-          (cd packages/skills && npm version --no-git-tag-version --allow-same-version "$V")
+          # The commit is what separates two builds of the same version, which BUILD_DATE cannot:
+          # a release and a same-day rebuild share a date. GITHUB_SHA is the checked-out tag's sha
+          # and needs no git, which matters because the checkout is shallow and carries no tags.
+          # Absence is tolerated rather than guarded, on both arms: tags predating this constant
+          # must stay rebuildable, and a replay outside Actions has no GITHUB_SHA to stamp.
+          if ! grep -q 'export const BUILD_COMMIT: string | null = ' packages/core/src/index.ts; then
+            echo "Legacy tag without a BUILD_COMMIT constant; leaving the commit unstamped."
+          elif [ -z "${GITHUB_SHA:-}" ]; then
+            echo "GITHUB_SHA is unset; leaving the commit unstamped."
+          else
+            sed -i "s/export const BUILD_COMMIT: string | null = [^;]*/export const BUILD_COMMIT: string | null = \"$GITHUB_SHA\"/" packages/core/src/index.ts
+            grep -Fq "export const BUILD_COMMIT: string | null = \"$GITHUB_SHA\"" packages/core/src/index.ts
+          fi
+          for dir in plugins/*/; do
+            (cd "$dir" && npm version --no-git-tag-version --allow-same-version "$V")
+          done
           (cd packages/core && npm version --no-git-tag-version --allow-same-version "$V")
           (cd packages/server && npm version --no-git-tag-version --allow-same-version "$V")
           (cd packages/cli && npm version --no-git-tag-version --allow-same-version "$V")
@@ -603,12 +604,10 @@ jobs:
       # web is built here only to be copied into the server package below.
       - name: Build and test
         run: |
-          pnpm --filter @prismshadow/penguin-skills build
           pnpm --filter @prismshadow/penguin-core build
           pnpm --filter @prismshadow/penguin-server build
           pnpm --filter @prismshadow/penguin-web build
           pnpm --filter @prismshadow/penguin-cli build
-          pnpm --filter @prismshadow/penguin-skills test
           pnpm --filter @prismshadow/penguin-core test
           pnpm --filter @prismshadow/penguin-server test
           pnpm --filter @prismshadow/penguin-cli test
@@ -624,13 +623,25 @@ jobs:
         run: |
           TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           V="${TAG#v}"
-          cp LICENSE packages/skills/LICENSE
           cp LICENSE packages/core/LICENSE
           cp LICENSE packages/server/LICENSE
           cp LICENSE packages/cli/LICENSE
+          for dir in plugins/*/; do
+            cp LICENSE "$dir/LICENSE"
+          done
           rm -rf packages/server/web-dist
           cp -r packages/web/dist packages/server/web-dist
-          for pkg in skills core server cli; do
+          # The @penguinharness/* plugin packages go first: core declares them as workspace:*
+          # deps, rewritten to their versions at publish time, so they must exist first.
+          for dir in plugins/*/; do
+            name="@penguinharness/$(basename "$dir")"
+            if [ -n "$(npm view "$name@$V" version 2>/dev/null || true)" ]; then
+              echo "$name@$V already on the registry, skipping."
+              continue
+            fi
+            pnpm --filter "$name" publish --access public --no-git-checks
+          done
+          for pkg in core server cli; do
             name="@prismshadow/penguin-$pkg"
             if [ -n "$(npm view "$name@$V" version 2>/dev/null || true)" ]; then
               echo "$name@$V already on the registry, skipping."
@@ -638,3 +649,20 @@ jobs:
             fi
             pnpm --filter "$name" publish --access public --no-git-checks
           done
+
+  # The image is built from the tag's source and installs nothing from npm, so this no longer waits
+  # for publish-npm. It is gated like mirror-oss, because a dispatch of an already-released tag must
+  # still be able to (re)publish the image: `release` skipped is as good as `release` succeeded.
+  docker:
+    name: Publish the official Docker image
+    needs: [check-release, release]
+    if: >-
+      ${{ always() && needs.check-release.result == 'success' &&
+          (needs.release.result == 'success' || needs.release.result == 'skipped') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      push: true
+    secrets: inherit

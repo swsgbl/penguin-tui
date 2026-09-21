@@ -4,6 +4,7 @@
  *   penguin tui [--model-id <id> --provider <group>] [--project-id <id>] [--agent-id <id>]
  *               [--workspace <path>] [--approve <allow-all|deny-all|read-only|always-ask>]
  *               [--thinking <low|medium|high|xhigh|max>] [--verbose] [--resume [sessionId]]
+ *               [--server <url>]
  *
  * Same conversation semantics as `penguin chat` (same slash commands, same approval and
  * Ctrl-C behavior) behind a full-screen layout: a scrollable transcript viewport
@@ -29,10 +30,14 @@ export function registerTuiCommand(program: Command, t: Messages): void {
     .option("--thinking <level>", t.common.thinking)
     .option("--verbose", t.chat.verbose)
     .option("--resume [sessionId]", t.chat.resume)
+    .option("--server <url>", t.common.server)
     .action(async (opts) => {
       // Same pairing rule as chat: a model reference is an explicit (provider, model_id)
       // pair; giving neither uses the Project's default model.
-      if (opts.resume === undefined && Boolean(opts.modelId) !== Boolean(opts.provider)) {
+      if (
+        opts.resume === undefined &&
+        Boolean(opts.modelId) !== Boolean(opts.provider)
+      ) {
         process.stderr.write(`${t.error(t.modelRefIncomplete())}\n`);
         process.exitCode = 1;
         return;

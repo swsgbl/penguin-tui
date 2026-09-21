@@ -42,11 +42,31 @@ describe("HelpFold", () => {
     expect(html).not.toContain("rotate-90");
   });
 
+  it("indents the body under the label, unless the caller asks for a flush block", () => {
+    // A block with its own left edge — a code box — has to line up with what sits above it, so
+    // the chevron's indent is dropped; a run of prose keeps it.
+    expect(html).toContain("pl-4.5");
+    const flush = renderToStaticMarkup(createElement(HelpFold, { flush: true, children: DESC }));
+    expect(flush).not.toContain("pl-4.5");
+  });
+
   it("folds the subject into the accessible name, keeping the visible text a prefix of it", () => {
     // WCAG "label in name": a voice-control user must be able to say what they can see.
     const named = renderToStaticMarkup(createElement(HelpFold, { label: "Vault", children: DESC }));
     const accessible = S.common.moreInfoAbout("Vault");
     expect(named).toContain(`aria-label="${accessible}"`);
     expect(accessible.startsWith(S.common.moreInfo)).toBe(true);
+  });
+
+  it("lets a fold in a stack title itself, and then carries no second name", () => {
+    // A column of identical "More info" rows says nothing about which one to open, so an FAQ
+    // titles each fold. The visible title IS the accessible name — an aria-label beside it
+    // would be a second name for one trigger, which is what breaks "label in name".
+    const titled = renderToStaticMarkup(
+      createElement(HelpFold, { title: "Set up the bot", label: "Vault", children: DESC }),
+    );
+    expect(titled).toContain("Set up the bot");
+    expect(titled).not.toContain(S.common.moreInfo);
+    expect(titled).not.toContain("aria-label=");
   });
 });

@@ -23,18 +23,19 @@
  *   - Events: approval_decision annotates the corresponding tool card
  *     (labeled "manual" if clicked on this end, "automatic" otherwise);
  *     abort → an interruption marker item; request_end ending in any status
- *     the engine reconnects on (failed/timeout/malformed) → a retry-hint item (the engine discards that
+ *     the engine reconnects on (retryable) → a retry-hint item (the engine discards that
  *     attempt and resends the original input; the next request_begin marks the hint as resent, and an
  *     arriving abort marks it as retries exhausted); other request_begin/end
  *     events aren't rendered (Request duration is covered by Trace
  *     performance analysis); compaction_begin/end → a banner item;
  *     token_usage → fed into stats (task-stats.ts).
  *   - Compaction-internal messages: model_msg within a
- *     compaction_begin↔end range (the compaction prompt and summary output)
+ *     compaction_begin↔end range (the compaction prompt, thinking and summary output)
  *     are never rendered as transcript items and never counted toward Task
- *     segmentation; the summary's own text (live partial_text fragments, or
- *     the span's complete assistant text on rebuild) accumulates onto the
- *     running compaction banner instead (issue #290);
+ *     segmentation; the request's thinking and the summary's own text (live
+ *     partial_thinking / partial_text fragments, or the span's complete thinking
+ *     and assistant text on rebuild) accumulate onto the running compaction
+ *     banner instead (issue #290);
  *     user text prefixed with `[context_summary]` is a compaction-summary
  *     injection, treated as internal input (not rendered, doesn't start a new Task).
  *   - Task segmentation: a complete text/image message on the main
@@ -52,6 +53,7 @@
 import {
   isEventMessage,
   isPartialPayload,
+  parseBackgroundTaskDoneMessage,
   parseUserSteeringText,
 } from "@prismshadow/penguin-core/omnimessage";
 import type {
@@ -60,7 +62,6 @@ import type {
   CompactionReason,
   CompleteModelPayload,
   EventPayload,
-  McpConnectStatus,
   OmniMessage,
   PartialModelPayload,
   SessionMetaPayload,
@@ -70,6 +71,7 @@ import type {
 import type { TracePosition } from "@prismshadow/penguin-server/api";
 import {
   addLlmDuration,
+  addToolExecution,
   beginCompaction,
   commitPendingCompaction,
   createTaskStatsTracker,
@@ -94,6 +96,8 @@ export interface UserTextItem {
   kind: "user_text";
   id: number;
   text: string;
+  /** Set for a harness-injected input (a stop hook's continue, the goal plugin's round protocol): rendered with an origin caption, skipped by input history and the outline. */
+  sender?: "harness";
   /** Message timestamp (milliseconds): shown on footer hover. History and real time share the same source — this message's own timestamp. */
   atMs?: number;
 }
@@ -115,6 +119,24 @@ export interface UserSteeringItem {
    * which the chip restores at render time like any user message.)
    */
   images?: string[];
+  /** Message timestamp (milliseconds): shown on footer hover. */
+  atMs?: number;
+}
+
+/**
+ * A background completion notice steered into the running Task (`delivery: steering` on its
+ * `[background_task_done]` block — see core's Session notice queue): rendered as the
+ * completion banner **inside** the running Task's flow, like a steering chip it never starts
+ * a new Task — so the turn's stats row still arrives exactly once, at task end. An unstamped
+ * notice (an idle-launched notice task's own input) stays an ordinary `user_text` item and
+ * keeps its independent turn. `text` is the raw message text (block included): the renderer
+ * and the topology's terminal-state scan both re-parse it, exactly as they do for the
+ * unstamped form.
+ */
+export interface BackgroundNoticeItem {
+  kind: "background_notice";
+  id: number;
+  text: string;
   /** Message timestamp (milliseconds): shown on footer hover. */
   atMs?: number;
 }
@@ -208,32 +230,52 @@ export interface SubagentItem {
 export interface AbortItem {
   kind: "abort";
   id: number;
+  /** Machine-readable cause (the omnimessage ErrorCode vocabulary); the banner localizes from it. */
+  errorCode?: string;
+  /** Raw failure detail, shown verbatim (absent on live user interrupts). */
+  errorMessage?: string;
+  /** Legacy Traces only: the cause as English prose, rendered verbatim when no errorCode is present. */
   reason?: string;
 }
 
 /**
- * The statuses the engine reconnects on — every LLM failure except `auth`, which is terminal
- * (see core's TURN_RETRY_STATUSES). A retry the user cannot see is a stalled session with no
- * explanation and no way out, so all three render the same countdown and the same controls.
+ * A run-ending LLM failure, from a `request_end` with status `fatal` (an LLM failure
+ * produces no abort event — the request_end is its terminal record).
  */
-export type ReconnectStatus = "failed" | "timeout" | "malformed";
-
-function isReconnectStatus(status: StopReason | undefined): status is ReconnectStatus {
-  return status === "failed" || status === "timeout" || status === "malformed";
+export interface LlmErrorItem {
+  kind: "llm_error";
+  id: number;
+  /** Machine-readable cause (request_end.error_code). */
+  errorCode?: string;
+  /** The provider's own error text (request_end.error_message), shown verbatim. */
+  errorMessage?: string;
 }
 
-/** An LLM Request ending in failed/timeout/malformed → the engine retries carrying the content already produced. */
+/** `retryable` is the live protocol; failed/timeout/malformed are legacy Trace spellings kept for replay. */
+export type ReconnectStatus = "retryable" | "failed" | "timeout" | "malformed";
+
+function isReconnectStatus(status: string | undefined): status is ReconnectStatus {
+  return (
+    status === "retryable" || status === "failed" || status === "timeout" || status === "malformed"
+  );
+}
+
+/** An LLM Request ending retryable → the engine retries carrying the content already produced. */
 export interface ReconnectItem {
   kind: "reconnect";
   id: number;
-  /** Trigger reason: timeout (timed out / disconnected), malformed (an incomplete or unparseable response), or failed (the provider returned an error). */
+  /** Trigger status (legacy Traces carry the finer pre-convergence spellings). */
   status: ReconnectStatus;
   /** Which retry attempt this is — request_end.attempt, the core's authoritative 1-based ordinal (1 for Traces written before the field existed). */
   attempt: number;
   /** The retry request has been sent (set true by the next request_begin). */
   retrying: boolean;
-  /** Retries exhausted (set true when an abort event arrives; the subsequent interruption marker item gives the reason). */
+  /** Retries exhausted: set at creation when the request_end announced no retry (`retryable` with no retry_in_ms — the run ends there), or by an abort event in legacy Traces. */
   gaveUp?: boolean;
+  /** Machine-readable cause (request_end.error_code); the cause wording localizes from it. */
+  errorCode?: string;
+  /** The final failure's detail (request_end.error_message), rendered in the gave-up state. */
+  errorMessage?: string;
   /**
    * The engine's planned wait before the next attempt (request_end.retry_in_ms; absent
    * when the event carried none — old Traces, or a final failure). Waits can reach the
@@ -272,6 +314,44 @@ export interface CompactionItem {
    * the banner strips them for display); absent when nothing streamed (e.g. discard mode).
    */
   summaryText?: string;
+  /**
+   * Raw text of the thinking the compaction request produced ahead of its summary:
+   * accumulated live from the span's own partial_thinking fragments, and rebuilt identically
+   * on history replay from the span's complete thinking messages — the banner shows it in a
+   * collapsed section of its own. Absent when the request produced none (a model that does
+   * not think, or discard mode).
+   */
+  thinkingText?: string;
+  /** True while a thinking fragment of the compaction request is open (the section streams); settled by its stop, or by the end event. */
+  thinkingStreaming?: boolean;
+  /**
+   * Start of the thinking section's wall time, and with it the rule both sections follow:
+   * **a section is timed over exactly the window in which it shows itself running**, so the
+   * number and the spinner beside it can never disagree.
+   *
+   * Thinking therefore starts at the first fragment that carried thinking and settles at that
+   * fragment's stop — the moment the section stops spinning. The result section shows itself
+   * running for the whole compaction (it has no fragment flag of its own), so it starts at the
+   * first summary text and settles at `compaction_end`; its share of the header's begin-to-end
+   * span is what the request spent writing plus the adoption behind it.
+   *
+   * History rebuild has no fragments: the previous message's time approximates each start and
+   * the complete message's own time settles it — the ThinkingItem convention (see
+   * `settleThinkingDuration`), so a reload lands within a message hop of the live numbers.
+   *
+   * A retried compaction concatenates every attempt into one draft (`thinkingText` and
+   * `summaryText` both), so a start is recorded once and a later stop only extends the settled
+   * value: the wall time covers the whole span that produced the prose on screen, the failed
+   * attempts and the gaps between them included. Timing the last attempt alone would print a
+   * short number against text it did not write.
+   */
+  thinkingStartedAtMs?: number;
+  /** Settled thinking wall time (boundaries: see thinkingStartedAtMs). */
+  thinkingDurationMs?: number;
+  /** Start of the result section's wall time (boundaries: see thinkingStartedAtMs). */
+  summaryStartedAtMs?: number;
+  /** Settled result wall time (boundaries: see thinkingStartedAtMs). */
+  summaryDurationMs?: number;
 }
 
 /** One MCP tool for the connect row's expandable list (from tool_list_ready, `mcp__` entries only). */
@@ -283,7 +363,8 @@ export interface McpToolSummary {
 /** One server's connect outcome (from the end payload), backing the row's per-server groups. */
 export interface McpServerOutcome {
   server: string;
-  status: McpConnectStatus;
+  /** `completed` / `fatal`; legacy Traces spell the failure `failed`. */
+  status: StopReason;
   /** That server's own connect + discovery time (the payload's duration_ms). */
   durationMs: number;
   /** Discovered tool count (present on a completed connect). */
@@ -345,12 +426,14 @@ export interface TaskStatsItem {
 export type ChatItem =
   | UserTextItem
   | UserSteeringItem
+  | BackgroundNoticeItem
   | UserImageItem
   | AssistantTextItem
   | ThinkingItem
   | ToolCallItem
   | SubagentItem
   | AbortItem
+  | LlmErrorItem
   | ReconnectItem
   | CompactionItem
   | McpConnectItem
@@ -447,20 +530,6 @@ export interface StreamModel {
    * dispatches it via `void executeOne`, which doesn't block the streaming loop — execution happens between two Requests).
    */
   openApprovalWaitMs: number;
-  /**
-   * Timestamp (ms) of the most recent auth failure: a main-session `request_end` with
-   * status "auth" arrived on THIS model (a subagent's request events route to the nested
-   * model and never mark the parent). Only the model REFERENCE is fixed at Session
-   * creation — credentials are read from the current Project config on load — so this is
-   * recoverable: the composer disables itself and points at the Models page. Cleared by a
-   * later completed main-session request_end (live and history replay take the same path,
-   * so a Trace with an auth failure followed by a completed request does not resurrect the
-   * state on reload), by a `credentials_updated` server event, or by an explicit user
-   * retry/dismiss; a timestamp (not a boolean) so the composer gate can compare it against
-   * the Project's credentials-updated time after a reload (see isModelAuthDead). Re-arms
-   * on the next auth failure.
-   */
-  lastAuthFailureMs: number | null;
   /** Task segmentation state. */
   taskOpen: boolean;
   /**
@@ -546,7 +615,6 @@ function newModel(nested: boolean, localDecisions: Set<string>): StreamModel {
     lastTsMs: 0,
     openRequestBeginMs: null,
     openApprovalWaitMs: 0,
-    lastAuthFailureMs: null,
     taskOpen: false,
     taskStartLocalMs: 0,
     taskFirstTsMs: 0,
@@ -561,23 +629,6 @@ function newModel(nested: boolean, localDecisions: Set<string>): StreamModel {
 /** Create the main-session model; localDecisions can inject a shared set (persisting across models when a resync rebuild swaps in a new one). */
 export function createStreamModel(localDecisions: Set<string> = new Set()): StreamModel {
   return newModel(false, localDecisions);
-}
-
-/**
- * Composer auth-dead gate: an auth failure is on record AND the Project's credentials have
- * not been updated since. `credentialsUpdatedMs` is the models response's `updatedAt`
- * (null = unknown / not loaded — nothing proves the credential changed, so the notice
- * stays). The time comparison is what keeps a reload honest: after a key fix the Trace
- * still ends with the auth-failed request, but that failure predates the credential update, so the
- * composer stays alive; a wrong replacement key re-arms naturally because its own auth
- * abort is newer than the update.
- */
-export function isModelAuthDead(
-  lastAuthFailureMs: number | null,
-  credentialsUpdatedMs: number | null,
-): boolean {
-  if (lastAuthFailureMs === null) return false;
-  return credentialsUpdatedMs === null || lastAuthFailureMs > credentialsUpdatedMs;
 }
 
 function nextId(model: StreamModel): number {
@@ -607,26 +658,44 @@ export function pushMessage(
   if (!isCompleteUserImage(msg)) model.openSteering = null;
   if (msg.type === "model_msg") {
     // Internal messages within a compaction range (between begin and end)
-    // (the compaction prompt, summary output): never rendered as transcript items, never
-    // counted toward Task segmentation. The summary being written is the one exception
-    // (issue #290): live it arrives as its own partial_text fragments (the engine forwards
-    // them between the paired events; the complete text stays off the stream once partials
-    // carried it), and history rebuild reads the identical content back from the span's
-    // complete assistant text — both accumulate onto the running banner, so a reload shows
-    // the same text the live viewer watched being written.
+    // (the compaction prompt, thinking, summary output): never rendered as transcript items,
+    // never counted toward Task segmentation. The request's thinking and the summary being
+    // written are the exception (issue #290): live they arrive as their own partial_thinking
+    // / partial_text fragments (the engine forwards them between the paired events; the
+    // complete messages stay off the stream once partials carried them), and history rebuild
+    // reads the identical content back from the span's complete thinking and assistant text
+    // — both accumulate onto the running banner, so a reload shows the same text the live
+    // viewer watched being written.
     if (model.stats.compactionActive) {
       touchTask(model, msg.timestamp);
+      const tsMs = tsOf(msg.timestamp);
       if (isPartialPayload(msg.payload)) {
-        const p = msg.payload as { type?: string; text?: string };
-        if (p.type === "partial_text" && p.text) appendCompactionSummaryText(model, p.text);
+        const p = msg.payload as {
+          type?: string;
+          event_type?: string;
+          text?: string;
+          thinking?: string;
+        };
+        // Live, a section is timed by its own fragment, so this one timestamp both starts it
+        // (its first content) and, on the stop phase, settles it.
+        if (p.type === "partial_text" && p.text) appendCompactionSummaryText(model, p.text, tsMs);
+        else if (p.type === "partial_thinking") {
+          appendCompactionThinking(model, p.thinking ?? "", p.event_type !== "stop", tsMs, tsMs);
+        }
         // Partials never advance lastTs (same rule as the normal path below).
         return;
       }
-      advanceLastTs(model, msg.timestamp);
-      const p = msg.payload as { type?: string; role?: string; text?: string };
+      const p = msg.payload as { type?: string; role?: string; text?: string; thinking?: string };
+      // History rebuild has no fragments: the previous message's time approximates the
+      // section's start (the ThinkingItem convention), this message's own time settles it.
+      // Read before advanceLastTs below, exactly as the ordinary complete path reads it.
+      const startMs = model.lastTsMs > 0 ? model.lastTsMs : undefined;
       if (p.type === "text" && p.role === "assistant" && p.text) {
-        appendCompactionSummaryText(model, p.text);
+        appendCompactionSummaryText(model, p.text, startMs);
+      } else if (p.type === "thinking" && p.thinking) {
+        appendCompactionThinking(model, p.thinking, false, startMs, tsMs);
       }
+      advanceLastTs(model, msg.timestamp);
       return;
     }
     if (isPartialPayload(msg.payload)) {
@@ -1094,7 +1163,7 @@ function handlePartial(model: StreamModel, p: PartialModelPayload, tsMs?: number
       if (p.event_type === "stop") {
         card.outputStreaming = false;
         if (p.stop_reason !== undefined) card.outputStopReason = p.stop_reason;
-        settleToolDuration(card, tsMs);
+        settleToolDuration(card, tsMs, model.stats);
       }
       return;
     }
@@ -1147,6 +1216,37 @@ function handleComplete(
           model.openSteering = item;
           return;
         }
+        // A background completion notice ([background_task_done] block) injected into the
+        // running Task: same exclusion as steering — rendered inside the Task as the
+        // completion banner, never a Task starter, so no stats row is flushed at the
+        // injection point. Two ways to recognize the injection:
+        //   - the delivery stamp (`delivery: steering`), written by the engine's drain;
+        //   - POSITION, for notices written by a pre-stamp core (0.2.4 traces): a Task can
+        //     never end between a turn's paired tool outputs and the continuation request,
+        //     so a notice arriving while this turn's tool outputs are still owed to the
+        //     model (turnToolOutputs) is provably in-task even without the stamp. This is
+        //     the same rule trace analysis has always applied (a tool-calling request
+        //     forces a continuation), so the two pages agree on legacy data.
+        // An unstamped notice after a NO-tool final turn still falls through to the
+        // user_text branch below: there an idle-launched notice task is genuinely possible
+        // and position cannot tell the two apart — only the stamp can, and new cores write
+        // it.
+        const notice = parseBackgroundTaskDoneMessage(p.text);
+        if (notice !== null && (notice.done.delivery === "steering" || model.turnToolOutputs)) {
+          // A wrap-up compaction may have settled the round early; an injected notice is
+          // exactly what keeps the Task going past it, so it opens the continuation's own
+          // round rather than joining a closed one (same rule as the steering chip above).
+          if (model.reopenTaskAtSteering && !model.taskOpen) startTask(model, timestamp, nowMs);
+          touchTask(model, timestamp);
+          const noticeMs = tsOf(timestamp);
+          model.items.push({
+            kind: "background_notice",
+            id: nextId(model),
+            text: p.text,
+            ...(noticeMs !== undefined ? { atMs: noticeMs } : {}),
+          });
+          return;
+        }
         // A complete text message on the main session's user side: starts a new Task.
         startTask(model, timestamp, nowMs);
         const atMs = tsOf(timestamp);
@@ -1154,6 +1254,7 @@ function handleComplete(
           kind: "user_text",
           id: nextId(model),
           text: p.text,
+          ...(p.sender === "harness" ? { sender: "harness" as const } : {}),
           ...(atMs !== undefined ? { atMs } : {}),
         });
         return;
@@ -1328,7 +1429,7 @@ function handleComplete(
       card.outputStreaming = false;
       card.outputComplete = true;
       if (p.stop_reason !== undefined) card.outputStopReason = p.stop_reason;
-      settleToolDuration(card, tsOf(timestamp));
+      settleToolDuration(card, tsOf(timestamp), model.stats);
       // This turn owes the model its results, so a compaction triggering now is mid-Task
       // and the round is not over (see turnToolOutputs).
       model.turnToolOutputs = true;
@@ -1363,10 +1464,10 @@ function closeExecutingToolCards(model: StreamModel): void {
 }
 
 /**
- * A tool_call that closed with a non-completed status (produced by a
- * timeout/malformed interrupt closure) was never dispatched for execution
- * and will never get a tool_call_output: settle the card by its closing
- * reason as soon as it arrives, so the execution timer doesn't keep spinning forever.
+ * A tool_call that closed with a non-completed status (produced by an interrupt closure)
+ * was never dispatched for execution and will never get a tool_call_output: settle the
+ * card by its closing reason as soon as it arrives, so the execution timer doesn't keep
+ * spinning forever.
  */
 function settleUndispatchedCall(card: ToolCallItem): void {
   if (!card.callStopReason || card.callStopReason === "completed" || card.outputComplete) return;
@@ -1394,7 +1495,11 @@ function settleThinkingDuration(item: ThinkingItem, endMs: number | undefined): 
  * the already-settled generation segment.
  * Degrades to a pure execution segment when the start point is missing, still never negative.
  */
-function settleToolDuration(card: ToolCallItem, endMs: number | undefined): void {
+function settleToolDuration(
+  card: ToolCallItem,
+  endMs: number | undefined,
+  stats?: TaskStatsTracker,
+): void {
   if (endMs === undefined) return;
   const execStart = card.approvalAtMs ?? card.callStartedAtMs;
   if (execStart === undefined) return;
@@ -1403,6 +1508,10 @@ function settleToolDuration(card: ToolCallItem, endMs: number | undefined): void
       ? Math.max(0, card.callStartedAtMs - card.argStartedAtMs)
       : 0;
   card.durationMs = genMs + Math.max(0, endMs - execStart);
+  // The execution half alone feeds the session's tool wall time: the generation half above is
+  // the model streaming arguments and is already inside taskLlmMs. Settling twice (a streamed
+  // stop, then the complete message) is harmless — the intervals are unioned, not summed.
+  if (stats) addToolExecution(stats, execStart, endMs);
 }
 
 /**
@@ -1488,6 +1597,8 @@ function handleEvent(model: StreamModel, p: EventPayload, tsMs?: number, nowMs?:
       const waiting = findLastWaitingReconnect(model);
       if (waiting) waiting.gaveUp = true;
       const item: AbortItem = { kind: "abort", id: nextId(model) };
+      if (typeof p.error_code === "string") item.errorCode = p.error_code;
+      if (typeof p.error_message === "string") item.errorMessage = p.error_message;
       if (p.reason != null) item.reason = p.reason;
       model.items.push(item);
       return;
@@ -1519,14 +1630,20 @@ function handleEvent(model: StreamModel, p: EventPayload, tsMs?: number, nowMs?:
       item.toolCount = p.results.reduce((sum, r) => sum + (r.tools ?? 0), 0);
       // Per-server outcomes back the row's server groups (error details live there, not
       // on the header line).
-      item.results = p.results.map((r) => ({
-        server: r.server,
-        status: r.status,
-        durationMs: r.duration_ms,
-        ...(r.tools !== undefined ? { tools: r.tools } : {}),
-        ...(r.error !== undefined ? { error: r.error.slice(0, 500) } : {}),
-      }));
-      const failedResults = p.results.filter((r) => r.status === "failed");
+      item.results = p.results.map((r) => {
+        // Live results carry the unified pair; legacy Traces spell the detail `error`.
+        const detail = r.error_message ?? (r as { error?: string }).error;
+        return {
+          server: r.server,
+          status: r.status,
+          durationMs: r.duration_ms,
+          ...(r.tools !== undefined ? { tools: r.tools } : {}),
+          ...(detail !== undefined ? { error: detail.slice(0, 500) } : {}),
+        };
+      });
+      const failedResults = p.results.filter(
+        (r) => r.status === "fatal" || (r.status as string) === "failed",
+      );
       if (failedResults.length > 0) item.failed = failedResults.map((r) => r.server);
       return;
     }
@@ -1576,11 +1693,29 @@ function handleEvent(model: StreamModel, p: EventPayload, tsMs?: number, nowMs?:
         if (tsMs !== undefined && item.beginTsMs !== undefined) {
           item.durationMs = Math.max(0, tsMs - item.beginTsMs);
         }
+        // The result section runs for as long as the row does, so its wall time ends here too.
+        if (tsMs !== undefined && item.summaryStartedAtMs !== undefined) {
+          item.summaryDurationMs = Math.max(0, tsMs - item.summaryStartedAtMs);
+        }
         // A compaction that did not complete produced no summary — only a half-written
         // draft that was never adopted (a user quitting mid-compaction is the common case,
-        // closed as `failed` when the session next loads). Discard it rather than leave a
-        // truncated summary on screen implying the context was replaced by it.
-        if (p.status !== "completed") delete item.summaryText;
+        // closed as `failed` when the session next loads). Discard it, and the thinking that
+        // led to it, rather than leave a truncated summary on screen implying the context
+        // was replaced by it.
+        if (p.status !== "completed") {
+          delete item.summaryText;
+          delete item.thinkingText;
+          delete item.thinkingStreaming;
+          delete item.thinkingStartedAtMs;
+          delete item.thinkingDurationMs;
+          delete item.summaryStartedAtMs;
+          delete item.summaryDurationMs;
+        } else if (item.thinkingStreaming) {
+          // Nothing streams past the end: a fragment whose stop never arrived settles here,
+          // and its wall time settles with it rather than leaving the row without a number.
+          item.thinkingStreaming = false;
+          settleCompactionThinking(item, tsMs);
+        }
       } else {
         // Mid-stream join (missed the begin): append a completed banner directly.
         const created: CompactionItem = {
@@ -1610,25 +1745,13 @@ function handleEvent(model: StreamModel, p: EventPayload, tsMs?: number, nowMs?:
       return;
     }
     case "request_end": {
-      // failed/timeout/malformed: the engine retries carrying the content already
+      // A retryable end: the engine retries carrying the content already
       // produced, rendering a retry hint (with the attempt number); the terminal
       // statuses aren't rendered (Request duration is covered by Trace performance
       // analysis) and reset the consecutive-failure count. request events
       // within a compaction range (only visible during history rebuild)
       // are neither rendered nor counted — the compaction process only exposes the compaction event pair to the Human.
       if (model.stats.compactionActive) return;
-      // Credentials lifecycle rides on the request's own terminal status:
-      // - "auth" records WHEN the failure happened (the event's envelope time), so the
-      //   composer gate can compare it against the Project's credentials-updated time
-      //   (see lastAuthFailureMs / isModelAuthDead). Origin routing already sends a
-      //   subagent's request events to the nested model, so reaching here with "auth"
-      //   always means the failure belongs to THIS session.
-      // - a completed request proves the credentials work (again): the auth-dead state
-      //   must not outlive a success. Live and history replay share this path, so a Trace
-      //   with an auth failure followed by a completed request does not resurrect the dead
-      //   composer on reload.
-      if (p.status === "auth") model.lastAuthFailureMs = tsMs ?? Date.now();
-      if (p.status === "completed") model.lastAuthFailureMs = null;
       // Pairs with request_begin to compute this Request's wall-clock
       // duration, deducts the human approval wait, and adds the result to
       // this Task's LLM time (for output TPS) — this duration includes tool
@@ -1650,10 +1773,19 @@ function handleEvent(model: StreamModel, p: EventPayload, tsMs?: number, nowMs?:
       // round, so the pending compaction usage never reaches this step and is discarded at finalization (not counted into this round).
       if (tsMs !== undefined) model.taskLastReqEndMs = tsMs;
       commitPendingCompaction(model.stats);
-      // Every status the engine reconnects on gets an item, `failed` included: it is retried
-      // exactly like the other two, so leaving it out would stall the session for the whole
-      // ladder with nothing on screen and no give-up control. It would also reset the counter
-      // mid-ladder, renumbering a mixed timeout → failed → timeout run back to retry #1.
+      // A fatal end stops the run — no abort event follows; this request_end is the
+      // terminal record, rendered as an error banner.
+      if (p.status === "fatal") {
+        const item: LlmErrorItem = { kind: "llm_error", id: nextId(model) };
+        if (typeof p.error_code === "string") item.errorCode = p.error_code;
+        if (typeof p.error_message === "string" && p.error_message) {
+          item.errorMessage = p.error_message;
+        }
+        model.items.push(item);
+        return;
+      }
+      // Every status the engine reconnects on gets an item — leaving one out would stall
+      // the session for the whole ladder with nothing on screen and no give-up control.
       if (isReconnectStatus(p.status)) {
         const item: ReconnectItem = {
           kind: "reconnect",
@@ -1664,13 +1796,36 @@ function handleEvent(model: StreamModel, p: EventPayload, tsMs?: number, nowMs?:
           attempt: p.attempt ?? 1,
           retrying: false,
         };
+        if (typeof p.error_code === "string") item.errorCode = p.error_code;
+        if (typeof p.error_message === "string" && p.error_message) {
+          item.errorMessage = p.error_message;
+        }
         // The engine announced its planned backoff: keep it with the CLIENT arrival time
         // as the countdown anchor (skew-free — see ReconnectItem.arrivedAtMs).
         if (typeof p.retry_in_ms === "number" && p.retry_in_ms > 0) {
           item.plannedDelayMs = p.retry_in_ms;
           item.arrivedAtMs = nowMs ?? Date.now();
+        } else if (p.status === "retryable") {
+          // A live-protocol retryable without a planned wait is the ladder giving up —
+          // the run ends on it (an abort follows only in legacy Traces). The legacy
+          // spellings never self-settle here: their era stamped no retry_in_ms mid-ladder,
+          // and their exhaustion is marked by the abort event instead.
+          item.gaveUp = true;
         }
-        model.items.push(item);
+        // One line per LADDER, not per attempt: a later attempt replaces the one before it, so
+        // a request that retries four times reads 已发起第 4 次重试 / "retry #4 sent" on a single
+        // line instead of stacking four. The count is already in the line, so nothing is lost
+        // from the transcript — and the Trace is untouched, keeping every attempt as its own
+        // event for the Trace panel, which builds from the raw events rather than from this model.
+        const continues = continuedLadder(model, item);
+        if (continues !== null) {
+          // The previous item's id is kept so the rendered line UPDATES rather than being
+          // replaced: a new key would remount the row and replay its entry animation, which
+          // reads as a new failure rather than the same one progressing.
+          model.items[model.items.length - 1] = { ...item, id: continues.id };
+        } else {
+          model.items.push(item);
+        }
       }
       return;
     }
@@ -1702,11 +1857,55 @@ function findLastRunningCompaction(model: StreamModel): CompactionItem | null {
   return null;
 }
 
-/** Appends streamed/replayed summary text onto the running compaction banner (no-op without one). */
-function appendCompactionSummaryText(model: StreamModel, text: string): void {
+/**
+ * Appends streamed/replayed summary text onto the running compaction banner and starts the
+ * result section's wall time on its first content (no-op without a running banner); the
+ * section settles at compaction_end, where it stops showing itself as running.
+ */
+function appendCompactionSummaryText(
+  model: StreamModel,
+  text: string,
+  startMs: number | undefined,
+): void {
   if (!text) return;
   const item = findLastRunningCompaction(model);
-  if (item) item.summaryText = (item.summaryText ?? "") + text;
+  if (!item) return;
+  item.summaryText = (item.summaryText ?? "") + text;
+  if (startMs !== undefined && item.summaryStartedAtMs === undefined) {
+    item.summaryStartedAtMs = startMs;
+  }
+}
+
+/**
+ * Appends streamed/replayed thinking onto the running compaction banner, records whether its
+ * fragment is still open, and times the section from its first content to the stop that closes
+ * it (no-op without a running banner). A content-free phase (the start, the stop) only moves
+ * the streaming flag, so a request that never thought leaves no empty draft — and no stray
+ * wall time — behind.
+ */
+function appendCompactionThinking(
+  model: StreamModel,
+  text: string,
+  streaming: boolean,
+  startMs: number | undefined,
+  endMs: number | undefined,
+): void {
+  const item = findLastRunningCompaction(model);
+  if (!item) return;
+  if (text) {
+    item.thinkingText = (item.thinkingText ?? "") + text;
+    if (startMs !== undefined && item.thinkingStartedAtMs === undefined) {
+      item.thinkingStartedAtMs = startMs;
+    }
+  }
+  item.thinkingStreaming = streaming;
+  if (!streaming) settleCompactionThinking(item, endMs);
+}
+
+/** Settle the thinking section: end time - its recorded start (a later attempt's stop extends the same span). */
+function settleCompactionThinking(item: CompactionItem, endMs: number | undefined): void {
+  if (endMs === undefined || item.thinkingStartedAtMs === undefined) return;
+  item.thinkingDurationMs = Math.max(0, endMs - item.thinkingStartedAtMs);
 }
 
 /**
@@ -1727,6 +1926,37 @@ function appendCompactionSummaryText(model: StreamModel, text: string): void {
 function isWrapUpCompaction(model: StreamModel): boolean {
   if (!model.taskOpen || model.turnToolOutputs) return false;
   return model.items[model.items.length - 1]?.kind === "assistant_text";
+}
+
+/**
+ * The reconnect item this one supersedes, or null when it opens a new line.
+ *
+ * A ladder's attempts climb (1, 2, 3, …), and they are adjacent WHEN THE FAILED ATTEMPTS
+ * PRODUCED NOTHING — the `request_begin` that resends only marks the waiting item, so nothing
+ * is pushed between two such rungs. An attempt cut off after it had already streamed thinking
+ * or text pushes that content in between, and the ladder simply does not collapse: it renders
+ * one line per attempt, exactly as it did before. That is the conservative direction, and the
+ * reason this looks only at the tail rather than scanning back the way
+ * {@link findLastWaitingReconnect} does — a scan would have to decide where the replacement
+ * belongs among the content it skipped over.
+ *
+ * So the last item being a reconnect is necessary but NOT sufficient: a request that succeeded
+ * pushes nothing, so the next failure's item is adjacent to the previous ladder's last one
+ * while belonging to a different incident. That one restarts at attempt 1, which is what
+ * separates the two cases.
+ *
+ * A ladder that gave up is closed and is never superseded: its line carries the final failure
+ * and its detail, which is the one retry line worth keeping on screen.
+ *
+ * Traces written before the attempt ordinal existed read as attempt 1 throughout, so they never
+ * collapse and render exactly as they always did — the safe direction for a record this cannot
+ * re-derive.
+ */
+function continuedLadder(model: StreamModel, next: ReconnectItem): ReconnectItem | null {
+  const last = model.items[model.items.length - 1];
+  if (last === undefined || last.kind !== "reconnect") return null;
+  if (last.gaveUp === true) return null;
+  return next.attempt > last.attempt ? last : null;
 }
 
 function findLastWaitingReconnect(model: StreamModel): ReconnectItem | null {

@@ -20,31 +20,33 @@
 import {
   abortEvent,
   buildBackgroundTaskDoneMessage,
-  mcpConnectBegin,
   mcpConnectEnd,
   sessionMeta,
-  toolListReady,
   userText,
 } from "./omnimessage/index.js";
-import type {
-  McpServerConnectResult,
-  OmniMessage,
-  SessionMetaPayload,
-  TokenCounts,
-  ToolDefinition,
-} from "./omnimessage/index.js";
+import type { OmniMessage, SessionMetaPayload } from "./omnimessage/index.js";
 import { imagesToScratchpadPaths } from "./internal/session-support.js";
-import { runGoalLoop } from "./goal/goal-loop.js";
-import { goalFinishedOf } from "./goal/goal-stream.js";
+import { runStopHooks } from "./hooks/stop-hook.js";
+import type { HookSubagentSpawner, SessionHooks, StopHook } from "./hooks/stop-hook.js";
+import { runPreToolUseHooks } from "./hooks/tool-hook.js";
+import type { PreToolUseHook } from "./hooks/tool-hook.js";
+import type { UserPromptHook, UserPromptHookResult } from "./hooks/prompt-hook.js";
+import { pumpOpener } from "./internal/merge-queue.js";
 import type {
+  ApproveFn,
+  RunCutoff,
   BackgroundCommandInfo,
+  BackgroundSubagentInfo,
+  SubagentMessageOptions,
+  SubagentMessageOutcome,
   BackgroundTaskDoneEvent,
-  CommandPolicyConfig,
   EnvironmentInterface,
   LLMInterface,
+  ThinkingLevelName,
   ToolPermission,
-} from "./interfaces.js";
-import { withCommandPolicy } from "./internal/command-policy.js";
+} from "./interfaces/index.js";
+import { vetoForToolCall, withCommandPolicy } from "./internal/command-policy.js";
+import type { CommandPolicySource } from "./internal/command-policy.js";
 import { generateTitleWithLLM } from "./internal/session-title.js";
 import type { SessionTitleResult } from "./internal/session-title.js";
 import { compactAvailability, ContextEngine } from "./engine/context-engine.js";
@@ -52,45 +54,56 @@ import type {
   CompactAvailability,
   CompactionSettings,
   EngineInitialState,
+  OpenContextOptions,
+  OpenedContext,
   RunOptions,
   TraceSink,
 } from "./engine/context-engine.js";
 
 export interface SessionConfig {
-  /** Session metadata — per-session invariants only (session_id / provider / model_id / model_context_window / system_prompt / agent_state / workspace / source); the toolset travels separately as the first run's tool_list_ready event. */
+  /** Session metadata: the first context's runtime configuration (session_id / provider / model_id / model_context_window / system_prompt / agent_state / workspace / source) — a context a compaction opens brings its own through `openNextContext`; the toolset travels separately as the first run's tool_list_ready event. */
   meta: SessionMetaPayload;
   /**
-   * Lazy session bootstrap, run at the start of the first run: resolves the toolset —
-   * the Environment's first listTools connects any configured MCP Servers — and builds
-   * the session LLM from it; `mcp` carries the per-server connect outcomes for the
-   * mcp_connect_end event. Kept out of Session construction so creating a Session is
-   * instant and the connect wait streams as visible events instead. An aborted attempt
-   * is cancelled via `cancelBootstrap` — the next run calls this again and reconnects
-   * from scratch.
+   * Opens the Session's FIRST context, lazily at the start of the first run: resolves the
+   * toolset — the Environment's first listTools connects any configured MCP Servers — and
+   * builds that context's LLM. The records it produces on the way — the
+   * `mcp_connect_begin` / `mcp_connect_end` pair around a connect, then the
+   * `tool_list_ready` carrying the toolset — are published through `opts.emit` and stream
+   * live from `run`: the same shape as `openNextContext`, because opening the first context
+   * and opening a later one are one procedure in the composition layer. Kept out of
+   * Session construction so creating a Session is instant and the connect wait streams as
+   * visible events instead. An aborted attempt is cancelled via `cancelBootstrap` — the
+   * next run calls this again and reconnects from scratch.
    */
-  bootstrap: () => Promise<{
-    tools: ToolDefinition[];
-    llm: LLMInterface;
-    mcp: McpServerConnectResult[];
-  }>;
+  bootstrap: (opts: OpenContextOptions) => Promise<{ llm: LLMInterface }>;
   /** Cancels an in-flight bootstrap on user abort (the composition layer wires Environment.cancelMcpConnect). */
   cancelBootstrap?: () => void;
-  /** Names of the configured MCP Servers (config order): non-empty brackets the bootstrap in mcp_connect_begin/end events; empty emits none. */
-  mcpServers: string[];
   environment: EnvironmentInterface;
   trace?: TraceSink;
-  /** Maximum LLM turns per Task; -1 removes the cap. Omitted means -1 too — the agent-config default and the SDK fallback agree (unlimited). */
+  /** Maximum LLM turns per Task in the first context; -1 removes the cap. Omitted means -1 too — the agent-config default and the SDK fallback agree (unlimited). A context `openNextContext` opens brings its own. */
   maxTurns?: number;
-  /** Creates a new LLM object after compaction (carries over the Session's accumulated Token count); context compaction is unavailable if not provided. */
-  createLLM?: (sessionTokens: TokenCounts) => LLMInterface;
+  /**
+   * Opens a fresh model context after compaction (see ContextEngineDeps.openNextContext): the new
+   * LLM object, with the session_meta and engine settings of the context it opened — the
+   * composition layer assembles them from the Agent State as it is then — and the records it
+   * produced while opening (its MCP connect pair and tool_list_ready, through `opts.emit`).
+   * The Session adopts the meta as its current one (`metaMessage`); the engine yields the
+   * records live, writes meta and records at the head of the rotated Trace file, and seeds
+   * the new LLM's cumulative session counts itself. Context compaction is unavailable if not
+   * provided.
+   */
+  openNextContext?: (opts: OpenContextOptions) => OpenedContext | Promise<OpenedContext>;
+
   /**
    * Factory for the bare LLM used by out-of-band, one-off requests (same Model/credential as
    * the session; no tools, no system prompt, thinking off): used for meta-requests such as
    * `generateTitle`; if not provided, `generateTitle` returns null.
    */
   createBareLLM?: () => LLMInterface;
-  /** Context compaction settings (defaults are filled in by the composition layer); only takes effect when provided together with `createLLM`. */
+  /** The first context's compaction settings (defaults are filled in by the composition layer); only takes effect when provided together with `openNextContext`, and a context that one opens brings its own. */
   compaction?: CompactionSettings;
+  /** Live compaction settings, re-read at every compaction checkpoint (see ContextEngineDeps.readCompaction): what lets a threshold, mode or prompt edited on disk reach the conversation that is running. Session-lifetime, so a rotation does not replace it. */
+  readCompaction?: () => CompactionSettings | Promise<CompactionSettings>;
   /** Session resume: `session_meta` is already in the original Trace file, so it isn't written again on the first run (avoids duplication). */
   metaAlreadyWritten?: boolean;
   /** Session resume: the engine's initial state derived from Trace replay (carry-over / accumulated stats, etc.). */
@@ -100,43 +113,35 @@ export interface SessionConfig {
   /**
    * This Session's scratchpad directory: where an input image is saved when it becomes an
    * `[attached image: <path>]` line instead of riding the request as an image. The model
-   * reads it back with describe_image / read_image, and the Web turns the path into a
+   * reads it back with read_file, and the Web turns the path into a
    * thumbnail again. Always set — each input path decides on its own whether to use it.
    */
   imagesDir: string;
   /**
    * Whether the session's model accepts image input (from ModelEntry.vision). Prompts and
-   * steering messages fold their images only when this is false; goal objectives fold either
-   * way, since they are re-injected as text every round (see `runGoal`).
+   * steering messages fold their images only when this is false.
    */
   modelHasVision: boolean;
   /**
-   * Absolute path of this Session's GOAL.yaml (the composition layer derives it from the
-   * agent scratchpad — see `goalFilePath` in state/paths.ts). Goal mode
-   * (`run(input, { goal })`) is unavailable without it.
+   * Stop hooks consulted after every Task of a `run` call, and the spawner that honors a
+   * hook's `subagent` answer (see hooks/stop-hook.ts). Absent = none.
    */
-  goalFilePath?: string;
+  hooks?: SessionHooks;
   /**
-   * Project sandbox command policy (`[command_policy]` of `.project_config.toml`): a
-   * snapshot taken when the Agent built this Session, so the Agent's own file tools cannot
-   * reach the effective copy. `run` wraps the injected approval callback with it — the
-   * refusal happens at the approval boundary, above every approval mode and below no
-   * Human implementation. Absent = the factory rule set applies; `{ enabled: false }` opts
-   * out. Docs: /docs/configuration § "Command policy".
+   * Project sandbox command policy (`[command_policy]` of `.project_config.toml`), as a
+   * SOURCE answering with the running context's policy: command policy is strict-tier —
+   * the composition layer reads it from disk once per context open, so an edit applies at
+   * the next rotation. `run` wraps the injected approval callback with it — the refusal
+   * happens at the approval boundary, above every approval mode and below no Human
+   * implementation.
+   * Absent, or a source yielding nothing = the factory rule set applies;
+   * `{ enabled: false }` opts out. Docs: /docs/configuration § "Command policy".
    */
-  commandPolicy?: CommandPolicyConfig;
+  commandPolicy?: CommandPolicySource;
 }
 
-/** Options of a goal-mode `run` (`opts.goal`): present = the input starts a goal loop. */
-export interface GoalRunOptions {
-  /** Token budget; omitted or -1 (`UNLIMITED_BUDGET`) means no budget. */
-  budget?: number;
-  /** Hard cap on rounds — a runaway backstop, not a host knob (default 100; -1 disables; see goal-loop.ts). */
-  maxRounds?: number;
-}
-
-/** `Session.run` options: the engine's per-call options, plus goal mode. */
-export type SessionRunOptions = RunOptions & { goal?: GoalRunOptions };
+/** `Session.run` options: the engine's per-call options. */
+export type SessionRunOptions = RunOptions;
 
 /**
  * Awaits `work` unless `signal` aborts first — the abort side never cancels `work`
@@ -179,17 +184,31 @@ const TITLE_ASSISTANT_MATERIAL_LIMIT = 1000;
  * `[background_task_done]` block carries the structured facts, the body the display text —
  * what settled, then the tail of its yet-undelivered output. `sender: "harness"` marks the
  * non-human origin in the Trace.
+ *
+ * Built at DELIVERY time, not queue time, because the message must record how it reached the
+ * conversation and a queued event does not know that yet: the engine's mid-run drain stamps
+ * `delivery: "steering"` (injected into an already-started Task — the render and stats layers
+ * keep it inside that turn), while the host's idle take leaves the field off (the notice is
+ * the new task's own starting input and keeps its independent turn). The two deliveries are
+ * positionally identical in the Trace, so only this recorded stamp can tell them apart.
  */
-function backgroundDoneNotice(event: BackgroundTaskDoneEvent): OmniMessage {
+function backgroundDoneNotice(event: BackgroundTaskDoneEvent, delivery?: "steering"): OmniMessage {
   const what = event.kind === "command" ? "Background command" : "Background subagent";
   const idField = event.kind === "command" ? "process_id" : "subagent_id";
-  const verb = event.status === "completed" ? "finished" : "failed";
+  const verb =
+    event.status === "completed" ? "finished" : event.status === "stopped" ? "stopped" : "failed";
   const detail = event.detail ? ` — ${event.detail}` : "";
   const head = `${what} ${verb}: \`${event.label}\` (${idField} ${event.id})${detail}`;
   const body = event.output.trim() ? `${head}\n\n${event.output}` : head;
   return userText(
     buildBackgroundTaskDoneMessage(
-      { kind: event.kind, id: event.id, status: event.status, detail: event.detail },
+      {
+        kind: event.kind,
+        id: event.id,
+        status: event.status,
+        detail: event.detail,
+        ...(delivery ? { delivery } : {}),
+      },
       body,
     ),
     "harness",
@@ -242,7 +261,6 @@ export class Session {
   private abortedBootstrapRecords: OmniMessage[] = [];
   private readonly bootstrap: SessionConfig["bootstrap"];
   private readonly cancelBootstrap: (() => void) | undefined;
-  private readonly mcpServers: string[];
   /** Engine dependencies minus the LLM (which the bootstrap provides); kept whole so ensureReady can construct the engine late. */
   private readonly engineDeps: Omit<
     ConstructorParameters<typeof ContextEngine>[0],
@@ -250,12 +268,19 @@ export class Session {
   >;
   private readonly environment: EnvironmentInterface;
   private readonly trace?: TraceSink;
-  private readonly meta: OmniMessage;
+  /** session_meta of the context that is running: the first context's at construction, re-stamped by each context `openNextContext` opens (see `metaMessage`). */
+  private meta: OmniMessage;
   private readonly createBareLLM?: () => LLMInterface;
+  /** The Session's thinking level — buffered here until the engine exists, engine state afterwards (see the `thinkingLevel` accessors). */
+  private level?: ThinkingLevelName;
   private readonly imagesDir: string;
   private readonly modelHasVision: boolean;
-  private readonly goalFile?: string;
-  private readonly commandPolicy?: CommandPolicyConfig;
+  /** Stop hooks every `run` of this Session consults, and the spawner for their subagent answers (see SessionConfig.hooks). */
+  private readonly stopHooks: readonly StopHook[];
+  private readonly preToolUseHooks: readonly PreToolUseHook[];
+  private readonly userPromptHooks: readonly UserPromptHook[];
+  private readonly spawnSubagent?: HookSubagentSpawner;
+  private readonly commandPolicy?: CommandPolicySource;
   private metaWritten = false;
   /**
    * The image fold, bound to this Session's scratchpad — Session is the layer that knows both
@@ -271,14 +296,16 @@ export class Session {
   /** Material-frozen flag: becomes true once the first Task containing user text finishes; subsequent runs stop accumulating. */
   private titleMaterialFrozen = false;
   /**
-   * Background-task completion notices not yet delivered (harness user messages built from
-   * the Environment's completion events). Single source of truth for delivery: a running
-   * Task's engine drains it at every input-assembly boundary (yield + Trace write + request
-   * input); an idle Session fires `noticeListener` so the host can take the queue
-   * (`takeBackgroundNotices`) and submit it as an ordinary task — whichever consumes first,
-   * each notice is delivered exactly once. With neither, the next run's start drains it.
+   * Background-task completion events not yet delivered. Single source of truth for
+   * delivery: a running Task's engine drains it at every input-assembly boundary (yield +
+   * Trace write + request input); an idle Session fires `noticeListener` so the host can
+   * take the queue (`takeBackgroundNotices`) and submit it as an ordinary task — whichever
+   * consumes first, each notice is delivered exactly once. With neither, the next run's
+   * start drains it. The queue holds raw EVENTS: the harness user message is built by the
+   * consuming path, which is when the delivery mode is known (see backgroundDoneNotice —
+   * the engine drain stamps `delivery: steering`, the host take does not).
    */
-  private pendingNotices: OmniMessage[] = [];
+  private pendingNotices: BackgroundTaskDoneEvent[] = [];
   /** Idle-arrival signal for the host (see `onBackgroundNotice`); null until a host subscribes. */
   private noticeListener: (() => void) | null = null;
   /** Live background-subagent message subscriber (see `onBackgroundMessage`); null until a host subscribes — messages are display copies and drop without one. */
@@ -295,23 +322,37 @@ export class Session {
     this.metaWritten = config.metaAlreadyWritten ?? false;
     if (config.resumedHistory) this.resumedHistory = config.resumedHistory;
     if (config.createBareLLM) this.createBareLLM = config.createBareLLM;
+
     this.imagesDir = config.imagesDir;
     this.modelHasVision = config.modelHasVision;
-    if (config.goalFilePath) this.goalFile = config.goalFilePath;
+    this.stopHooks = config.hooks?.stop ?? [];
+    this.preToolUseHooks = config.hooks?.preToolUse ?? [];
+    this.userPromptHooks = config.hooks?.userPrompt ?? [];
+    if (config.hooks?.spawnSubagent) this.spawnSubagent = config.hooks.spawnSubagent;
     if (config.commandPolicy) this.commandPolicy = config.commandPolicy;
     this.bootstrap = config.bootstrap;
     this.cancelBootstrap = config.cancelBootstrap;
-    this.mcpServers = config.mcpServers;
     // The engine itself is built by ensureReady() on the first run, once the bootstrap has
     // produced the LLM: everything else it needs is captured here.
     this.engineDeps = {
       environment: config.environment,
       ...(config.trace ? { trace: config.trace } : {}),
       ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : {}),
-      // Context compaction: new LLM factory + resolved settings + writes session_meta (and
-      // tool_list_ready) at the start of the new Trace file after splitting.
-      ...(config.createLLM ? { createLLM: config.createLLM } : {}),
+      // Context compaction: the new-context factory + resolved settings; the engine writes the
+      // context's session_meta (and tool_list_ready) at the start of the new Trace file after
+      // splitting. The factory is wrapped so the Session's own meta follows the opened context:
+      // `metaMessage` must describe the context that is running, not the one that was.
+      ...(config.openNextContext
+        ? {
+            openNextContext: async (opts: OpenContextOptions): Promise<OpenedContext> => {
+              const opened = await config.openNextContext!(opts);
+              if (opened.sessionMeta) this.meta = opened.sessionMeta;
+              return opened;
+            },
+          }
+        : {}),
       ...(config.compaction ? { compaction: config.compaction } : {}),
+      ...(config.readCompaction ? { readCompaction: config.readCompaction } : {}),
       ...(config.initialEngineState ? { initialState: config.initialEngineState } : {}),
       // The engine assembles one input of its own — a steering message with images — and folds
       // it through the same converter `runTask` uses, failures included: a scratchpad that
@@ -322,9 +363,11 @@ export class Session {
       ...(config.modelHasVision ? {} : { foldInputImages: this.foldImages }),
       sessionMeta: this.meta,
       // Background completion notices: the engine pulls from the Session's queue at every
-      // input-assembly boundary (see pendingNotices for the exactly-once contract).
+      // input-assembly boundary (see pendingNotices for the exactly-once contract). This is
+      // the steering delivery path — the notice joins a Task that already exists — so the
+      // built message carries the `delivery: steering` stamp.
       backgroundNotices: {
-        drain: () => this.pendingNotices.splice(0),
+        drain: () => this.pendingNotices.splice(0).map((e) => backgroundDoneNotice(e, "steering")),
         pending: () => this.pendingNotices.length,
       },
     };
@@ -348,39 +391,130 @@ export class Session {
    * until a turn no longer produces a tool_call (Task ends) or it's aborted.
    * Docs: /docs/agent-loop § "The loop at a glance".
    *
-   * With `opts.goal` present, the same call runs **goal mode**: the input's text becomes the
-   * objective (attached images fold into `[attached image: …]` lines within it, whatever the
-   * model's vision — see `runGoal`), and the Session loops Tasks — each round's input is the
-   * `[goal]` protocol block followed by the text (round 1 verbatim, later rounds the objective)
-   * — until the goal file says stop, the budget runs out, or a round is cut off. Round inputs are
-   * yielded onto the stream before each round (a plain run never yields its own input), and
-   * the final message is exactly one `goal_finished` event carrying the outcome.
-   * Docs: /docs/goal-mode.
+   * When the Task ends, the Session's stop hooks are consulted (see hooks/stop-hook.ts):
+   * every answer is recorded as a `hook` event on the stream and in the Trace, and the first
+   * `continue` drives another Task inside this same call — its input is yielded first, as a
+   * user text message, since a plain run never yields its own input and hosts render the
+   * injected one from the stream. No `continue`, a cutoff (abort, LLM failure, the
+   * max_turns cap) or an aborted signal ends the call; the return value is the last Task's
+   * cutoff, exactly as for a single Task.
    */
-  async *run(newMessages: OmniMessage[], opts?: SessionRunOptions): AsyncGenerator<OmniMessage> {
+  /**
+   * Runs the named package's `user_prompt` hook — hooks run in core and nowhere else; the
+   * host calls this when it accepts a user prompt for the flow the package owns (the server
+   * does for a goal start, with `extras: { budget }`). The Session supplies its own id and
+   * scratchpad directory; the answer's `context` is the text the host sends right behind
+   * the user's message, stamped `sender: "harness"`. Returns null when the package is not
+   * installed or names no `user_prompt` command (the host's cue to refuse the flow); an
+   * empty answer is `{}`. No `hook` event is recorded — the expansion message is the record.
+   */
+  async runUserPromptHook(
+    name: string,
+    prompt: string,
+    extras?: Record<string, string | number | boolean>,
+  ): Promise<UserPromptHookResult | null> {
+    const hook = this.userPromptHooks.find((h) => h.name === name);
+    if (!hook) return null;
+    const result = await hook.run({
+      sessionId: this.sessionId,
+      scratchpadDir: this.imagesDir,
+      prompt,
+      ...(extras !== undefined ? { extras } : {}),
+    });
+    return result ?? {};
+  }
+
+  async *run(
+    newMessages: OmniMessage[],
+    opts?: SessionRunOptions,
+  ): AsyncGenerator<OmniMessage, RunCutoff | null> {
     // The sandbox command policy is applied here, at the Human boundary itself: the
     // injected callback is wrapped so a vetoed command is refused before the host is ever
     // asked, which is what makes the policy outrank every approval mode — no host, and no
-    // approval mode, gets a say. Wrapped once for both a plain Task and every goal round;
-    // a child Session wraps its own forwarded callback again, harmlessly. With no callback
-    // at all the engine denies everything anyway, so there is nothing to guard.
+    // approval mode, gets a say. Wrapped once for every Task of this call; a child Session
+    // wraps its own forwarded callback again, harmlessly. With no callback at all the
+    // engine denies everything anyway, so there is nothing to guard.
     if (opts?.approve) {
       opts = { ...opts, approve: withCommandPolicy(opts.approve, this.commandPolicy) };
     }
-    if (opts?.goal) {
-      // Rounds run with the caller's per-call options minus `goal` (each round is a plain Task).
-      const { goal, ...roundOpts } = opts;
-      yield* this.runGoal(newMessages, goal, roundOpts);
-      return;
+    // Pre-tool-use hooks ride the engine's consult seam (RunOptions.preToolUse): the
+    // engine records their events in stream order and applies the first decision before
+    // the approval callback. One rule is enforced here, where the command policy lives:
+    // a hook `allow` never overrides the policy — hook packages sit in agent-writable
+    // state, the policy is Project-owned security config — so a policy-vetoed allow is
+    // downgraded to no decision and the approval chain (policy outermost) answers.
+    if (this.preToolUseHooks.length > 0) {
+      const hooks = this.preToolUseHooks;
+      const signal = opts?.signal;
+      opts = {
+        ...opts,
+        preToolUse: async (tc) => {
+          const p = tc.payload;
+          const tracePath = this.trace?.currentPath?.();
+          const outcome = await runPreToolUseHooks(hooks, {
+            sessionId: this.sessionId,
+            ...(tracePath !== undefined ? { tracePath } : {}),
+            toolName: p.name,
+            toolCallId: p.tool_call_id,
+            argumentsJson: p.arguments,
+            ...(signal ? { signal } : {}),
+          });
+          if (
+            outcome.decision === "allow" &&
+            vetoForToolCall(p.name, p.arguments, this.commandPolicy?.()) !== null
+          ) {
+            return { ...outcome, decision: null };
+          }
+          return outcome;
+        },
+      };
     }
-    yield* this.runTask(newMessages, opts);
+    const approve = opts?.approve;
+    const spawn = this.spawnSubagent;
+    let input = newMessages;
+    for (;;) {
+      // Manual iteration (not for-await) so the engine's return value — how the Task ended —
+      // is read: a cutoff means the model never finished, which no `continue` may override.
+      const it = this.runTask(input, opts);
+      let cutoff: RunCutoff | null = null;
+      for (;;) {
+        const res = await it.next();
+        if (res.done) {
+          cutoff = res.value;
+          break;
+        }
+        yield res.value;
+      }
+      if (this.stopHooks.length === 0) return cutoff;
+      const tracePath = this.trace?.currentPath?.();
+      const outcome = await runStopHooks(
+        this.stopHooks,
+        {
+          sessionId: this.sessionId,
+          ...(tracePath !== undefined ? { tracePath } : {}),
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+        spawn ? (request) => spawn(request, approve) : undefined,
+      );
+      for (const ev of outcome.events) {
+        await this.writeTrace(ev, "hook event");
+        yield ev;
+      }
+      // A user's interruption outranks every hook: after a cutoff, or with the signal
+      // already aborted between Tasks, a `continue` is recorded but never run — an aborted
+      // engine would only hold the injected input as carry-over and leak it into the
+      // user's next message.
+      if (outcome.next === null || cutoff !== null || opts?.signal?.aborted) return cutoff;
+      input = [userText(outcome.next, "harness")];
+      yield input[0]!;
+    }
   }
 
-  /** The single-Task path (a goal round runs one of these per round). */
+  /** The single-Task path: every Task of a `run` call — a hook-continued one included — runs one of these. */
   private async *runTask(
     newMessages: OmniMessage[],
     opts?: RunOptions,
-  ): AsyncGenerator<OmniMessage> {
+  ): AsyncGenerator<OmniMessage, RunCutoff | null> {
     // Folded before Trace and title material, so the path lines are what gets recorded.
     if (!this.modelHasVision) newMessages = await this.foldImages(newMessages);
     // A previously aborted bootstrap dropped these before the engine existed: they lead
@@ -412,7 +546,7 @@ export class Session {
       this.abortedBootstrapRecords = [];
       // Carry the merged list, so repeated aborts keep accumulating exactly once each.
       this.carryOverInput = newMessages;
-      return;
+      return { kind: "abort", errorCode: "user_abort" };
     }
     // Self-captures title material (the title is derived from the first-turn
     // conversation text): while material isn't frozen yet, collect this call's user text and
@@ -429,7 +563,17 @@ export class Session {
         );
       }
     }
-    for await (const msg of this.engine!.run(newMessages, opts)) {
+    // Manual iteration (not for-await) so the engine's return value — how the run ended —
+    // propagates to this generator's own return.
+    const it = this.engine!.run(newMessages, opts);
+    let cutoff: RunCutoff | null = null;
+    for (;;) {
+      const res = await it.next();
+      if (res.done) {
+        cutoff = res.value;
+        break;
+      }
+      const msg = res.value;
       if (capture) {
         this.titleAssistantText = appendTitleText(
           this.titleAssistantText,
@@ -441,73 +585,76 @@ export class Session {
       yield msg;
     }
     if (capture && this.titleUserText.trim()) this.titleMaterialFrozen = true;
+    return cutoff;
   }
 
   /**
-   * First-run bootstrap: writes `session_meta`, resolves the toolset and builds the
-   * engine — streaming the phase as it happens. With MCP Servers configured, the connect
-   * + discovery wait is bracketed by one `mcp_connect_begin` / `mcp_connect_end` pair
-   * (overall status + per-server outcomes; the wall time is the pair's timestamp
-   * difference). The resolved toolset then flows as one `tool_list_ready` event — split
-   * out of session_meta precisely so the meta never has to wait for this phase.
+   * First-run bootstrap: writes `session_meta`, opens the first context and builds the
+   * engine — streaming the phase as it happens. The bootstrap publishes its records
+   * through `emit` — with MCP Servers configured, the `mcp_connect_begin` /
+   * `mcp_connect_end` pair around the connect + discovery wait (overall status +
+   * per-server outcomes; the wall time is the pair's timestamp difference), then the
+   * `tool_list_ready` carrying the resolved toolset (split out of session_meta precisely
+   * so the meta never has to wait for this phase) — and a merge queue turns them into
+   * live yields here while it runs: the same pump the engine's post-compaction opener
+   * uses, because opening the first context and opening a later one are one procedure.
    *
-   * The three messages are yielded live here, but their Trace writes are DEFERRED to the
-   * engine (ContextEngineDeps.bootstrapRecords): the engine writes them right after this
-   * run's input, so the connect phase belongs to the new turn in the Trace — after the
-   * user's message — instead of dangling before it (their earlier timestamps keep the
+   * The records are yielded live, but their Trace writes are DEFERRED to the engine
+   * (ContextEngineDeps.bootstrapRecords / toolList): the engine writes them right after
+   * this run's input, so the connect phase belongs to the new turn in the Trace — after
+   * the user's message — instead of dangling before it (their earlier timestamps keep the
    * file chronological, since the input message was created before the connect began).
    *
    * Returns false when `signal` aborts mid-bootstrap: the attempt is CANCELLED
    * (`cancelBootstrap` → the provider aborts pending connects and resets — the next run
-   * reconnects from scratch), the pair closes with `status: "aborted"`, and a standard
-   * abort event follows. The aborted records are stashed (abortedBootstrapRecords) for
-   * the caller, which writes the turn to the Trace itself — input first, then the pair
-   * and the abort — since no engine exists to do it; the input is also carried
-   * (carryOverInput) so the next run delivers it to the model without re-writing it.
-   * No-op returning true once the engine exists; a rejected
-   * bootstrap (unreadable resume history, LLM construction) throws to the caller, and a
-   * later run retries with a fresh attempt.
+   * reconnects from scratch), a connect the abort cut short is closed with a
+   * `status: "aborted"` end, and a standard abort event follows. The records are stashed
+   * (abortedBootstrapRecords) for the caller, which writes the turn to the Trace itself —
+   * input first, then the records — since no engine exists to do it; the input is also
+   * carried (carryOverInput) so the next run delivers it to the model without re-writing
+   * it. No-op returning true once the engine exists; a rejected bootstrap (unreadable
+   * resume history, LLM construction) throws to the caller, and a later run retries with
+   * a fresh attempt.
    */
   private async *ensureReady(signal?: AbortSignal): AsyncGenerator<OmniMessage, boolean> {
     await this.ensureMetaWritten();
     if (this.engine) return true;
     const records: OmniMessage[] = [];
-    if (this.mcpServers.length > 0) {
-      const begin = mcpConnectBegin(this.mcpServers);
-      yield begin;
-      records.push(begin);
-    }
-    const work = this.bootstrap();
-    const outcome = await raceAbort(work, signal);
-    if (outcome === "aborted") {
-      this.cancelBootstrap?.();
-      // The cancelled attempt settles on its own (rejection expected); keep it from
-      // surfacing as an unhandled rejection.
-      work.catch(() => {});
-      // Stashed (not written here) so the caller can put the run's INPUT first — the
-      // Trace stays chronological: input, pair, abort.
-      this.abortedBootstrapRecords = records.length > 0 ? [...records] : [];
-      if (this.mcpServers.length > 0) {
-        const end = mcpConnectEnd({ status: "aborted", results: [] });
-        yield end;
-        this.abortedBootstrapRecords.push(end);
+    const { queue, result: work } = pumpOpener((emit) => this.bootstrap({ emit }));
+    for (;;) {
+      const res = await raceAbort(queue.next(), signal);
+      if (res === "aborted") {
+        this.cancelBootstrap?.();
+        // The cancelled attempt settles on its own (rejection expected); anything it
+        // publishes after this point is dropped, exactly as its return value is.
+        work.catch(() => {});
+        // Stashed (not written here) so the caller can put the run's INPUT first — the
+        // Trace stays chronological: input, records, abort.
+        this.abortedBootstrapRecords = [...records];
+        // A connect the abort cut short never published its end: close the pair.
+        const hasType = (t: string): boolean =>
+          records.some((m) => (m.payload as { type?: string }).type === t);
+        if (hasType("mcp_connect_begin") && !hasType("mcp_connect_end")) {
+          const end = mcpConnectEnd({ status: "aborted", results: [] });
+          yield end;
+          this.abortedBootstrapRecords.push(end);
+        }
+        const aborted = abortEvent("user_abort");
+        yield aborted;
+        this.abortedBootstrapRecords.push(aborted);
+        return false;
       }
-      const aborted = abortEvent("user");
-      yield aborted;
-      this.abortedBootstrapRecords.push(aborted);
-      return false;
+      if (res.value === null) break;
+      records.push(res.value);
+      yield res.value;
     }
-    const { tools, llm, mcp } = outcome.value;
-    if (this.mcpServers.length > 0) {
-      const end = mcpConnectEnd({
-        status: mcp.some((r) => r.status !== "completed") ? "failed" : "completed",
-        results: mcp,
-      });
-      yield end;
-      records.push(end);
-    }
-    const toolsMsg = toolListReady(tools);
-    yield toolsMsg;
+    const { llm } = await work;
+    // The opener's toolset record rides as the engine's `toolList` (first-run write +
+    // rotation rewrite); the connect pair — everything else — as bootstrapRecords.
+    const toolsMsg = records.findLast(
+      (m) => (m.payload as { type?: string }).type === "tool_list_ready",
+    );
+    const connectRecords = records.filter((m) => m !== toolsMsg);
     // One-shot skip list: inputs carried from an aborted bootstrap were already written
     // to the Trace by the abort path — the engine re-delivers them (model context) but
     // must not re-write them. Exact-envelope match, each consumed once.
@@ -528,84 +675,17 @@ export class Session {
             ...(baseTrace.rotate ? { rotate: () => baseTrace.rotate!() } : {}),
           }
         : baseTrace;
-    // toolsMsg rides as `toolList` alone (first-run write + rotation rewrite); the
-    // records array carries only the connect pair — one message, one carrier.
     this.engine = new ContextEngine({
       ...this.engineDeps,
       ...(trace !== undefined ? { trace } : {}),
       llm,
-      toolList: toolsMsg,
-      bootstrapRecords: records,
+      ...(toolsMsg !== undefined ? { toolList: toolsMsg } : {}),
+      bootstrapRecords: connectRecords,
     });
+    // A level assigned before the first run was buffered on the Session: hand it to the
+    // engine now that it exists, ahead of the first turn request.
+    if (this.level !== undefined) this.engine.setThinkingLevel(this.level);
     return true;
-  }
-
-  /**
-   * The goal-mode branch of `run`: validates the input, folds any attached images into the
-   * objective, then drives the goal loop, running each round through the single-Task path with
-   * the same per-call options (approval, signal, thinking level). The loop's terminal
-   * `goal_finished` event is additionally written to the Trace (best-effort, like session_meta)
-   * so the goal's end survives with its conversation.
-   *
-   * Images fold here whether or not the model has vision, because the objective is re-injected
-   * as the text of every round's `[goal]` block — an image message has nowhere to sit in that.
-   * Sending it in round 1 alone would leave later rounds pointing at something compaction has
-   * since dropped, while the objective still reads correct; a path line survives every round
-   * and every compaction, and the model pays for the picture only when it looks. The lines go
-   * at the end of the text, where goal-loop's `stripLeadingMarkerBlocks` leaves them alone.
-   *
-   * Text is required and checked before the fold: a picture alone doesn't state a goal.
-   */
-  private async *runGoal(
-    newMessages: OmniMessage[],
-    goal: GoalRunOptions,
-    opts: RunOptions,
-  ): AsyncGenerator<OmniMessage> {
-    if (!this.goalFile) {
-      throw new Error("Goal mode is unavailable: this Session has no goal file path configured.");
-    }
-    const isUserText = (m: OmniMessage): boolean => {
-      const p = m.payload as { type?: string; role?: string; text?: string };
-      return m.type === "model_msg" && p.type === "text" && p.role === "user" && !!p.text?.trim();
-    };
-    // The objective itself. Checked before the fold, which only ever appends to a user text —
-    // so once this passes, the joined text below cannot come out empty.
-    if (!newMessages.some(isUserText)) {
-      throw new Error("Goal mode requires a non-empty text objective.");
-    }
-    const folded = await this.foldImages(newMessages);
-    const texts: string[] = [];
-    for (const m of folded) {
-      const p = m.payload as { type?: string; role?: string; text?: string };
-      // The fold has already turned the images into text, so anything left that isn't user
-      // text was never one of the two kinds goal mode accepts.
-      if (m.type !== "model_msg" || p.type !== "text" || p.role !== "user" || !p.text) {
-        throw new Error("Goal mode accepts user text and images only (the objective).");
-      }
-      texts.push(p.text);
-    }
-    const text = texts.join("\n").trim();
-    const loop = runGoalLoop(
-      { run: (msgs) => this.runTask(msgs, opts) },
-      {
-        text,
-        goalFilePath: this.goalFile,
-        ...(goal.budget !== undefined ? { budget: goal.budget } : {}),
-        ...(goal.maxRounds !== undefined ? { maxRounds: goal.maxRounds } : {}),
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      },
-    );
-    for await (const msg of loop) {
-      if (goalFinishedOf(msg) && this.trace) {
-        try {
-          await this.trace.write(msg);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`[trace] goal_finished write failed: ${message}\n`);
-        }
-      }
-      yield msg;
-    }
   }
 
   /**
@@ -695,7 +775,7 @@ export class Session {
     // nothing to compact (the server renders this reason as a 409 `nothing_to_compact`).
     const init = this.engineDeps.initialState;
     return compactAvailability({
-      configured: Boolean(this.engineDeps.compaction && this.engineDeps.createLLM),
+      configured: Boolean(this.engineDeps.compaction && this.engineDeps.openNextContext),
       sessionTurns: init?.sessionTurns ?? 0,
       fromCompaction: init?.fromCompaction ?? false,
     });
@@ -749,12 +829,37 @@ export class Session {
     });
   }
 
-  /** Queries a tool's permission level (for the frontend to determine permission mode); returns undefined for unknown tools. */
+  /**
+   * The Session's thinking level — the SOFT-limited runtime parameter as plain state: an
+   * assignment rides the very next LLM request (mid-context, even mid-Task), unlike the
+   * prompt, toolset and model, which never change between a context's open and its close —
+   * and nothing records it in the Trace. The live value is engine state
+   * (`ContextEngine.setThinkingLevel`), buffered on the Session until the engine exists;
+   * contexts keep their opening base (the creation option, else the Agent config) for
+   * compaction requests and as the fallback while nothing was ever assigned. The cost of
+   * the softness is the provider's cached context — changing the level invalidates the
+   * cached messages — so a host lets the user know at the picker that compacting first is
+   * recommended (the Web menu note, the CLI `/thinking` reply).
+   * Callers: the Web App's in-chat picker (PATCH), the CLI's `--thinking` / `/thinking`.
+   */
+  get thinkingLevel(): ThinkingLevelName | undefined {
+    return this.level;
+  }
+  set thinkingLevel(level: ThinkingLevelName) {
+    this.level = level;
+    this.engine?.setThinkingLevel(level);
+  }
+
+  /**
+   * A tool's permission level (what the read-only approval mode auto-approves by);
+   * undefined for unknown tools. Strict-tier: answers from the running context's toolset —
+   * rebuilt at every rotation — so a permission edit applies when the next context opens.
+   */
   toolPermission(name: string): ToolPermission | undefined {
     return this.environment.toolPermission(name);
   }
 
-  /** This Session's session_meta message (used e.g. by host tools to forward nested-session metadata to a parent session). */
+  /** The running context's session_meta message — the first context's until a compaction opens another (used e.g. by host tools to forward nested-session metadata to a parent session). */
   get metaMessage(): OmniMessage {
     return this.meta;
   }
@@ -783,9 +888,55 @@ export class Session {
     return this.environment.hasRunningBackgroundSubagents?.() ?? false;
   }
 
-  /** Queues a background completion event as a harness user notice; a running Task delivers it at the next boundary, otherwise the host is signaled (see pendingNotices). */
+  /** All live subagent child sessions of this Session's Environment, for a host UI's subagents panel (see EnvironmentInterface.listBackgroundSubagents). */
+  listBackgroundSubagents(): BackgroundSubagentInfo[] {
+    return this.environment.listBackgroundSubagents?.() ?? [];
+  }
+
+  /**
+   * Host-initiated message to one child session by its Session id — the user's input on the
+   * child, whatever its state: steering while it runs, a follow-up run while it is idle, a
+   * revival when it is no longer live (see EnvironmentInterface.sendToBackgroundSubagent).
+   * The human (panel) and the model (input_subagent) converge on the same channel.
+   */
+  async sendToBackgroundSubagent(
+    childSessionId: string,
+    messages: OmniMessage[],
+    opts?: SubagentMessageOptions,
+  ): Promise<SubagentMessageOutcome> {
+    return (
+      (await this.environment.sendToBackgroundSubagent?.(childSessionId, messages, opts)) ?? "gone"
+    );
+  }
+
+  /** Host-initiated abort of one child session's current run — the session survives for follow-ups (see EnvironmentInterface.abortBackgroundSubagentRun). */
+  abortBackgroundSubagentRun(childSessionId: string): boolean {
+    return this.environment.abortBackgroundSubagentRun?.(childSessionId) ?? false;
+  }
+
+  /** Host-initiated pin of one live child session's thinking level — the child's own `thinkingLevel`, applied from its next LLM request (see EnvironmentInterface.setBackgroundSubagentThinkingLevel); false when the child is not live. */
+  setBackgroundSubagentThinkingLevel(childSessionId: string, level: ThinkingLevelName): boolean {
+    return this.environment.setBackgroundSubagentThinkingLevel?.(childSessionId, level) ?? false;
+  }
+
+  /** Attaches the host's session-lifetime fallback approval sink for child sessions (see EnvironmentInterface.setSubagentApprovalFallback). */
+  setSubagentApprovalFallback(approve: ApproveFn): void {
+    this.environment.setSubagentApprovalFallback?.(approve);
+  }
+
+  /** Attaches the single listener for subagent run-state changes; the host re-reads `listBackgroundSubagents` on each ping (see EnvironmentInterface.setSubagentStateListener). */
+  onSubagentState(listener: () => void): void {
+    this.environment.setSubagentStateListener?.(listener);
+  }
+
+  /** Attaches the single listener for background-task state changes; the host re-reads `listBackgroundCommands` / `listBackgroundSubagents` on each ping (see EnvironmentInterface.setBackgroundStateListener). */
+  onBackgroundState(listener: () => void): void {
+    this.environment.setBackgroundStateListener?.(listener);
+  }
+
+  /** Queues a background completion event; a running Task delivers it at the next boundary, otherwise the host is signaled (see pendingNotices). */
   private handleBackgroundDone(event: BackgroundTaskDoneEvent): void {
-    this.pendingNotices.push(backgroundDoneNotice(event));
+    this.pendingNotices.push(event);
     if (!(this.engine?.isTaskRunning ?? false)) this.noticeListener?.();
   }
 
@@ -802,11 +953,13 @@ export class Session {
 
   /**
    * Takes the queued background completion notices (harness user messages) for submission as
-   * a task's input. Empties the queue — the caller owns delivery of what it took; anything
-   * queued after this call is signaled/drained separately.
+   * a task's input — the notices become that task's starting input, so they carry no
+   * `delivery` stamp and keep their independent turn in every render layer. Empties the
+   * queue — the caller owns delivery of what it took; anything queued after this call is
+   * signaled/drained separately.
    */
   takeBackgroundNotices(): OmniMessage[] {
-    return this.pendingNotices.splice(0);
+    return this.pendingNotices.splice(0).map((e) => backgroundDoneNotice(e));
   }
 
   /** Whether completion notices are still queued (hosts use it to keep a Session's runtime entry alive until they are delivered). */

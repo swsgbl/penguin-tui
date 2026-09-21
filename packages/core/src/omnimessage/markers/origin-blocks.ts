@@ -10,6 +10,8 @@
  */
 import { dualFormPatterns, markerBlock, matchDualForm } from "./block.js";
 import { MARKER_TAGS, TITLE_NOISE_TAGS } from "./tags.js";
+import { isHarnessInput } from "../types.js";
+import type { OmniMessage } from "../types.js";
 
 /**
  * Strips every **leading** machine-prefixed block (a skill invocation, a handoff /
@@ -18,8 +20,9 @@ import { MARKER_TAGS, TITLE_NOISE_TAGS } from "./tags.js";
  *
  *     "[use_skills]\nskills: web-design\n[/use_skills]\n\nfix the layout"  →  "fix the layout"
  *
- * Used where a prefixed input doubles as user-facing content — e.g. the goal loop deriving
- * the objective (re-injected each round, recorded in GOAL.yaml) from the round-1 input.
+ * Used where a prefixed input doubles as user-facing content — e.g. the goal route deriving
+ * the objective from the round-1 input before handing it to the goal plugin, which records it
+ * in the Session's GOAL.json and restates it each round.
  */
 export function stripLeadingMarkerBlocks(text: string): string {
   let out = text;
@@ -292,10 +295,24 @@ export interface BackgroundTaskDone {
   kind: "command" | "subagent";
   /** The registry handle the model already holds: `process_id` or `subagent_id`. */
   id: string;
-  /** Terminal status of the run. */
-  status: "completed" | "failed";
+  /**
+   * Terminal status of the run. `stopped` is a command somebody ended on purpose (a stop
+   * signal from outside, a capacity eviction): settled, but nothing to react to — see the
+   * block's leading sentence, which tells the model so in as many words.
+   */
+  status: "completed" | "failed" | "stopped";
   /** One-line terminal detail (exit code / signal / subagent note); empty when there is none. */
   detail: string;
+  /**
+   * How the notice reached the conversation. `"steering"` = the engine injected it into an
+   * already-started Task at an input-assembly boundary (the steering delivery path — stamped
+   * at delivery time, since a queued notice does not know yet which path will consume it);
+   * absent = the notice IS a task's starting input (the host launched a task with it while
+   * the session sat idle). The two deliveries are positionally identical in the Trace — both
+   * sit between a `request_end` and the next `request_begin` — so this recorded field is the
+   * only way render and stats layers can tell "same turn" from "independent turn".
+   */
+  delivery?: "steering";
 }
 
 /**
@@ -310,11 +327,14 @@ export function buildBackgroundTaskDoneMessage(done: BackgroundTaskDone, body: s
   const block = markerBlock(
     MARKER_TAGS.backgroundTaskDone,
     [
-      "Automatic notification from the harness, not the user: a background task you started has finished.",
+      done.status === "stopped"
+        ? "Automatic notification from the harness, not the user: a background task you started was stopped on purpose — someone ended it, it did not crash. Do not restart it unless you are asked to."
+        : "Automatic notification from the harness, not the user: a background task you started has finished.",
       `kind: ${done.kind}`,
       `id: ${done.id}`,
       `status: ${done.status}`,
       ...(done.detail ? [`detail: ${done.detail}`] : []),
+      ...(done.delivery ? [`delivery: ${done.delivery}`] : []),
     ].join("\n"),
   );
   return body ? `${block}\n\n${body}` : block;
@@ -336,14 +356,31 @@ export function parseBackgroundTaskDoneMessage(
   const m = matchDualForm(BACKGROUND_DONE_PATTERNS, text);
   if (!m || m.index !== 0) return null;
   const done: BackgroundTaskDone = { kind: "command", id: "", status: "completed", detail: "" };
-  for (const [key, value] of fieldLines(m[1]!, ["kind", "id", "status", "detail"])) {
+  for (const [key, value] of fieldLines(m[1]!, ["kind", "id", "status", "detail", "delivery"])) {
     if (key === "kind" && (value === "command" || value === "subagent")) done.kind = value;
     else if (key === "id") done.id = value;
-    else if (key === "status" && (value === "completed" || value === "failed")) done.status = value;
+    else if (
+      key === "status" &&
+      (value === "completed" || value === "failed" || value === "stopped")
+    )
+      done.status = value;
     else if (key === "detail") done.detail = value;
+    else if (key === "delivery" && value === "steering") done.delivery = value;
   }
   if (!done.id) return null;
   return { done, rest: text.slice(m[0].length).replace(/^\n+/, "") };
+}
+
+/**
+ * Whether a user text is a background completion notice that was steered into a running Task
+ * (`delivery: steering` on its `[background_task_done]` block). The shared predicate behind
+ * every "what is one turn" implementation — the Web stream reducer, the outline, the server's
+ * message-window scanner and trace analysis — which all must treat such a notice like
+ * steering: inside the current Task, never starting a new one. A notice without the field is
+ * a task's own starting input and keeps its independent turn.
+ */
+export function isSteeredBackgroundNotice(text: string): boolean {
+  return parseBackgroundTaskDoneMessage(text)?.done.delivery === "steering";
 }
 
 // ---------------------------------------------------------------------------
@@ -366,4 +403,16 @@ export function parseBackgroundTaskDoneMessage(
  */
 export function isWholeOriginBlock(text: string): boolean {
   return parseHandoffMessage(text) !== null || parseModelSwitchMessage(text) !== null;
+}
+
+/**
+ * Whether a message is a user text a hook put into the loop: a stop hook's `continue`
+ * input, or a user_prompt hook's expansion context the host sent behind the user's message
+ * (goal mode's round protocol) — the harness-stamped inputs that open a round of their own.
+ * A background-task completion notice shares the stamp but is a report riding inside a
+ * round, so it is excluded by its block.
+ */
+export function isHookInput(msg: OmniMessage): boolean {
+  if (!isHarnessInput(msg)) return false;
+  return parseBackgroundTaskDoneMessage((msg.payload as { text: string }).text) === null;
 }

@@ -9,11 +9,11 @@
  * detected to exist.
  * Docs: /docs/configuration § "Environment variables".
  */
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SERVER_PORT, resolveRoot } from "@prismshadow/penguin-core";
+import { checkoutCliEntry } from "./services/cli-shim.js";
 
 export interface ServerConfig {
   /** Local data root directory (shared with the SDK/CLI). */
@@ -41,24 +41,33 @@ export interface ServerConfig {
   previewOrigin: string | null;
   /**
    * Fixed initial password for the seeded built-in admin (PENGUIN_SEED_ADMIN_PASSWORD),
-   * used by automated tests and e2e; null (the norm) makes the seed generate a random
-   * `penguin-<4 digits>` password, printed once to the server console. In desktop mode
-   * an unpinned value resolves to a FULLY random password instead (never printed):
-   * sign-in there goes through the shell's one-shot token, so nobody needs to read the
-   * seed.
+   * used by automated tests and e2e. Null is the norm: the seed then generates a random
+   * password that is hashed and discarded unseen, and the account is claimed through the
+   * first-login link instead.
    */
   seedAdminPassword: string | null;
-  /** Login session validity period (7 days). */
+  /** Login session validity period (30 days). */
   authSessionTtlMs: number;
-  /** Sliding renewal threshold: if the remaining validity is below this value when validation succeeds, it's renewed to the full TTL (renews under 6 days). */
+  /**
+   * Sliding renewal threshold: a session validated with less than this much left is renewed to
+   * the full TTL. Set one day below the TTL, so any session used at least a day after it was
+   * issued renews — in practice a session in regular use never expires, and the TTL is the
+   * idle timeout.
+   */
   authSessionRenewMs: number;
   /**
    * Desktop mode (PENGUIN_DESKTOP_TOKEN): the per-launch token minted by the desktop
-   * shell. Non-null enables the one-shot desktop-login and Bearer-token shutdown
+   * shell. Non-null enables the one-shot claim link and the Bearer-token shutdown
    * endpoints and requires a loopback HOST — desktop mode passes the token through a
    * URL, which must never leave the machine.
    */
   desktopToken: string | null;
+  /**
+   * Whether `penguin server|web` supervises this process (PENGUIN_SUPERVISED=1) and relaunches
+   * it when it exits with core's SERVER_RESTART_EXIT_CODE — what makes the web UI's "restart
+   * to update" possible. False under a direct server start, a dev run, or the desktop shell.
+   */
+  supervised: boolean;
   /**
    * Port announcement file (PENGUIN_PORT_FILE): after the listener is up, the actual
    * bound port is written here — the supervising process's way to learn the port when
@@ -69,10 +78,27 @@ export interface ServerConfig {
    * Trust `x-forwarded-proto` from the request (PENGUIN_TRUST_PROXY=1). Off by default:
    * the header is caller-supplied, so on a non-loopback bind an untrusted caller could
    * set it to `https` to walk through the hot-update network gate (hmr/routes.ts) while
-   * actually speaking plaintext. Enable this only behind a reverse proxy that terminates
-   * TLS and either sets or strips the header itself before it reaches this process.
+   * actually speaking plaintext — or get session cookies stamped `Secure` over plain HTTP,
+   * which the browser then never sends back (a sign-in that never takes). Enable this only
+   * behind a reverse proxy that terminates TLS and either sets or strips the header itself
+   * before it reaches this process; an HTTPS deployment that leaves it off issues session
+   * cookies WITHOUT the `Secure` flag (auth/middleware.ts cookieOptions).
    */
   trustProxy: boolean;
+  /**
+   * The CLI entry script this harness offers to the Agents it runs — the file the
+   * `<root>/bin/penguin` shim execs (see services/cli-shim.ts). `PENGUIN_CLI_ENTRY` when
+   * set: `penguin server|web` exports its own entry there, and the desktop shell passes
+   * the bundled one to the server it forks. Otherwise the entry of the checkout this
+   * server was started from, when it has a built one. Null = no CLI to offer, and no shim
+   * is written.
+   *
+   * Related to but wider than the self-update endpoint's use of the same variable
+   * (http/routes/version.ts), which accepts only an INSTALLED entry it can re-run as
+   * `penguin update`: a checkout has no release to update to, but its CLI is exactly the
+   * one an Agent working on that checkout should be running.
+   */
+  cliEntry: string | null;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -89,6 +115,16 @@ function defaultWebDist(): string {
   const bundled = path.resolve(here, "..", "web-dist");
   if (fs.existsSync(bundled)) return bundled;
   return path.resolve(here, "..", "..", "web", "dist");
+}
+
+/**
+ * The CLI entry of the checkout this server module lives in, resolved from the module's
+ * own location (`packages/server/src/…` under tsx, `packages/server/dist/…` when built,
+ * the desktop shell's bundle in a source desktop run — all reached by the same walk to the
+ * workspace root). Null outside a checkout, and null when its CLI has not been built.
+ */
+function defaultCliEntry(): string | null {
+  return checkoutCliEntry(path.dirname(fileURLToPath(import.meta.url)));
 }
 
 /**
@@ -110,7 +146,7 @@ function normalizePreviewOrigin(raw: string | undefined): string | null {
   return url.origin;
 }
 
-/** Parses server config from environment variables (PORT / HOST / PENGUIN_HOME / PENGUIN_WEB_DIST / PENGUIN_WEB_DB / PENGUIN_PREVIEW_ORIGIN / PENGUIN_SEED_ADMIN_PASSWORD / PENGUIN_DESKTOP_TOKEN / PENGUIN_PORT_FILE / PENGUIN_TRUST_PROXY). */
+/** Parses server config from environment variables (PORT / HOST / PENGUIN_HOME / PENGUIN_WEB_DIST / PENGUIN_WEB_DB / PENGUIN_PREVIEW_ORIGIN / PENGUIN_SEED_ADMIN_PASSWORD / PENGUIN_DESKTOP_TOKEN / PENGUIN_PORT_FILE / PENGUIN_TRUST_PROXY / PENGUIN_CLI_ENTRY). */
 export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const root = env.PENGUIN_HOME ?? resolveRoot();
   // An empty PORT string is treated as unset (the common `.env` case of an empty
@@ -133,17 +169,14 @@ export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): Serve
     dbPath: env.PENGUIN_WEB_DB ?? path.join(root, "web.db"),
     webDist: env.PENGUIN_WEB_DIST ?? defaultWebDist(),
     previewOrigin: normalizePreviewOrigin(env.PENGUIN_PREVIEW_ORIGIN),
-    // An empty/whitespace value is treated as unset (→ random seed password). Desktop
-    // mode without a pinned value seeds a FULLY random password rather than the
-    // printable penguin-<4 digits>: desktop sign-in goes through the shell's token, so
-    // the seed never needs to be read — and index.ts deliberately does not print it.
-    seedAdminPassword:
-      env.PENGUIN_SEED_ADMIN_PASSWORD?.trim() ||
-      (desktopToken !== null ? randomBytes(24).toString("base64url") : null),
-    authSessionTtlMs: 7 * DAY_MS,
-    authSessionRenewMs: 6 * DAY_MS,
+    // An empty/whitespace value is treated as unset, which leaves the seed to generate one.
+    seedAdminPassword: env.PENGUIN_SEED_ADMIN_PASSWORD?.trim() || null,
+    authSessionTtlMs: 30 * DAY_MS,
+    authSessionRenewMs: 29 * DAY_MS,
     desktopToken,
     portFile: env.PENGUIN_PORT_FILE?.trim() || null,
     trustProxy: env.PENGUIN_TRUST_PROXY === "1",
+    supervised: env.PENGUIN_SUPERVISED === "1",
+    cliEntry: env.PENGUIN_CLI_ENTRY?.trim() || defaultCliEntry(),
   };
 }

@@ -12,10 +12,9 @@ import { LoginPage } from "./pages/login";
 import { ChatPage } from "./features/chat/chat-page";
 import { AgentsPage } from "./features/agents/agents-page";
 import { AgentSettingsPage } from "./features/agents/agent-settings-page";
-import { SkillsPage } from "./features/skills/skills-page";
+import { PluginsPage } from "./features/plugins/plugins-page";
 import { ModelsPage } from "./features/models/models-page";
 import { UsagePage } from "./features/usage/usage-page";
-import { TracesPage } from "./features/traces/traces-page";
 import { BenchmarkPage } from "./features/benchmark/benchmark-page";
 import { TerminalPage } from "./features/terminal/terminal-page";
 
@@ -70,10 +69,11 @@ export function AppRouter() {
           <Route path="/chat/:sessionId?" element={<ChatPage />} />
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/agents/:agentId" element={<AgentSettingsPage />} />
-          <Route path="/skills" element={<SkillsPage />} />
+          <Route path="/plugins" element={<PluginsPage />} />
           <Route path="/models" element={<ModelsPage />} />
+          {/* Admin-only server-side (403 otherwise); the sidebar hides the row for
+              everyone else, so a member only ever reaches this by typing the URL. */}
           <Route path="/usage" element={<UsagePage />} />
-          <Route path="/traces" element={<TracesPage />} />
           <Route path="/benchmark" element={<BenchmarkPage />} />
           {/* System settings and user management live in the settings dialog now (see
               SettingsDialog); their old routes fall through to the catch-all. */}

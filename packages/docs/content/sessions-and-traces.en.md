@@ -81,14 +81,14 @@ When tool output exceeds `maxOutputLength`, Trace records the same bounded head,
 The Trace is the single source of truth for recovery — there is no separate session database to keep in sync. `resumeSession` works as follows:
 
 1. Locate the highest-index Trace file of the Session;
-2. Read the runtime configuration from its `session_meta` — model, system prompt, Workspace — all immutable for the lifetime of the Session;
+2. Read the runtime configuration from its `session_meta` — the model and the Workspace, immutable for the lifetime of the Session, and the system prompt and thinking level that context opened with;
 3. Replay the committed history into a fresh LLM context;
 4. Reconstruct the carry-over (undelivered tool outputs, interruption markers) plus turn and Token counters;
 5. Continue appending to the same Trace file.
 
 Recovery requires that the Workspace and the model still exist. What recovery guarantees is structural legality: only committed turns are replayed, with `tool_call` / `tool_call_output` pairing intact; incomplete model output (thinking, text) is allowed to be lost. A truncated last line left by an abnormal process exit is tolerated and ignored; a malformed line in the middle of a file (e.g. in a file damaged before writer appends were serialized) is skipped with a diagnostic on stderr, and every parseable record is kept. See `packages/core/src/trace/resume.ts`.
 
-Special case: if the latest Trace file ends with a completed compaction, that context is closed as a whole — resume starts from an empty context; in summarize mode the `[context_summary]` is reconstructed and prepended to the first input after resume (old Traces using the earlier angle-bracket `<summary>` form are still understood).
+Special case: if the latest Trace file ends with a completed compaction, that context is closed as a whole — resume starts from an empty context; in summarize mode the `[context_summary]` is reconstructed and prepended to the first input after resume (old Traces using the earlier angle-bracket `<summary>` form are still understood). That empty context is opened like any context a compaction opens: assembled whole from the current Agent State — prompt, toolset, vault and run settings — rather than from the closed file's recorded prompt (see [Compaction](/agent-loop)). An open context, by contrast, keeps the prompt its file recorded; its tools, Environment and vault can only come from the current Agent State, since the Trace records no executable configuration.
 
 ## Model switch (/model)
 
@@ -100,4 +100,4 @@ Each content message's opaque provider `fidelity` payload (thinking signatures, 
 
 ## Observability
 
-Every approval decision (`approval_decision`), abort (`abort`), compaction (`compaction_begin` / `compaction_end`), and `token_usage` lands in the Trace as an event. The Web Trace view and the usage/cost statistics are both derived from this same data — there is no second source of truth; see the [Web App Guide](/web-app). The approval mechanism itself is covered in [Tools & Approval](/tools). Trace files can also be moved across deployments from the Web Traces page: any file can be exported (downloaded verbatim as JSONL) and imported back under an Agent — an import whose session id already exists under that Agent is rejected, so an imported file always becomes index 001 of a new Session.
+Every approval decision (`approval_decision`), abort (`abort`), compaction (`compaction_begin` / `compaction_end`), and `token_usage` lands in the Trace as an event. The Web Trace view and the usage/cost statistics are both derived from this same data — there is no second source of truth — and priced by the same rule: the Project's current rates for the model, at the tier each request's own timestamp fell in, so a Trace file's per-turn costs add up to what the conversation toolbar and the cost center show for the same requests; see the [Web App Guide](/web-app). The approval mechanism itself is covered in [Tools & Approval](/tools). Trace files can also be moved across deployments: a conversation's Trace panel exports the selected file (downloaded verbatim as JSONL), and System settings → General imports one back under an Agent — an import whose session id already exists under that Agent is rejected, so an imported file always becomes index 001 of a new Session.

@@ -7,8 +7,12 @@ the source tree).
 ## Unit tests
 
 ```sh
-corepack pnpm --filter @prismshadow/penguin-cli test     # 329 tests; 47 cover the TUI
+corepack pnpm --filter @prismshadow/penguin-cli test     # 31 files / 436 tests
 ```
+
+**Locale quirk:** upstream tests assert English `t.*` strings, and `defaultMessages()`
+resolves from the environment — on a zh-CN machine run with `PENGUIN_LANG=en` or 13
+`server-commands.test.ts` cases fail on translated output. Not a code path difference.
 
 Pure modules are tested directly (`width`, `transcript`, `editor`, `keymap`,
 `slash-menu`, `model-picker`, `sgr-mouse`, `Screen.enter/exit` byte contract). Two
@@ -39,13 +43,15 @@ Two suites drive the **deployed global `penguin` binary** through a real pseudo-
 
 | Suite | Checks | Covers |
 | --- | --- | --- |
-| `tui-e2e-full.py` | 38 | boot, `/` menu, pickers (open/filter/Enter/reopen), `/model` full matrix, `/agent`, `/skills`, `/lang` toggle+persist, steering, real model round trip with `[stats]`, history, paste, scroll, restart persistence (fresh boot model + registry `PENGUIN_LANG`), clean exit |
+| `tui-e2e-global.py` | 8 | boot (banner, rounded box, placeholder, footer), spinner during a real run, real model round trip, `/lang zh` live switch, clean exit |
+| `tui-e2e-full.py` | 38 | boot, `/` menu, pickers (open/filter/Enter/reopen), `/model` full matrix, `/agent`, `/skills`, `/lang` toggle+persist, steering, real model round trip, history, paste, scroll, restart persistence (fresh boot model + registry `PENGUIN_LANG`), clean exit |
 | `tui-e2e-extra.py` | 24 | Ctrl+J newline, Ctrl-C clear/interrupt/exit-confirm, PgUp/PgDn, `/thinking` picker, `/verbose`, `/clear`, zh cold boot, 12-row terminal menu capping, non-TTY refusal + exit code |
 
-Run (needs the `pywinpty` venv; pass a `.cmd` or `.js` entry point):
+Run (needs the `pywinpty` venv — rebuilt 2026-09-14 at `G:\KimiData\kimi\workspace\.e2e-venv`;
+pass a `.cmd` or `.js` entry point):
 
 ```sh
-"C:\Users\hongfu\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe" tui-e2e-full.py  "C:\Users\hongfu\.penguin\bin\penguin.cmd"
+"G:\KimiData\kimi\workspace\.e2e-venv\Scripts\python.exe" tui-e2e-global.py
 ```
 
 E2E authoring rules (each one cost a debugging session):
@@ -56,6 +62,11 @@ E2E authoring rules (each one cost a debugging session):
   scrolls it out of the viewport before the first poll; assert on the tail.
 - The bare-Escape hold is 60 ms: sleep after sending Esc before typing more.
 - Two Enters in one write race the async command loop; write them separately.
+- The transcript is quiet (no `[stats]` line since tui-v0.2.1), and the last spinner
+  frame stays painted after the task ends: detect "run finished" by the reply text
+  arriving, then WAIT (~4 s) before sending commands — the reply streams before the
+  task settles, and a command typed mid-run is (correctly) steering or an intercepted
+  slash command, not an immediate action.
 
 ## Manual smoke
 

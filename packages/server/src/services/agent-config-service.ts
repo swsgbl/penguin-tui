@@ -20,6 +20,7 @@ import {
   LEGACY_VAULT_SECTION,
   agentsMdPath,
   applyKernelUpdate,
+  atomicWriteFile,
   isKernelOutdated,
   agentStateDir,
   agentStateVersion,
@@ -36,6 +37,7 @@ import {
   resolveMCPServer,
   saveAgentVault,
   systemConfigPath,
+  THINKING_LEVEL_NAMES,
 } from "@prismshadow/penguin-core";
 import type {
   MCPServerConfig,
@@ -49,6 +51,7 @@ import type {
   AgentModelConfigDto,
   AgentCompactionConfigDto,
   AgentMemoryConfigDto,
+  AgentHooksConfigDto,
   AgentSchedulesConfigDto,
   AgentSkillsConfigDto,
   AgentVaultConfigDto,
@@ -66,14 +69,6 @@ import {
 } from "../http/validate.js";
 import { maskApiKey } from "./project-config-service.js";
 
-const THINKING_LEVELS: readonly ThinkingLevelName[] = [
-  "none",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
 const COMPACTION_MODES = ["summarize", "discard"] as const;
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -155,6 +150,7 @@ export class AgentConfigService {
     const vault = asRecord(parsed.vault);
     const skills = asRecord(parsed.skills);
     const schedules = asRecord(parsed.schedules);
+    const hooks = asRecord(parsed.hooks);
     const tools = asRecord(parsed.tools);
 
     let agentsMd = "";
@@ -218,6 +214,9 @@ export class AgentConfigService {
       prompt: typeof schedules.prompt === "string" ? schedules.prompt : DEFAULT_SCHEDULES_PROMPT,
       templateHasPlaceholder: hasSchedulesPlaceholder(systemPrompt),
     };
+    // The hook switch has no prompt half and no template fact: hook packages are scripts run
+    // at the loop's hook points, never text in the context.
+    const hooksDto: AgentHooksConfigDto = { enabled: hooks.enabled !== false };
     // Kernel stamp: reported literally (null = predates the mechanism), with the current
     // generation and the outdated verdict beside it, so the client renders the update hint
     // without knowing core's KERNEL_VERSION.
@@ -237,6 +236,7 @@ export class AgentConfigService {
       vault: vaultDto,
       skills: skillsDto,
       schedules: schedulesDto,
+      hooks: hooksDto,
       toolsBuiltin: Array.isArray(tools.builtin) ? (tools.builtin as ToolDefinitionConfig[]) : [],
       mcpServers: Array.isArray(tools.mcpServers) ? (tools.mcpServers as MCPServerConfig[]) : [],
     };
@@ -265,7 +265,9 @@ export class AgentConfigService {
       await this.applyConfigUpdate(projectId, agentId, req.config);
     }
     if (req.agentsMd !== undefined) {
-      await fs.writeFile(agentsMdPath(this.root, projectId, agentId), req.agentsMd, "utf8");
+      await atomicWriteFile(agentsMdPath(this.root, projectId, agentId), req.agentsMd, {
+        followSymlinks: true,
+      });
     }
   }
 
@@ -284,8 +286,9 @@ export class AgentConfigService {
 
   /**
    * Smart-merges the config up to the current defaults generation (core's applyKernelUpdate):
-   * leaves still carrying a recorded generation's default follow the new defaults, user
-   * customizations are kept and reported; the config is stamped with the new kernel version.
+   * a settings tab still carrying a recorded generation's default follows the new defaults,
+   * a tab the user changed is kept whole and reported; the config is stamped with the new
+   * kernel version.
    * The destructive full-refresh alternative stays resetConfig.
    */
   async kernelUpdate(projectId: string, agentId: string): Promise<AgentKernelUpdateResponse> {
@@ -328,7 +331,7 @@ export class AgentConfigService {
       );
       setIfProvided(
         ["model", "thinking_level"],
-        optionalEnum(model, "thinkingLevel", THINKING_LEVELS),
+        optionalEnum(model, "thinkingLevel", THINKING_LEVEL_NAMES),
       );
       setIfProvided(
         ["model", "timeoutMs"],
@@ -374,6 +377,11 @@ export class AgentConfigService {
       setIfProvided(["schedules", "enabled"], optionalBoolean(schedules, "enabled"));
       setIfProvided(["schedules", "prompt"], optionalString(schedules, "prompt"));
     }
+    // The hook switch is the one section that governs behavior rather than the context: with
+    // it off a new Session assembles no hooks, while the packages stay installed on disk.
+    if (cfg.hooks !== undefined) {
+      setIfProvided(["hooks", "enabled"], optionalBoolean(asRecord(cfg.hooks), "enabled"));
+    }
     if (cfg.toolsBuiltin !== undefined) {
       doc.setIn(["tools", "builtin"], validateToolsBuiltin(cfg.toolsBuiltin));
     }
@@ -381,7 +389,7 @@ export class AgentConfigService {
       doc.setIn(["tools", "mcpServers"], validateMcpServers(cfg.mcpServers));
     }
 
-    await fs.writeFile(yamlPath, doc.toString(), "utf8");
+    await atomicWriteFile(yamlPath, doc.toString(), { followSymlinks: true });
   }
 
   /**

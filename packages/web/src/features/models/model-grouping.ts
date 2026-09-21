@@ -9,9 +9,22 @@
  * the MODEL_PROVIDERS definition. Empty groups aren't returned, except the custom group,
  * which is always shown when there's no search query (rendered even when empty, to host
  * the generic "add model" entry point).
+ *
+ * That automatic sequence is the DEFAULT, not the last word: every entry point takes an
+ * optional `groupOrder` — the user's dragged arrangement, stored per Project by
+ * model-group-order.ts — and applies it to the assembled group list. An empty order is
+ * the identity, so a profile that has never dragged a group sees exactly the catalog
+ * order. Storage stays out of this module: the caller loads the array and passes it in.
  */
-import { MODEL_PROVIDERS } from "@prismshadow/penguin-core/model-catalog";
+import {
+  MODEL_PROVIDERS,
+  catalogEntryFor,
+  effectivePricing,
+  offPeakAt,
+} from "@prismshadow/penguin-core/model-catalog";
 import type { ModelProviderInfo } from "@prismshadow/penguin-core/model-catalog";
+
+import { orderModelGroups } from "./model-group-order";
 
 /** Paired model reference (same shape as the server DTO's ModelRefDto; a model is always referenced as (provider, modelId)). */
 export interface ModelRefValue {
@@ -54,6 +67,24 @@ export function matchesQuery(row: ModelRowLike, query: string): boolean {
   );
 }
 
+/** The user-defined group ids present in `rows` (anything not in the catalog list), sorted by name. */
+function userGroupIds(rows: readonly ModelRowLike[]): string[] {
+  return [
+    ...new Set(rows.map((r) => r.provider).filter((p) => !MODEL_PROVIDERS.some((k) => k.id === p))),
+  ].sort();
+}
+
+/**
+ * Every group key the library can show, in its automatic order: the built-in providers in
+ * MODEL_PROVIDERS order — **including the ones holding no models**, which groupModelRows
+ * drops from the render — then the user-defined groups. This is the sequence a group drop
+ * is committed against, so a group that happens to be empty today keeps its catalog place
+ * instead of arriving as a newcomer the first time a model is added to it.
+ */
+export function allGroupKeys(rows: readonly ModelRowLike[]): string[] {
+  return [...MODEL_PROVIDERS.map((p) => p.id), ...userGroupIds(rows)];
+}
+
 export interface ProviderGroup<T extends ModelRowLike> {
   provider: ModelProviderInfo;
   rows: T[];
@@ -64,10 +95,17 @@ export interface ProviderGroup<T extends ModelRowLike> {
  * follow MODEL_PROVIDERS order (the custom group is returned even when empty, when there's
  * no search query); user-defined groups each form their own group, sorted by name and
  * appended after custom.
+ *
+ * `groupOrder` then rearranges that list: groups it names take its order, groups it does
+ * not keep their automatic order and TRAIL (orderModelGroups — a group the user just
+ * created appears where the control that created it sits, at the bottom of the page).
+ * Reordering happens before empty groups are dropped, so a stored key for a group holding
+ * no models costs nothing and is not visible.
  */
 export function groupModelRows<T extends ModelRowLike>(
   rows: T[],
   query: string,
+  groupOrder: readonly string[] = [],
 ): ProviderGroup<T>[] {
   const searching = query.trim() !== "";
   const filtered = rows.filter((r) => matchesQuery(r, query));
@@ -75,28 +113,26 @@ export function groupModelRows<T extends ModelRowLike>(
     provider,
     rows: filtered.filter((r) => r.provider === provider.id),
   }));
-  const extraIds = [
-    ...new Set(
-      filtered.map((r) => r.provider).filter((p) => !MODEL_PROVIDERS.some((k) => k.id === p)),
-    ),
-  ].sort();
-  const extras = extraIds.map((id) => ({
+  const extras = userGroupIds(filtered).map((id) => ({
     provider: userProviderInfo(id),
     rows: filtered.filter((r) => r.provider === id),
   }));
-  return [...builtin, ...extras].filter(
-    (g) => g.rows.length > 0 || (!searching && g.provider.id === "custom"),
-  );
+  const ordered = orderModelGroups([...builtin, ...extras], (g) => g.provider.id, groupOrder);
+  return ordered.filter((g) => g.rows.length > 0 || (!searching && g.provider.id === "custom"));
 }
 
 /**
  * Flattens the library grouping into one ordered list (the chat model dropdown uses this):
  * rows ordered exactly as the model page shows them — built-in provider groups in
- * MODEL_PROVIDERS order, then user-defined groups, custom last; in-group row order
- * preserved.
+ * MODEL_PROVIDERS order (custom last), then user-defined groups, with `groupOrder` applied
+ * on top; in-group row order preserved. Passing the page's stored order here is what keeps
+ * "exactly as the model page shows them" true once a user has dragged their groups.
  */
-export function orderModelsLikeLibrary<T extends ModelRowLike>(rows: T[]): T[] {
-  return groupModelRows(rows, "").flatMap((g) => g.rows);
+export function orderModelsLikeLibrary<T extends ModelRowLike>(
+  rows: T[],
+  groupOrder: readonly string[] = [],
+): T[] {
+  return groupModelRows(rows, "", groupOrder).flatMap((g) => g.rows);
 }
 
 /**
@@ -142,6 +178,90 @@ export function isFreeModel(
   );
 }
 
+/**
+ * The three price buckets as the page carries them: the DTO's numbers, or the model page's
+ * string-typed edit fields ("" = unpriced) — the same pair of shapes isFreeModel accepts.
+ */
+export interface PricingBucketsLike {
+  cacheRead?: number | string;
+  cacheWrite?: number | string;
+  output?: number | string;
+}
+
+/** The discount decoration for one model card, and the price it makes the row cost right now. */
+export interface DiscountedPrice {
+  /** Whole-percent rate off list, as the badge shows it (50 for a half-price row). */
+  percent: number;
+  /**
+   * What the seller bills for this row right now, in USD per million tokens — the figure the
+   * card prints. For a flat promotion this is the stored price, already discounted at sync
+   * time; for a scheduled one the stored price is the peak price and this is the reduced rate.
+   */
+  billed: { cacheRead: number; cacheWrite: number; output: number };
+  /** True when the rate is a time-of-day one, so the badge can explain when it applies. */
+  scheduled: boolean;
+}
+
+/** One bucket as a finite number, or undefined for an unpriced ("" / absent) field. */
+function bucketValue(v: number | string | undefined): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (v === undefined || v.trim() === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * The discount decoration for one model row, or undefined for a row that carries none.
+ *
+ * A row qualifies only when its (provider, modelId) names a catalog entry on a promotion AND
+ * its stored price is still exactly the price that entry expects to be stored. Prices are
+ * editable, and a hand-typed number has nothing to do with the seller's list price — marking it
+ * would invent a saving the user is not getting. The same guard covers a Project that has not
+ * run "sync presets" yet: its rows still hold whatever price they were created with.
+ *
+ * Which price that is differs by promotion kind, and the difference is the point:
+ *
+ * - A **flat** promotion is a single rate the seller bills until it lapses, so `sync presets`
+ *   bakes it in and the stored number is already the discounted one.
+ * - A **scheduled** one changes twice a day. Baking it in would put a number on disk that meant
+ *   something different an hour later, and would make re-syncing rewrite prices by the clock —
+ *   so the peak price is stored and the reduction is applied here, against `now`. Inside the
+ *   peak windows the row is simply at list price and carries no mark at all.
+ */
+export function discountedPrice(
+  row: ModelRowLike & PricingBucketsLike,
+  now: Date = new Date(),
+): DiscountedPrice | undefined {
+  const entry = catalogEntryFor(row.provider, row.modelId);
+  if (entry?.pricing === undefined) return undefined;
+  const schedule = entry.offPeakDiscount;
+  const rate = schedule?.rate ?? entry.discount;
+  // A fraction off, so only (0, 1) says anything: `effectivePricing` already ignores 0, and a
+  // badge built from a value outside that range reads as `-0%`, `-100%` beside a "Free" tag, or
+  // `--20%`. A stray 0 is the plausible one — the field's own doc says a lapsed promotion is one
+  // field to delete, and deleting a digit is the near miss.
+  if (rate === undefined || rate <= 0 || rate >= 1) return undefined;
+  const expected = schedule !== undefined ? entry.pricing : effectivePricing(entry);
+  if (expected === undefined) return undefined;
+  const same =
+    bucketValue(row.cacheRead) === expected.cache_read &&
+    bucketValue(row.cacheWrite) === expected.cache_write &&
+    bucketValue(row.output) === expected.output;
+  if (!same) return undefined;
+  if (schedule !== undefined && !offPeakAt(schedule, now)) return undefined;
+  const billed = effectivePricing(entry, now);
+  if (billed === undefined) return undefined;
+  return {
+    percent: Math.round(rate * 100),
+    billed: {
+      cacheRead: billed.cache_read,
+      cacheWrite: billed.cache_write,
+      output: billed.output,
+    },
+    scheduled: schedule !== undefined,
+  };
+}
+
 export interface VisibleChatModelsOptions {
   /** true = list every model (the dropdown's expanded "show all" state). */
   showAll: boolean;
@@ -150,6 +270,8 @@ export interface VisibleChatModelsOptions {
   selected?: ModelRefValue | null;
   /** Project default model: always visible even without a configured key. */
   defaultModel?: ModelRefValue | null;
+  /** The models page's stored group order; omitted = the catalog's automatic order. */
+  groupOrder?: readonly string[];
 }
 
 /**
@@ -160,9 +282,9 @@ export interface VisibleChatModelsOptions {
  */
 export function visibleChatModels<T extends ModelCredentialRowLike>(
   models: T[],
-  { showAll, query, selected, defaultModel }: VisibleChatModelsOptions,
+  { showAll, query, selected, defaultModel, groupOrder }: VisibleChatModelsOptions,
 ): T[] {
-  const ordered = orderModelsLikeLibrary(models);
+  const ordered = orderModelsLikeLibrary(models, groupOrder);
   const keep =
     showAll || !ordered.some(hasConfiguredKey)
       ? ordered

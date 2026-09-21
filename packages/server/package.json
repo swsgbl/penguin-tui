@@ -1,6 +1,6 @@
 {
   "name": "@prismshadow/penguin-server",
-  "version": "0.2.4",
+  "version": "0.2.11",
   "type": "module",
   "description": "PenguinHarness web server: multi-user authentication and authorization, Session execution with SSE streaming, and usage accounting, built on @prismshadow/penguin-core.",
   "license": "Apache-2.0",
@@ -18,6 +18,10 @@
       "types": "./dist/api/types.d.ts",
       "import": "./dist/api/types.js"
     },
+    "./machine-status": {
+      "types": "./dist/machine-status.d.ts",
+      "import": "./dist/machine-status.js"
+    },
     "./lock": {
       "types": "./dist/lock.d.ts",
       "import": "./dist/lock.js"
@@ -33,6 +37,22 @@
     "./hmr/manifest": {
       "types": "./dist/hmr/manifest.d.ts",
       "import": "./dist/hmr/manifest.js"
+    },
+    "./version-report": {
+      "types": "./dist/version-report.d.ts",
+      "import": "./dist/version-report.js"
+    },
+    "./auth-token": {
+      "types": "./dist/auth-token.d.ts",
+      "import": "./dist/auth-token.js"
+    },
+    "./secret-file": {
+      "types": "./dist/secret-file.d.ts",
+      "import": "./dist/secret-file.js"
+    },
+    "./extension": {
+      "types": "./dist/extension/index.d.ts",
+      "import": "./dist/extension/index.js"
     }
   },
   "main": "./dist/index.js",
@@ -49,20 +69,24 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.0.5",
+    "@larksuiteoapi/node-sdk": "^1.73.0",
     "@prismshadow/penguin-core": "workspace:*",
-    "@prismshadow/penguin-skills": "workspace:*",
     "@xterm/headless": "^5.5.0",
     "dotenv": "^17.0.0",
     "fflate": "^0.8.3",
     "hono": "^4.12.34",
     "node-pty": "^1.1.0",
+    "remark-gfm": "^4.0.0",
+    "remark-parse": "^11.0.0",
     "smol-toml": "^1.3.0",
     "tar": "^7.5.21",
     "undici": "^7.29.0",
+    "unified": "^11.0.5",
     "ws": "^8.18.3",
     "yaml": "^2.5.0"
   },
   "devDependencies": {
+    "@types/mdast": "^4.0.4",
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.1",
     "tsup": "^8.3.0",

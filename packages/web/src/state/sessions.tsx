@@ -27,6 +27,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import type { ReactNode } from "react";
 import type {
   ServerEvent,
+  SessionBackgroundTasks,
   SessionCategory,
   SessionCategoryCounts,
   SessionInfo,
@@ -41,7 +42,10 @@ import {
   SIDEBAR_PAGE_SIZE,
   sessionCategory,
   splitPage,
+  workspaceGroupKey,
+  workspaceGroupQuery,
 } from "../lib/session-grouping";
+import { noteScheduleEvent } from "../features/schedules/schedule-store";
 import { useProject } from "./project";
 
 interface SessionsContextValue {
@@ -53,14 +57,30 @@ interface SessionsContextValue {
   countsByAgent: ReadonlyMap<string, SessionCategoryCounts>;
   /** agentId → the same totals broken down by Workspace path (workspace-mode groups read their own share from it; maintained like countsByAgent). */
   workspaceCountsByAgent: ReadonlyMap<string, Readonly<Record<string, SessionCategoryCounts>>>;
-  /** Whether a pair's first page has been fetched (false = the folder shows nothing because nothing was asked for yet). */
-  isLoadedFor: (agentId: string, category: SessionCategory) => boolean;
-  /** Whether the server still holds unfetched Sessions of a category for an Agent — an unloaded pair answers from the counts. */
-  hasMoreFor: (agentId: string, category: SessionCategory) => boolean;
+  /** agentId → each Workspace path's newest Session `createdAt` from the last list fetch: what places a workspace-mode group before any of its rows are loaded. */
+  workspaceLatestByAgent: ReadonlyMap<string, Readonly<Record<string, string>>>;
+  /**
+   * Whether a pair's first page has been fetched (false = the folder shows nothing because
+   * nothing was asked for yet). `workspaceGroup` asks about ONE group's own stream, which
+   * is paged separately from the Agent's whole one.
+   */
+  isLoadedFor: (agentId: string, category: SessionCategory, workspaceGroup?: string) => boolean;
+  /** Whether the server still holds unfetched Sessions of a category for an Agent (or for one of its Workspace groups) — an unloaded pair answers from the counts. */
+  hasMoreFor: (agentId: string, category: SessionCategory, workspaceGroup?: string) => boolean;
+  /**
+   * Whether the list is still being assembled — including the window where the Agent set it
+   * is fetched for is itself being refetched (a Project switch clears it). Consumers gate
+   * their "no sessions" empty state on this, so it must not read false while the answer is
+   * merely not known yet.
+   */
   loading: boolean;
   reload: () => Promise<void>;
-  /** Fetches a category's first page for each given unloaded Agent and the next page for each loaded one with more (no-op otherwise). */
-  loadMoreFor: (agentIds: string[], category: SessionCategory) => Promise<void>;
+  /** Fetches a category's first page for each given unloaded Agent and the next page for each loaded one with more (no-op otherwise); `workspaceGroup` pages that group's own stream instead of the Agent's whole one. */
+  loadMoreFor: (
+    agentIds: string[],
+    category: SessionCategory,
+    workspaceGroup?: string,
+  ) => Promise<void>;
   /** Prepend to the list on success (draft materialized by the first message, or explicit creation via dialog). */
   add: (session: SessionInfo) => void;
   /** Remove from the list in place after deletion (also tombstones the id — see isDeleted). */
@@ -82,10 +102,6 @@ interface SessionsContextValue {
   setStatus: (sessionId: string, status: SessionStatus, row?: LiveRowFields) => void;
   /** session_title server event → update the title in place. */
   setTitle: (sessionId: string, title: string) => void;
-  /** Whether CLI-created Sessions are listed too (persisted per user; default off = the list is served from the DB without Trace scanning). */
-  showCliSessions: boolean;
-  /** Flip the CLI-session preference: persists it and refetches the whole list under the new filter. */
-  setShowCliSessions: (value: boolean) => void;
 }
 
 /**
@@ -100,8 +116,34 @@ export interface LiveRowFields {
 
 const SessionsContext = createContext<SessionsContextValue | null>(null);
 
-/** Page-state key of one (Agent, category) pair ("\0" never appears in Agent ids). */
-const pageKey = (agentId: string, category: SessionCategory) => `${agentId}\0${category}`;
+/**
+ * Page-state key of one (Agent, category, Workspace-group) triple. The scope is the
+ * server's query form of a group (workspaceGroupQuery) — a path or the temp sentinel —
+ * and "" means the Agent's whole stream, which is what Agent and time grouping page down.
+ * "\0" appears in none of the three (the merged temp group's own key does contain one,
+ * which is exactly why the query form is what gets stored).
+ */
+const pageKey = (agentId: string, category: SessionCategory, scope = "") =>
+  `${agentId}\0${category}\0${scope}`;
+
+/** Every list category, in the order the store loads them (active eagerly, the folders on demand). */
+const ALL_CATEGORIES: readonly string[] = ["active", ...FOLDER_CATEGORIES];
+
+/** The triple a page key names, or null if it is not one (never, in practice — a guard for the reload scan). */
+function parsePageKey(
+  key: string,
+): { agentId: string; category: SessionCategory; scope: string } | null {
+  const parts = key.split("\0");
+  if (parts.length !== 3) return null;
+  const [agentId, category, scope] = parts as [string, string, string];
+  return ALL_CATEGORIES.includes(category)
+    ? { agentId, category: category as SessionCategory, scope }
+    : null;
+}
+
+/** Scope string of a Workspace group (undefined / "" = the Agent's whole stream). */
+const scopeOf = (workspaceGroup?: string) =>
+  workspaceGroup === undefined || workspaceGroup === "" ? "" : workspaceGroupQuery(workspaceGroup);
 
 /** One pair's paging cursor. */
 interface PagePosition {
@@ -133,20 +175,26 @@ interface SessionsStoreState {
   pageState: ReadonlyMap<string, PagePosition>;
   countsByAgent: ReadonlyMap<string, SessionCategoryCounts>;
   workspaceCountsByAgent: ReadonlyMap<string, Readonly<Record<string, SessionCategoryCounts>>>;
+  workspaceLatestByAgent: ReadonlyMap<string, Readonly<Record<string, string>>>;
   loading: boolean;
-  // "Show CLI sessions" preference: server-persisted per user (ui_prefs); hydrated once by the
-  // Provider on mount, default off. Changing it makes the Provider's reset effect refetch the
-  // whole list under the new filter.
-  showCliSessions: boolean;
 
   reload: () => Promise<void>;
-  loadMoreFor: (agentIds: string[], category: SessionCategory) => Promise<void>;
+  loadMoreFor: (
+    agentIds: string[],
+    category: SessionCategory,
+    workspaceGroup?: string,
+  ) => Promise<void>;
   add: (session: SessionInfo) => void;
   remove: (sessionId: string) => void;
   replace: (session: SessionInfo) => void;
   setStatus: (sessionId: string, status: SessionStatus, row?: LiveRowFields) => void;
   setTitle: (sessionId: string, title: string) => void;
-  setShowCliSessions: (value: boolean) => void;
+  /**
+   * Live background-task counts of one row, from the user channel's `session_background`;
+   * undefined clears the field the way the server omits it at zero. The row's mark and the
+   * chat header's count both read the field, so this is the one write that moves them.
+   */
+  setBackgroundTasks: (sessionId: string, tasks: SessionBackgroundTasks | undefined) => void;
 }
 
 /**
@@ -200,38 +248,50 @@ export function createSessionsStore() {
       pageState: new Map(),
       countsByAgent: new Map(),
       workspaceCountsByAgent: new Map(),
+      workspaceLatestByAgent: new Map(),
       loading: true,
-      showCliSessions: false,
 
       reload: async () => {
-        const { projectId, agentIds, showCliSessions } = get();
+        const { projectId, agentIds } = get();
+        // No context to fetch against yet. `loading` is deliberately left alone rather than
+        // cleared: nothing was loaded, so reporting "done" here would be a lie — and one the
+        // empty state renders. The Provider's reset step raised it and a later reload,
+        // once an Agent set exists, is what clears it.
         if (!projectId || agentIds.length === 0) return;
         const g = ++gen;
         set({ loading: true });
         try {
           const results = await Promise.all(
             agentIds.map(async (agentId) => {
-              // Active first page (with per-category totals) always; plus the first page of
-              // every folder category already on screen — a reload triggered by a server
-              // event must refresh, not blank, an open folder.
-              const categories: SessionCategory[] = [
-                "active",
-                ...FOLDER_CATEGORIES.filter((cat) => get().pageState.has(pageKey(agentId, cat))),
+              // The Agent's whole-stream active first page (with per-category totals)
+              // always; plus the first page of every other pair already on screen — an open
+              // folder, and each Workspace group paging its own stream — because a reload
+              // triggered by a server event must refresh them, not blank them.
+              const pairs: { category: SessionCategory; scope: string }[] = [
+                { category: "active", scope: "" },
               ];
+              for (const key of get().pageState.keys()) {
+                const parsed = parsePageKey(key);
+                if (parsed === null || parsed.agentId !== agentId) continue;
+                if (parsed.category === "active" && parsed.scope === "") continue;
+                pairs.push({ category: parsed.category, scope: parsed.scope });
+              }
               try {
                 const pages = await Promise.all(
-                  categories.map(async (category) => {
+                  pairs.map(async ({ category, scope }) => {
                     const res = await api.listSessions(projectId, agentId, {
                       offset: 0,
                       limit: SIDEBAR_PAGE_SIZE + 1,
                       category,
-                      ...(category === "active" ? { withCounts: true } : {}),
-                      ...(showCliSessions ? { cli: true } : {}),
+                      ...(scope === "" ? {} : { workspaceGroup: scope }),
+                      ...(category === "active" && scope === "" ? { withCounts: true } : {}),
                     });
                     return {
                       category,
+                      scope,
                       counts: res.counts,
                       workspaceCounts: res.workspaceCounts,
+                      workspaceLatest: res.workspaceLatest,
                       ...splitPage(res.sessions, SIDEBAR_PAGE_SIZE),
                     };
                   }),
@@ -252,14 +312,16 @@ export function createSessionsStore() {
             string,
             Readonly<Record<string, SessionCategoryCounts>>
           >();
+          const nextWorkspaceLatest = new Map<string, Readonly<Record<string, string>>>();
           for (const r of results) {
             for (const p of r.pages) {
-              nextPageState.set(pageKey(r.agentId, p.category), {
+              nextPageState.set(pageKey(r.agentId, p.category, p.scope), {
                 hasMore: p.hasMore,
                 fetched: p.items.length,
               });
               if (p.counts) nextCounts.set(r.agentId, p.counts);
               if (p.workspaceCounts) nextWorkspaceCounts.set(r.agentId, p.workspaceCounts);
+              if (p.workspaceLatest) nextWorkspaceLatest.set(r.agentId, p.workspaceLatest);
               for (const s of p.items) {
                 if (!seen.has(s.sessionId)) {
                   seen.add(s.sessionId);
@@ -273,6 +335,7 @@ export function createSessionsStore() {
             pageState: nextPageState,
             countsByAgent: nextCounts,
             workspaceCountsByAgent: nextWorkspaceCounts,
+            workspaceLatestByAgent: nextWorkspaceLatest,
           });
         } finally {
           if (g === gen) set({ loading: false });
@@ -287,31 +350,61 @@ export function createSessionsStore() {
        * created since the last page still shifts server offsets, so appended rows are
        * deduplicated by sessionId (a short page is fine — `hasMore` comes from the server
        * response, and the next click continues from the advanced cursor).
+       *
+       * `workspaceGroup` pages ONE group's own server stream instead of the Agent's whole
+       * one, under its own cursor: this is what keeps a Workspace group's "load more" from
+       * consuming the page its siblings were about to read and moving their rows on screen.
+       * Rows land in the same pool either way — a scope only decides which stream is being
+       * walked, so the pool absorbs any overlap by sessionId.
        */
-      loadMoreFor: async (agentIds, category) => {
-        const { projectId, showCliSessions } = get();
+      loadMoreFor: async (agentIds, category, workspaceGroup) => {
+        const { projectId } = get();
         if (!projectId) return;
+        const scope = scopeOf(workspaceGroup);
         const targets = [...new Set(agentIds)].filter((agentId) => {
-          const position = get().pageState.get(pageKey(agentId, category));
+          const position = get().pageState.get(pageKey(agentId, category, scope));
+          // An unloaded pair: the Agent's own totals still decide whether asking is worth a
+          // request. A scoped pair cannot consult them (they are not broken down by group
+          // here), so it always gets its first page — the caller only asks for a group it
+          // has reason to believe holds rows.
           if (position === undefined)
-            return (get().countsByAgent.get(agentId)?.[category] ?? 0) > 0;
+            return scope !== "" || (get().countsByAgent.get(agentId)?.[category] ?? 0) > 0;
           return position.hasMore;
         });
         if (targets.length === 0) return;
         const g = gen;
+        /**
+         * Rows of this (Agent, category, group) already in the pool. They arrived on pages of
+         * the Agent's whole stream, and a prefix of that stream cut by Workspace is a prefix
+         * of the group's stream — so the count doubles as the offset a FIRST scoped fetch
+         * starts from. Without it that fetch would re-read rows the group already shows and
+         * the click would appear to do nothing.
+         */
+        const loadedInScope = (agentId: string, group: string) =>
+          get().sessions.filter(
+            (s) =>
+              s.agentId === agentId &&
+              sessionCategory(s) === category &&
+              workspaceGroupKey(s.workspace) === group,
+          ).length;
         const results = await Promise.all(
           targets.map(async (agentId) => {
-            const offset = get().pageState.get(pageKey(agentId, category))?.fetched ?? 0;
+            const position = get().pageState.get(pageKey(agentId, category, scope));
+            const offset =
+              position?.fetched ??
+              (workspaceGroup === undefined || workspaceGroup === ""
+                ? 0
+                : loadedInScope(agentId, workspaceGroup));
             try {
               const fetched = (
                 await api.listSessions(projectId, agentId, {
                   offset,
                   limit: SIDEBAR_PAGE_SIZE + 1,
                   category,
-                  ...(showCliSessions ? { cli: true } : {}),
+                  ...(scope === "" ? {} : { workspaceGroup: scope }),
                 })
               ).sessions;
-              return { agentId, ...splitPage(fetched, SIDEBAR_PAGE_SIZE) };
+              return { agentId, offset, ...splitPage(fetched, SIDEBAR_PAGE_SIZE) };
             } catch {
               // Transient failure: leave the pair's state untouched (still unloaded / still
               // has-more), so the affordance stays and the user can retry.
@@ -327,10 +420,12 @@ export function createSessionsStore() {
         const prevPageState = get().pageState;
         const nextPageState = new Map(prevPageState);
         for (const r of ok) {
-          const key = pageKey(r.agentId, category);
+          const key = pageKey(r.agentId, category, scope);
           nextPageState.set(key, {
             hasMore: r.hasMore,
-            fetched: (prevPageState.get(key)?.fetched ?? 0) + r.items.length,
+            // A first scoped fetch started at the rows the group already held (see
+            // loadedInScope), so the cursor advances from where it actually read.
+            fetched: (prevPageState.get(key)?.fetched ?? r.offset) + r.items.length,
           });
         }
         set({
@@ -455,11 +550,29 @@ export function createSessionsStore() {
         });
       },
 
-      setShowCliSessions: (value) => {
-        set({ showCliSessions: value });
-        // Fire-and-forget: PUT /me/prefs merges shallowly; a lost write only costs persistence,
-        // the in-memory toggle already took effect.
-        void api.putPrefs({ showCliSessions: value }).catch(() => undefined);
+      /**
+       * Same drop rule as `setStatus` and `setTitle`: an unlisted id is ignored, and equal
+       * counts leave the array untouched (a ping that changed nothing must not re-render every
+       * row). Zero is stored as absence — the same shape a list fetch returns — so the
+       * "has background work" test stays one `backgroundTasks !== undefined` check everywhere.
+       */
+      setBackgroundTasks: (sessionId, tasks) => {
+        const prev = get().sessions;
+        const target = prev.find((s) => s.sessionId === sessionId);
+        if (!target) return;
+        const cur = target.backgroundTasks;
+        const same =
+          cur === undefined || tasks === undefined
+            ? cur === tasks
+            : cur.processes === tasks.processes && cur.subagents === tasks.subagents;
+        if (same) return;
+        set({
+          sessions: prev.map((s) => {
+            if (s.sessionId !== sessionId) return s;
+            const { backgroundTasks: _dropped, ...rest } = s;
+            return tasks === undefined ? rest : { ...rest, backgroundTasks: tasks };
+          }),
+        });
       },
     };
   });
@@ -509,6 +622,20 @@ export function applyUserEvent(
     store.getState().setTitle(ev.sessionId, ev.title);
     return;
   }
+  // A Session's background work changed — a command promoted past its yield window, a
+  // process that exited or was stopped, a background subagent starting or finishing a round.
+  // The event carries the counts as they now stand, zeros included, so the row's mark can
+  // appear and disappear without a list fetch; the pair collapses to "none" at zero.
+  if (ev.type === "session_background") {
+    const { processes, subagents } = ev;
+    store
+      .getState()
+      .setBackgroundTasks(
+        ev.sessionId,
+        processes > 0 || subagents > 0 ? { processes, subagents } : undefined,
+      );
+    return;
+  }
   // The reconnect landed outside the channel's replay buffer, so an unknown number of the flips
   // above were lost — away long enough and a row sits on an hourglass that will never stop.
   // Refetch once, on the event that says so, rather than polling for it.
@@ -516,9 +643,15 @@ export function applyUserEvent(
     void store.getState().reload();
     return;
   }
-  // A scheduled task firing may have created a new Session (new-session mode); reload the list
-  // so it appears immediately. schedule_queued doesn't change the list (the target Session
-  // already exists), so it is ignored, as is every other Session-scoped event.
+  // Either schedule event moves a task's state — nextFireAt, lastFiredAt, the queued flag, or a
+  // one-off going done — so the conversation's schedule list is stale from here. The store
+  // decides for itself whether the agent is the one on screen.
+  if (ev.type === "schedule_fired" || ev.type === "schedule_queued") {
+    noteScheduleEvent(ev.projectId, ev.agentId);
+  }
+  // A scheduled task firing may also have created a new Session (new-session mode); reload the
+  // list so it appears immediately. schedule_queued doesn't change the list (the target Session
+  // already exists), so it goes no further, as does every other Session-scoped event.
   if (ev.type !== "schedule_fired") return;
   // The event carries projectId: a trigger from another Project is unrelated to the current list.
   if (ev.projectId === store.getState().projectId) void store.getState().reload();
@@ -534,29 +667,11 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
   const [store] = useState(createSessionsStore);
   const state = useStore(store);
 
-  // Hydrate the "show CLI sessions" preference once on mount (a bare setState, not the
-  // setShowCliSessions action: hydration must not write the preference back).
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .getPrefs()
-      .then((res) => {
-        if (!cancelled && res.prefs.showCliSessions === true)
-          store.setState({ showCliSessions: true });
-      })
-      .catch(() => undefined); // Unreachable prefs: stay with the default (web only).
-    return () => {
-      cancelled = true;
-    };
-  }, [store]);
-
-  const { showCliSessions } = state;
   useEffect(() => {
     // Sync the fetch context and reset the loaded pages in the same synchronous step:
     // reload() picks the categories to refetch from pageState, so a Project switch can't
     // carry folder page state across via shared Agent ids (default_agent exists in every
-    // Project). Also reruns on a showCliSessions flip: refetch the whole list under the
-    // new filter.
+    // Project).
     // deletedSessionIds is deliberately NOT reset: session ids are globally unique and never
     // reused, so a Session deleted before a Project switch is still deleted after it — and
     // re-arming its lookup would just re-create the 404 this set exists to prevent.
@@ -567,9 +682,17 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
       pageState: new Map(),
       countsByAgent: new Map(),
       workspaceCountsByAgent: new Map(),
+      workspaceLatestByAgent: new Map(),
+      // The pages were just cleared, so the list is loading from this instant — including
+      // the window where the Agent set itself is still being refetched (a Project switch
+      // empties it, which makes reload() below return without fetching or clearing the
+      // flag). Raising it HERE, on fetch-context change, is what keeps an unrelated
+      // reloadAgents() — same agent set, fired after every completed turn — from flapping
+      // the app-wide flag.
+      loading: true,
     });
     void store.getState().reload();
-  }, [store, projectId, agentIdsKey, showCliSessions]);
+  }, [store, projectId, agentIdsKey]);
 
   // User-level event stream (/api/events); see applyUserEvent for what each event does. The
   // connection stays a single one for the whole login session and doesn't reconnect on Project
@@ -585,15 +708,19 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
 
   const { pageState, countsByAgent } = state;
   const isLoadedFor = useCallback(
-    (agentId: string, category: SessionCategory) => pageState.has(pageKey(agentId, category)),
+    (agentId: string, category: SessionCategory, workspaceGroup?: string) =>
+      pageState.has(pageKey(agentId, category, scopeOf(workspaceGroup))),
     [pageState],
   );
 
   const hasMoreFor = useCallback(
-    (agentId: string, category: SessionCategory) => {
-      const position = pageState.get(pageKey(agentId, category));
+    (agentId: string, category: SessionCategory, workspaceGroup?: string) => {
+      const scope = scopeOf(workspaceGroup);
+      const position = pageState.get(pageKey(agentId, category, scope));
       if (position !== undefined) return position.hasMore;
-      // Unloaded pair: anything the counts report is by definition still unfetched.
+      // Unloaded pair: anything the counts report is by definition still unfetched. A group's
+      // own stream is not in those counts, so an unloaded scoped pair answers from the
+      // Agent's total for the category — the group's share of it cannot exceed that.
       return (countsByAgent.get(agentId)?.[category] ?? 0) > 0;
     },
     [pageState, countsByAgent],
@@ -607,26 +734,34 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
     [store],
   );
 
-  const value = useMemo<SessionsContextValue>(() => {
-    const byAgent = new Map<string, SessionInfo[]>();
+  // Keyed on the rows alone: the outer value memo re-runs on every store change (status,
+  // titles, page state), and rebuilding + re-sorting every Agent's bucket for those would be
+  // pure waste.
+  const byAgent = useMemo(() => {
+    const map = new Map<string, SessionInfo[]>();
     for (const s of state.sessions) {
-      const list = byAgent.get(s.agentId);
+      const list = map.get(s.agentId);
       if (list) list.push(s);
-      else byAgent.set(s.agentId, [s]);
+      else map.set(s.agentId, [s]);
     }
     // Encounter order is no longer reliable with paging (appended pages are older, but a
     // deep-linked old session is prepended via add): sort each Agent's list newest first
     // (same key the server sorts by).
-    for (const list of byAgent.values()) {
+    for (const list of map.values()) {
       list.sort(
         (a, b) => b.createdAt.localeCompare(a.createdAt) || b.sessionId.localeCompare(a.sessionId),
       );
     }
+    return map;
+  }, [state.sessions]);
+
+  const value = useMemo<SessionsContextValue>(() => {
     return {
       sessions: state.sessions,
       byAgent,
       countsByAgent: state.countsByAgent,
       workspaceCountsByAgent: state.workspaceCountsByAgent,
+      workspaceLatestByAgent: state.workspaceLatestByAgent,
       isLoadedFor,
       hasMoreFor,
       loading: state.loading,
@@ -638,10 +773,8 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
       replace: state.replace,
       setStatus: state.setStatus,
       setTitle: state.setTitle,
-      showCliSessions: state.showCliSessions,
-      setShowCliSessions: state.setShowCliSessions,
     };
-  }, [state, isLoadedFor, hasMoreFor, isDeleted]);
+  }, [state, byAgent, isLoadedFor, hasMoreFor, isDeleted]);
 
   return <SessionsContext.Provider value={value}>{children}</SessionsContext.Provider>;
 }

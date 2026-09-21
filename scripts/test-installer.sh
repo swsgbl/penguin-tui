@@ -17,6 +17,46 @@ fail_test() {
   exit 1
 }
 
+# The auto-mode rule lives in three implementations that cannot import from each other: the two
+# installers and the download page on penguin.ooo. Nothing but this check keeps their constants in
+# step, so a threshold edited in one place fails here instead of shipping three different rules.
+check_shared_constant() {
+  csc_label="$1"
+  csc_expected="$2"
+  shift 2
+  for csc_file in "$@"; do
+    grep -qF "$csc_expected" "$ROOT_DIR/$csc_file" \
+      || fail_test "$csc_file does not carry $csc_label as \"$csc_expected\""
+  done
+}
+
+LANDING_RULE="packages/landing/src/lib/download-source.ts"
+check_shared_constant "the GitHub minimum" "262144" install.sh install.ps1 "$LANDING_RULE"
+# The same 1.5, written as an integer percent in install.sh because a POSIX shell has no floats.
+check_shared_constant "the OSS switch ratio" "SPEED_PROBE_OSS_SWITCH_RATIO_PERCENT=150" install.sh
+check_shared_constant "the OSS switch ratio" '$SpeedProbeOssSwitchRatio = 1.5' install.ps1
+check_shared_constant "the OSS switch ratio" "SPEED_PROBE_OSS_SWITCH_RATIO = 1.5;" "$LANDING_RULE"
+
+# --- The launchers the release packages ship verbatim (scripts/launchers/). They are the only
+#     spelling of the payload layout, so moving where web/ or node/ sits fails here rather than
+#     shipping a package whose `penguin` cannot find its own web assets. ---
+LAUNCHER_SH="$ROOT_DIR/scripts/launchers/penguin"
+LAUNCHER_CMD="$ROOT_DIR/scripts/launchers/penguin.cmd"
+[ -x "$LAUNCHER_SH" ] || fail_test "scripts/launchers/penguin is missing or not executable"
+for marker in 'PENGUIN_WEB_DIST:-$DIR/web' '$DIR/node/bin/node' '$DIR/lib/dist/penguin.js'; do
+  grep -qF "$marker" "$LAUNCHER_SH" || fail_test "the POSIX launcher does not carry $marker"
+done
+sh -n "$LAUNCHER_SH" || fail_test "the POSIX launcher is not valid sh"
+for marker in '%DIR%\web' '%DIR%\node\node.exe' '%DIR%\lib\dist\penguin.js'; do
+  grep -qF "$marker" "$LAUNCHER_CMD" || fail_test "the Windows launcher does not carry $marker"
+done
+# .gitattributes keeps this one CRLF, the only form cmd.exe is fully reliable with.
+grep -q "$(printf '\r')" "$LAUNCHER_CMD" || fail_test "the Windows launcher is not CRLF"
+# No penguin.ps1: PowerShell would prefer it on PATH, and Restricted policy would then break
+# the plain `penguin` command.
+[ ! -e "$ROOT_DIR/scripts/launchers/penguin.ps1" ] \
+  || fail_test "a penguin.ps1 launcher must not be shipped"
+
 write_sha256() {
   file="$1"
   (cd "$(dirname "$file")" && sha256sum "$(basename "$file")" > "$(basename "$file").sha256")
@@ -91,6 +131,8 @@ sed -i 's/^TAG=.*/TAG="${TEST_RELEASE_TAG:?}"/' "$STAMP_SCRIPT"
 grep -q 'SH_HAS_MARKER' "$STAMP_SCRIPT" \
   || fail_test "release workflow stamping block could not be extracted"
 
+# Mirrors the three stamped constants of packages/core/src/index.ts. `make_stamp_case legacy`
+# drops BUILD_COMMIT, standing in for a tag cut before that constant existed.
 make_stamp_case() {
   case_dir="$1"
   mkdir -p "$case_dir/packages/core/src"
@@ -98,7 +140,13 @@ make_stamp_case() {
     'export const VERSION = "0.0.0";' \
     'export const BUILD_DATE: string | null = null;' \
     > "$case_dir/packages/core/src/index.ts"
+  [ "${2:-}" = legacy ] || printf '%s\n' 'export const BUILD_COMMIT: string | null = null;' \
+    >> "$case_dir/packages/core/src/index.ts"
 }
+
+# GITHUB_SHA is exported to every step of a real Actions run, so each case below pins it
+# rather than inheriting whatever the host happens to have set.
+STAMP_SHA=0123456789abcdef0123456789abcdef01234567
 
 STAMP_NEW_DIR="$WORK_DIR/stamp-new"
 make_stamp_case "$STAMP_NEW_DIR"
@@ -106,17 +154,56 @@ printf '%s\n' 'EMBEDDED_RELEASE_VERSION="__PENGUIN_RELEASE_VERSION__"' \
   > "$STAMP_NEW_DIR/install.sh"
 printf '%s\n' '$EmbeddedReleaseVersion = "__PENGUIN_RELEASE_VERSION__"' \
   > "$STAMP_NEW_DIR/install.ps1"
-(cd "$STAMP_NEW_DIR" && TEST_RELEASE_TAG=v9.8.7 sh -e "$STAMP_SCRIPT")
+(cd "$STAMP_NEW_DIR" && TEST_RELEASE_TAG=v9.8.7 GITHUB_SHA="$STAMP_SHA" sh -e "$STAMP_SCRIPT")
 grep -Fq 'EMBEDDED_RELEASE_VERSION="v9.8.7"' "$STAMP_NEW_DIR/install.sh" \
   || fail_test "release workflow did not stamp the POSIX installer"
 grep -Fq '$EmbeddedReleaseVersion = "v9.8.7"' "$STAMP_NEW_DIR/install.ps1" \
   || fail_test "release workflow did not stamp the PowerShell installer"
+grep -Fq 'export const VERSION = "9.8.7";' "$STAMP_NEW_DIR/packages/core/src/index.ts" \
+  || fail_test "release workflow did not stamp core's VERSION"
+grep -Eq 'export const BUILD_DATE: string \| null = "[0-9]{4}-[0-9]{2}-[0-9]{2}";' \
+  "$STAMP_NEW_DIR/packages/core/src/index.ts" \
+  || fail_test "release workflow did not stamp core's BUILD_DATE"
+grep -Fq "export const BUILD_COMMIT: string | null = \"$STAMP_SHA\";" \
+  "$STAMP_NEW_DIR/packages/core/src/index.ts" \
+  || fail_test "release workflow did not stamp core's BUILD_COMMIT"
+
+# Without GITHUB_SHA (a replay outside Actions) the commit stays null and the rest still stamps.
+STAMP_NOSHA_DIR="$WORK_DIR/stamp-no-sha"
+make_stamp_case "$STAMP_NOSHA_DIR"
+printf '%s\n' 'EMBEDDED_RELEASE_VERSION="__PENGUIN_RELEASE_VERSION__"' \
+  > "$STAMP_NOSHA_DIR/install.sh"
+printf '%s\n' '$EmbeddedReleaseVersion = "__PENGUIN_RELEASE_VERSION__"' \
+  > "$STAMP_NOSHA_DIR/install.ps1"
+(cd "$STAMP_NOSHA_DIR" && TEST_RELEASE_TAG=v9.8.7 GITHUB_SHA= sh -e "$STAMP_SCRIPT") \
+  > "$WORK_DIR/stamp-no-sha.output"
+grep -Fq 'GITHUB_SHA is unset' "$WORK_DIR/stamp-no-sha.output" \
+  || fail_test "release workflow did not report the unstamped commit"
+grep -Fq 'export const BUILD_COMMIT: string | null = null;' \
+  "$STAMP_NOSHA_DIR/packages/core/src/index.ts" \
+  || fail_test "release workflow stamped a commit without GITHUB_SHA"
+grep -Fq 'export const VERSION = "9.8.7";' "$STAMP_NOSHA_DIR/packages/core/src/index.ts" \
+  || fail_test "release workflow skipped the version stamp when GITHUB_SHA was unset"
+
+# A tag predating the BUILD_COMMIT constant must still rebuild.
+STAMP_NOCONST_DIR="$WORK_DIR/stamp-no-commit-const"
+make_stamp_case "$STAMP_NOCONST_DIR" legacy
+printf '%s\n' 'EMBEDDED_RELEASE_VERSION="__PENGUIN_RELEASE_VERSION__"' \
+  > "$STAMP_NOCONST_DIR/install.sh"
+printf '%s\n' '$EmbeddedReleaseVersion = "__PENGUIN_RELEASE_VERSION__"' \
+  > "$STAMP_NOCONST_DIR/install.ps1"
+(cd "$STAMP_NOCONST_DIR" && TEST_RELEASE_TAG=v9.8.7 GITHUB_SHA="$STAMP_SHA" sh -e "$STAMP_SCRIPT") \
+  > "$WORK_DIR/stamp-no-commit-const.output"
+grep -Fq 'Legacy tag without a BUILD_COMMIT constant' "$WORK_DIR/stamp-no-commit-const.output" \
+  || fail_test "release workflow did not use the legacy path for a missing BUILD_COMMIT"
+grep -Fq 'export const VERSION = "9.8.7";' "$STAMP_NOCONST_DIR/packages/core/src/index.ts" \
+  || fail_test "release workflow failed to stamp a tag without BUILD_COMMIT"
 
 STAMP_LEGACY_DIR="$WORK_DIR/stamp-legacy"
 make_stamp_case "$STAMP_LEGACY_DIR"
 printf '%s\n' 'legacy POSIX installer' > "$STAMP_LEGACY_DIR/install.sh"
 printf '%s\n' 'legacy PowerShell installer' > "$STAMP_LEGACY_DIR/install.ps1"
-(cd "$STAMP_LEGACY_DIR" && TEST_RELEASE_TAG=v9.8.7 sh -e "$STAMP_SCRIPT") \
+(cd "$STAMP_LEGACY_DIR" && TEST_RELEASE_TAG=v9.8.7 GITHUB_SHA="$STAMP_SHA" sh -e "$STAMP_SCRIPT") \
   > "$WORK_DIR/stamp-legacy.output"
 grep -Fq 'leaving installers unstamped' "$WORK_DIR/stamp-legacy.output" \
   || fail_test "release workflow did not use the legacy installer path"
@@ -137,8 +224,8 @@ for inconsistent_side in posix powershell; do
     printf '%s\n' '$EmbeddedReleaseVersion = "__PENGUIN_RELEASE_VERSION__"' \
       > "$STAMP_INCONSISTENT_DIR/install.ps1"
   fi
-  if (cd "$STAMP_INCONSISTENT_DIR" && TEST_RELEASE_TAG=v9.8.7 sh -e "$STAMP_SCRIPT") \
-    > /dev/null 2>&1; then
+  if (cd "$STAMP_INCONSISTENT_DIR" && TEST_RELEASE_TAG=v9.8.7 GITHUB_SHA="$STAMP_SHA" \
+    sh -e "$STAMP_SCRIPT") > /dev/null 2>&1; then
     fail_test "release workflow accepted inconsistent $inconsistent_side installer markers"
   fi
 done
@@ -357,7 +444,7 @@ case "$MODE:$base" in
     printf '%s\n' '{"schemaVersion":1,"tag":"v0.0.0-test","releaseBaseUrl":"https://penguin-harness-releases.oss-cn-beijing.aliyuncs.com/releases/v0.0.0-test"}' > "$output"
     ;;
   speed-probe-missing-manifest:release-download-manifest.tsv) exit 22 ;;
-  speed-probe-github-fast:release-download-manifest.tsv | speed-probe-github-below-threshold:release-download-manifest.tsv | speed-probe-missing-manifest-github:release-download-manifest.tsv)
+  speed-probe-*:release-download-manifest.tsv)
     {
       printf 'penguin-release-download-manifest\t1\tv0.0.0-test\n'
       printf 'probe\tsmall\tprobe-64k.bin\t65536\t%s\n' "$PROBE64_HASH"
@@ -365,17 +452,17 @@ case "$MODE:$base" in
       printf 'asset\t%s\t%s\t%s\n' "$HOST_ASSET" "$SPEED_PROBE_ASSET_SIZE" "$HOST_ASSET_HASH"
     } > "$output"
     ;;
-  speed-probe-github-fast:probe-64k.bin | speed-probe-github-below-threshold:probe-64k.bin) cp "$PROBE64" "$output" ;;
-  speed-probe-github-fast:probe-1m.bin | speed-probe-github-below-threshold:probe-1m.bin) cp "$PROBE1M" "$output" ;;
-  forwarder-oss:install.sh | forced-oss-payload:install.sh | forwarder-auto-github:install.sh | forwarder-invalid-metadata:install.sh | canonical:install.sh | speed-probe-github-fast:install.sh | speed-probe-github-below-threshold:install.sh) cp "$ROOT_DIR/install.sh" "$output" ;;
+  speed-probe-*:probe-64k.bin) cp "$PROBE64" "$output" ;;
+  speed-probe-*:probe-1m.bin) cp "$PROBE1M" "$output" ;;
+  forwarder-oss:install.sh | forced-oss-payload:install.sh | forwarder-auto-github:install.sh | forwarder-invalid-metadata:install.sh | canonical:install.sh | speed-probe-*:install.sh) cp "$ROOT_DIR/install.sh" "$output" ;;
   404:penguin-*) exit 22 ;;
   network:penguin-*) exit 7 ;;
   outer-sha-mismatch:penguin-*.sha256) printf '%064d  %s\n' 0 "${base%.sha256}" > "$output" ;;
   outer-sha-mismatch:penguin-*) cp "$ARTIFACT_DIR/$base" "$output" ;;
   inner-sha-mismatch:penguin-*.sha256) cp "$BAD_BUNDLE.sha256" "$output" ;;
   inner-sha-mismatch:penguin-*) cp "$BAD_BUNDLE" "$output" ;;
-  speed-probe-github-fast:penguin-*.sha256 | speed-probe-github-below-threshold:penguin-*.sha256 | speed-probe-missing-manifest:penguin-*.sha256) cp "$ARTIFACT_DIR/$base" "$output" ;;
-  speed-probe-github-fast:penguin-* | speed-probe-github-below-threshold:penguin-* | speed-probe-missing-manifest:penguin-*) cp "$ARTIFACT_DIR/$base" "$output" ;;
+  speed-probe-*:penguin-*.sha256) cp "$ARTIFACT_DIR/$base" "$output" ;;
+  speed-probe-*:penguin-*) cp "$ARTIFACT_DIR/$base" "$output" ;;
   primary-network:penguin-*.sha256) cp "$ARTIFACT_DIR/$base" "$output" ;;
   primary-network:penguin-*) cp "$ARTIFACT_DIR/$base" "$output" ;;
   forced-oss-payload:penguin-*.sha256) cp "$ARTIFACT_DIR/$base" "$output" ;;
@@ -390,8 +477,12 @@ if [ -n "$writeout" ]; then
   case "$MODE:$url" in
     speed-probe-github-fast:https://github.com/*/probe-1m.bin) printf '%s' '0.020 0.120 8738133' ;;
     speed-probe-github-fast:*aliyuncs.com*/probe-1m.bin) printf '%s' '0.100 2.100 499321' ;;
-    speed-probe-github-below-threshold:https://github.com/*/probe-1m.bin) printf '%s' '0.020 4.287 245760' ;;
-    speed-probe-github-below-threshold:*aliyuncs.com*/probe-1m.bin) printf '%s' '0.020 5.140 204800' ;;
+    # GitHub under the 262144 minimum, mirror well past 1.5x it: worth paying for.
+    speed-probe-oss-clearly-faster:https://github.com/*/probe-1m.bin) printf '%s' '0.020 10.240 102400' ;;
+    speed-probe-oss-clearly-faster:*aliyuncs.com*/probe-1m.bin) printf '%s' '0.020 3.413 307200' ;;
+    # GitHub equally slow, mirror only 1.4x faster: not worth paying for, GitHub keeps it.
+    speed-probe-oss-not-worth-switching:https://github.com/*/probe-1m.bin) printf '%s' '0.020 10.240 102400' ;;
+    speed-probe-oss-not-worth-switching:*aliyuncs.com*/probe-1m.bin) printf '%s' '0.020 7.314 143360' ;;
     speed-probe-github-fast:*) printf '%s' '0.020 0.060 1092266' ;;
     *) printf '%s' '0.010 0.020 3276800' ;;
   esac
@@ -473,9 +564,16 @@ grep -q "github.com/.*/releases/download/v0.0.0-test/$HOST_ASSET\$" "$WORK_DIR/s
 run_online_case speed-probe-default-on speed-probe-github-fast "" success 6 "" "" "$STAMPED_INSTALLER" auto __unset
 grep -q "github.com/.*/releases/download/v0.0.0-test/$HOST_ASSET\$" "$WORK_DIR/speed-probe-default-on.log" \
   || fail_test "speed probe was not enabled by default"
-run_online_case speed-probe-github-below-threshold speed-probe-github-below-threshold "" success 6 "" "" "$STAMPED_INSTALLER" auto 1
-grep -q "penguin-harness-releases.oss-cn-beijing.aliyuncs.com/.*/$HOST_ASSET\$" "$WORK_DIR/speed-probe-github-below-threshold.log" \
-  || fail_test "speed probe did not keep OSS when GitHub was below the minimum speed"
+# Below the minimum the mirror is measured too, which is the seventh request of these two cases.
+run_online_case speed-probe-oss-clearly-faster speed-probe-oss-clearly-faster "" success 7 "" "" "$STAMPED_INSTALLER" auto 1
+grep -q "aliyuncs.com/.*/probe-1m.bin\$" "$WORK_DIR/speed-probe-oss-clearly-faster.log" \
+  || fail_test "speed probe did not measure the OSS mirror once GitHub was below the minimum speed"
+grep -q "penguin-harness-releases.oss-cn-beijing.aliyuncs.com/.*/$HOST_ASSET\$" "$WORK_DIR/speed-probe-oss-clearly-faster.log" \
+  || fail_test "speed probe did not switch to OSS when it was clearly faster than a slow GitHub"
+
+run_online_case speed-probe-oss-not-worth-switching speed-probe-oss-not-worth-switching "" success 7 "" "" "$STAMPED_INSTALLER" auto 1
+grep -q "github.com/.*/releases/download/v0.0.0-test/$HOST_ASSET\$" "$WORK_DIR/speed-probe-oss-not-worth-switching.log" \
+  || fail_test "speed probe left GitHub even though OSS was not faster by the switch ratio"
 
 run_online_case speed-probe-missing-manifest speed-probe-missing-manifest "" success 4 "" "" "$STAMPED_INSTALLER" auto 1
 grep -q "Download source test was inconclusive" "$WORK_DIR/speed-probe-missing-manifest.output" \

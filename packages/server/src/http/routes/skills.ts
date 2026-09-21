@@ -1,91 +1,52 @@
 /**
- * Skill library & Agent-installed-Skills routes:
- *   GET /api/skills                                       # library groups & metadata (any logged-in user)
- *   GET|POST /api/projects/:p/agents/:a/skills            # installed list / install from library (any member)
+ * An Agent's installed Skills:
+ *   GET      /api/projects/:p/agents/:a/skills            # installed list (any member)
  *   POST     /api/projects/:p/agents/:a/skills/template-placeholder  # insert/migrate the {{SKILLS}} placeholder (any member)
  *   POST     /api/projects/:p/agents/:a/skills/archive    # install one skill from an uploaded zip (any member)
  *   GET      /api/projects/:p/agents/:a/skills/:name/archive  # export one installed skill as a zip (any member)
  *   DELETE   /api/projects/:p/agents/:a/skills/:name      # uninstall (any member)
- * Installing writes the library's SKILL.md verbatim to agent_state/skills/<name>/;
- * reinstalling overwrites with the library content (i.e. an update). The archive routes
- * are symmetric: POST writes every zip file under skills/<name>/ (replace semantics with
- * `overwrite`), GET packs the whole directory back under a single top-level <name>/ so
- * the download round-trips through the POST unchanged. The scope is small enough to skip
- * a service layer — routes call core's disk-writing functions directly.
+ * Installing from the library goes through the plugin routes (plugins.ts), which write each
+ * of a plugin's skills to agent_state/skills/<name>/. The archive routes are symmetric: POST
+ * writes every zip file under skills/<name>/ (replace semantics with `overwrite`), GET packs
+ * the whole directory back under a single top-level <name>/ so the download round-trips
+ * through the POST unchanged. The scope is small enough to skip a service layer — routes
+ * call core's disk-writing functions directly.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { unzipSync, strFromU8, zipSync } from "fflate";
+import { strFromU8, zipSync } from "fflate";
 import { Hono } from "hono";
 import {
-  installSkill,
   listInstalledSkills,
   removeSkill,
+  replaceSkillDirectory,
   skillsDir,
-} from "@prismshadow/penguin-core";
-import {
-  librarySkill,
-  loadSkillGroups,
   parseSkillFrontmatter,
-  SKILL_NAME_PATTERN,
-} from "@prismshadow/penguin-skills";
-import type { LibrarySkill, SkillMetadata } from "@prismshadow/penguin-skills";
-import type {
-  AgentSkillsResponse,
-  SkillLibraryResponse,
-  SkillMetadataItem,
-} from "../../api/types.js";
+  PLUGIN_NAME_PATTERN,
+} from "@prismshadow/penguin-core";
+import type { AgentSkillsResponse } from "../../api/types.js";
 import type { AppEnv } from "../../auth/middleware.js";
 import type { AppDeps } from "../../app.js";
 import { HttpError } from "../errors.js";
 import { badRequest, readJson, requireString, requireValidId } from "../validate.js";
+import { toSkillItem } from "../../services/plugin-library.js";
+import {
+  MAX_ARCHIVE_FILES,
+  MAX_FILE_BYTES,
+  MAX_TOTAL_BYTES,
+  skillTooLarge,
+  unzipBounded,
+} from "../../services/skill-import-limits.js";
 
-/** Decoded zip cap: aligned with the Agent snapshot import (stays within the 20MB body limit after base64). */
-const MAX_ARCHIVE_BYTES = 14 * 1024 * 1024;
-/** Uncompressed limits (guard against zip bombs): entry count / per-file / total. */
-const MAX_ARCHIVE_FILES = 200;
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
-
-/**
- * Strips the content off a LibrarySkill: the API only sends metadata; the full body is
- * written to disk on install and read by the model on demand. The optional short
- * description (shortDescription(Zh)) and custom icon (icon.svg source) are conditionally
- * passed through — both the library side (LibrarySkill) and the installed side (core
- * InstalledSkill) carry these fields.
- */
-function toMetadataItem(skill: SkillMetadata & { icon?: string }): SkillMetadataItem {
-  return {
-    name: skill.name,
-    description: skill.description,
-    ...(skill.shortDescription !== undefined ? { shortDescription: skill.shortDescription } : {}),
-    ...(skill.shortDescriptionZh !== undefined
-      ? { shortDescriptionZh: skill.shortDescriptionZh }
-      : {}),
-    ...(skill.icon !== undefined ? { icon: skill.icon } : {}),
-    version: skill.version,
-    updated: skill.updated,
-  };
-}
-
-/** Library listing response: the files are the source of truth — read and parse the library directory fresh on every request (files are small, requests infrequent, no caching needed). */
-function libraryResponse(): SkillLibraryResponse {
-  return {
-    groups: loadSkillGroups().map((group) => ({
-      id: group.id,
-      title: group.title,
-      ...(group.titleZh !== undefined ? { titleZh: group.titleZh } : {}),
-      skills: group.skills.map(toMetadataItem),
-    })),
-  };
-}
+/** Decoded zip cap: aligned with the Agent snapshot import (stays within the 20MB body limit after base64). Shared with the hooks archive routes. */
+export const MAX_ARCHIVE_BYTES = 14 * 1024 * 1024;
 
 /**
  * Validates one zip entry path (zip-slip guard): rejects absolute paths (leading "/" or a
  * drive letter), backslashes and any ".." segment — a malicious archive must never write
- * outside the target Skill directory.
+ * outside the target Skill directory. Shared with the hooks archive routes.
  */
-function assertSafeEntryPath(name: string): void {
+export function assertSafeEntryPath(name: string): void {
   if (name.includes("\\")) throw badRequest(`Invalid zip entry path (backslash): ${name}`);
   if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) {
     throw badRequest(`Invalid zip entry path (absolute): ${name}`);
@@ -105,34 +66,22 @@ interface ArchiveSkill {
  * Decodes and validates an uploaded skill zip. Accepted layouts: SKILL.md at the zip root
  * (name comes from frontmatter), or exactly one top-level directory containing SKILL.md
  * (the directory name is the Skill name, consistent with listInstalledSkills where the
- * directory name always wins). Directory entries are ignored (paths recreate them); every
- * file path is zip-slip-checked and the count/size limits enforced before anything is
- * returned. Frontmatter must parse to a non-null name, and the resolved Skill name must
- * match SKILL_NAME_PATTERN.
+ * directory name always wins). Directory entries are ignored (paths recreate them); the count
+ * and size limits are enforced by unzipBounded before anything inflates, and every file path is
+ * zip-slip-checked. Frontmatter must parse to a non-null name, and the resolved Skill name must
+ * match PLUGIN_NAME_PATTERN.
  */
 function parseSkillArchive(archive: Buffer): ArchiveSkill {
   let entries: Record<string, Uint8Array>;
   try {
-    entries = unzipSync(new Uint8Array(archive));
-  } catch {
+    entries = unzipBounded(new Uint8Array(archive));
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
     throw badRequest("dataBase64 is not a valid zip archive.");
   }
   const files = Object.entries(entries).filter(([name]) => !name.endsWith("/"));
   if (files.length === 0) throw badRequest("The zip archive contains no files.");
-  if (files.length > MAX_ARCHIVE_FILES) {
-    throw badRequest(`The zip archive exceeds the ${MAX_ARCHIVE_FILES}-file limit.`);
-  }
-  let total = 0;
-  for (const [name, data] of files) {
-    assertSafeEntryPath(name);
-    if (data.byteLength > MAX_FILE_BYTES) {
-      throw badRequest(`Zip entry exceeds the 5MB uncompressed limit: ${name}`);
-    }
-    total += data.byteLength;
-    if (total > MAX_TOTAL_BYTES) {
-      throw badRequest("The zip archive exceeds the 20MB uncompressed limit.");
-    }
-  }
+  for (const [name] of files) assertSafeEntryPath(name);
   const names = files.map(([name]) => name);
   let prefix = "";
   let dirName: string | undefined;
@@ -151,12 +100,24 @@ function parseSkillArchive(archive: Buffer): ArchiveSkill {
     throw badRequest("SKILL.md must start with a frontmatter block that sets `name`.");
   }
   const name = dirName ?? meta.name;
-  if (!SKILL_NAME_PATTERN.test(name)) {
+  if (!PLUGIN_NAME_PATTERN.test(name)) {
     throw badRequest(
       `Invalid skill name ${JSON.stringify(name)}: only letters, digits, "_" and "-" are allowed.`,
     );
   }
-  return { name, files: new Map(files.map(([n, data]) => [n.slice(prefix.length), data])) };
+  return {
+    name,
+    files: new Map(
+      files.map(([n, data]) => {
+        const rel = n.slice(prefix.length);
+        // A file entry named exactly like the top-level directory leaves nothing behind once
+        // the prefix comes off, and the write would land on the Skill directory itself rather
+        // than a file in it — EISDIR, surfacing as a 500 instead of a rejection.
+        if (rel === "") throw badRequest(`Invalid zip entry path (names a directory): ${n}`);
+        return [rel, data] as const;
+      }),
+    ),
+  };
 }
 
 /**
@@ -187,11 +148,7 @@ async function collectSkillArchive(dir: string, name: string): Promise<Record<st
         data.byteLength > MAX_FILE_BYTES ||
         total > MAX_TOTAL_BYTES
       ) {
-        throw new HttpError(
-          413,
-          "skill_too_large",
-          `Skill directory exceeds the archive limits (${MAX_ARCHIVE_FILES} files, 5MB per file, 20MB total).`,
-        );
+        throw skillTooLarge();
       }
       out[relChild] = data;
     }
@@ -201,45 +158,16 @@ async function collectSkillArchive(dir: string, name: string): Promise<Record<st
 }
 
 /**
- * Version for the export filename: only an explicit frontmatter `version:` field that
- * parses as a natural number yields a `-v<version>` filename suffix — parseSkillFrontmatter
- * defaults a missing field to 1, which must not be baked into a filename as if declared.
- * Mirrors the parser's frontmatter rules (first `---` block, `key: value` split on the
- * first colon, BOM/CRLF tolerated).
+ * Version for the export filename: only a frontmatter `version:` that is a real version
+ * (`YYYY.MM.DD.N`, or the legacy spelling an older installed copy carries) yields a
+ * `-v<version>` filename suffix — a missing or malformed field (the parser reads either as "")
+ * must not be baked into a filename as if declared.
  */
-function explicitSkillVersion(skillMd: string): number | null {
-  const block = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skillMd.replace(/^\uFEFF/, ""))?.[1];
-  if (block === undefined) return null;
-  for (const line of block.split(/\r?\n/)) {
-    const idx = line.indexOf(":");
-    if (idx <= 0 || line.slice(0, idx).trim() !== "version") continue;
-    const version = Number.parseInt(line.slice(idx + 1).trim(), 10);
-    return Number.isInteger(version) && version >= 1 ? version : null;
-  }
-  return null;
+function explicitSkillVersion(skillMd: string): string | null {
+  return parseSkillFrontmatter(skillMd)?.version || null;
 }
 
-/** Validate the POST request body: names must be a non-empty array of strings. */
-function parseInstallNames(body: Record<string, unknown>): string[] {
-  if (!Array.isArray(body.names) || body.names.length === 0) {
-    throw badRequest("names must be a non-empty array.");
-  }
-  return body.names.map((v, i) => {
-    if (typeof v !== "string" || v.length === 0) {
-      throw badRequest(`names[${i}] must be a non-empty string.`);
-    }
-    return v;
-  });
-}
-
-/** GET /api/skills: Skill library groups & metadata (any logged-in user; no Project check). */
-export function skillLibraryRoutes(): Hono<AppEnv> {
-  const app = new Hono<AppEnv>();
-  app.get("/", (c) => c.json(libraryResponse()));
-  return app;
-}
-
-/** /api/projects/:p/agents/:a/skills: read, install, and uninstall are all Project-member operations. */
+/** /api/projects/:p/agents/:a/skills: read, import/export and uninstall are all Project-member operations. */
 export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
@@ -247,11 +175,11 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
     projectId: string,
     agentId: string,
   ): Promise<AgentSkillsResponse> => ({
-    skills: (await listInstalledSkills(deps.config.root, projectId, agentId)).map(toMetadataItem),
+    skills: (await listInstalledSkills(deps.config.root, projectId, agentId)).map(toSkillItem),
   });
 
   app.get("/", async (c) => {
-    // Defensive id validation happens before any path construction (FD-4: prevents path traversal for cross-Project privilege escalation).
+    // Defensive id validation happens before any path construction: prevents path traversal for cross-Project privilege escalation.
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
     deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
@@ -274,25 +202,7 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
     return c.json(view.config.skills);
   });
 
-  app.post("/", async (c) => {
-    const projectId = requireValidId(c, "projectId");
-    const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
-    await deps.agentConfigService.requireExists(projectId, agentId);
-    const names = parseInstallNames(await readJson(c));
-    // Verify all names up front before writing anything: if any name isn't in the library, reject the whole request rather than leaving a half-installed state.
-    const skills: LibrarySkill[] = names.map((name) => {
-      const skill = librarySkill(name);
-      if (!skill) throw new HttpError(404, "unknown_skill", `Skill is not in the library: ${name}`);
-      return skill;
-    });
-    for (const skill of skills) {
-      await installSkill(deps.config.root, projectId, agentId, skill);
-    }
-    return c.json(await listResponse(projectId, agentId), 201);
-  });
-
-  // Install one skill from an uploaded zip. Like the library POST this touches only the
+  // Install one skill from an uploaded zip. Like a library install this touches only the
   // files (no runtime invalidation): skills are read from disk on demand, so the next
   // prompt assembly already sees the new content.
   app.post("/archive", async (c) => {
@@ -325,14 +235,10 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
         throw new HttpError(409, "skill_exists", `Skill is already installed: ${skill.name}`);
       }
     }
-    // Replace semantics (same as reinstalling from the library): drop the old directory
-    // first so no stale file survives, then write every archive file (subdirectories kept).
-    await fs.rm(dir, { recursive: true, force: true });
-    for (const [rel, data] of skill.files) {
-      const file = path.join(dir, rel);
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      await fs.writeFile(file, data);
-    }
+    // Replace semantics (same as reinstalling from the library): the archive's files are
+    // staged and swapped in, so no stale file survives and an interrupted import leaves no
+    // half-written Skill behind (subdirectories kept).
+    await replaceSkillDirectory(dir, skill.files);
     return c.json(await listResponse(projectId, agentId), 201);
   });
 

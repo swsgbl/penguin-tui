@@ -27,19 +27,30 @@ export type Role = "user" | "assistant";
  * allowed:
  *   - `completed`: finished normally, including completed text, thinking, tool requests, or
  *     tool output;
- *   - `failed`: a non-retryable error or tool execution failure;
+ *   - `completed`: the request (or the segment it closed) ended normally;
  *   - `aborted`: user-initiated interruption or cancellation;
- *   - `timeout`: LLM request timed out;
- *   - `malformed`: the LLM response was malformed (e.g. AgentHub JSON parsing exception).
- *     Only LLM timeout / malformed trigger a context_engine reconnect;
- *   - `auth`: the LLM rejected the credentials (see `isAuthenticationError`) — a
- *     `failed`-shaped stop that no in-run retry can fix; hosts disable input until the
- *     model's API key is updated (only the model reference is fixed at Session creation —
- *     credentials come from the current Project config), after which the Session
- *     continues.
+ *   - `retryable`: a failure worth retrying — transport drops, timeouts, 408/429/5xx,
+ *     malformed or truncated responses, and anything unclassifiable. The engine reconnects
+ *     on its backoff ladder; the specific error rides on `error_message`
+ *     (`LLMOutcome.errorMessage` / `request_end.error_message`), never on the reason value;
+ *   - `fatal`: a failure no retry can fix — a provider 4xx rejection (invalid request,
+ *     quota, and the credential failures of `isAuthenticationError`) or a deterministic
+ *     client-side rejection (fast mode on a model without a fast tier). The engine stops
+ *     the run and surfaces the error; the fix is a config/credential change, then a new
+ *     request.
+ *
+ * The one vocabulary every stop_reason-carrying record shares — model messages, tool
+ * results, request and compaction terminals alike. Tool executions rarely have a
+ * retryable failure: a tool error or timeout is definitive for that call and is fed back
+ * to the model as a `fatal` result (nothing in the harness retries it), with `retryable`
+ * available for genuinely transient tool situations.
+ *
+ * Legacy Traces may still carry the retired values `failed` / `timeout` / `malformed` /
+ * `auth` on their records; replay logic only ever compares against `completed`, and render
+ * layers keep read-only handling for the old spellings.
  * Docs: /docs/omni-message § "stop_reason".
  */
-export type StopReason = "completed" | "failed" | "aborted" | "timeout" | "malformed" | "auth";
+export type StopReason = "completed" | "aborted" | "retryable" | "fatal";
 
 /** The event phase of a streaming fragment. `stop` marks the end of a fragment and usually carries no incremental content. */
 export type StreamEventType = "start" | "delta" | "stop";
@@ -89,10 +100,15 @@ export interface ToolDefinition {
 }
 
 /**
- * Session metadata. Holds **per-session invariants only** — values fixed for the Session's
- * lifetime (model reference, assembled system prompt, tool schemas, paths, origin). Per-turn
- * parameters (e.g. the thinking level, passed with each run) never belong here; a
- * `thinking_level` field still present in a legacy Trace's meta is ignored on resume.
+ * Session metadata: the runtime configuration of one **model context**. One `session_meta`
+ * opens every Trace file — the Session's first, and each file a compaction's rotation starts.
+ * The model reference, the paths and the origin are fixed for the Session's lifetime; the
+ * assembled system prompt is fixed per context — a context is assembled from the Agent State
+ * as it is when it opens (the template, `AGENTS.md` and the other placeholders re-read), so
+ * each file's meta carries the prompt its context actually ran with; the context's toolset
+ * follows as the `tool_list_ready` record. Everything that shapes the request prefix — model,
+ * prompt, toolset — holds from a context's open to its close; the thinking level is not part
+ * of it (a per-request parameter, deliberately not recorded — see the note in the body).
  */
 export interface SessionMetaPayload {
   session_id: string;
@@ -101,8 +117,11 @@ export interface SessionMetaPayload {
   /** The session model's upstream model_id (the request id sent to AgentHub; paired with `provider`). */
   model_id: string;
   model_context_window: number | string;
-  /** The system prompt actually used by this Session (the assembled result with environment placeholders already substituted). */
+  /** The system prompt this context runs with (the assembled result, placeholders already substituted). */
   system_prompt: string;
+  // The thinking level is deliberately NOT here: it is a per-request parameter (the Session
+  // pin, else the Agent config default read at context open), not part of the recorded
+  // prefix. Legacy Traces may carry a `thinking_level` field; it is displayed, never read.
   // The tool definitions were embedded here (`tools`) before the tool_list_ready split (see
   // ToolListReadyPayload): the toolset is only known after MCP servers connect, and meta
   // must not wait for that. Pre-split Traces still carry the field on disk; it is
@@ -214,7 +233,7 @@ export interface ToolCallOutputPayload {
   output: string;
   /**
    * Images carried by the tool output (optional): each is a `data:<mime>;base64,...` data URL,
-   * fed back to the model alongside the text (e.g. images read by read_image). Images aren't
+   * fed back to the model alongside the text (e.g. images read by read_file). Images aren't
    * incremental: the streaming path carries the whole set once via a single delta (see
    * `PartialToolCallOutputPayload.images`), and the complete message carries them again — the
    * streamed-and-joined result equals the complete message.
@@ -278,8 +297,45 @@ export interface ApprovalDecisionPayload {
   tool_call_id: string;
 }
 
-export interface AbortPayload {
+/**
+ * The one error vocabulary of the omnimessage layer. Every payload that reports a
+ * failure carries the same pair: `error_code` — machine-readable and stable, what
+ * render layers localize from — and `error_message` — the raw human text (provider
+ * output, exception prose), shown verbatim because it is not translatable.
+ */
+export type ErrorCode =
+  // Abort causes (a user interruption, the only thing an abort event marks).
+  | "user_abort"
+  | "backoff_interrupted"
+  | "compaction_interrupted"
+  // LLM request failures (request_end / compaction_end; the status carries the retry
+  // decision, the code carries the classified cause).
+  | "timeout" // idle timeout / connection went silent
+  | "network" // transport drops, provider 429/5xx, and anything unclassifiable
+  | "malformed" // response failed parsing/validation, or the stream was truncated
+  | "auth" // the provider rejected the credentials
+  | "rejected" // a definitive provider 4xx rejection (params, quota; 408/429 excluded)
+  | "unsupported" // a deterministic client-side rejection (fast mode without a fast tier)
+  | "invalid_input" // the input failed to assemble into a request
+  // MCP connect failures.
+  | "connect_failed";
+
+/** The shared error-reporting block (see ErrorCode). */
+export interface ErrorInfo {
+  /** Machine-readable cause; render layers localize from it. */
+  error_code?: ErrorCode;
+  /** Raw human text of the failure, shown verbatim. */
+  error_message?: string;
+}
+
+export interface AbortPayload extends ErrorInfo {
   type: "abort";
+  /**
+   * Legacy field: Traces written before the unified error pair carry the cause as English
+   * prose here (including retired failure spellings from when non-user causes emitted
+   * aborts). The engine no longer writes it; renderers show it verbatim when no
+   * `error_code` is present.
+   */
   reason?: string | null;
 }
 
@@ -309,17 +365,13 @@ export interface RequestBeginPayload {
  * `origin`) rather than accreting as scattered ad-hoc parameters. Every field is optional
  * and additive: old Traces replay unchanged.
  */
-export interface RetryDetail {
-  /**
-   * Error detail, one name across the stack (`LLMOutcome.errorMessage` internally): present
-   * only on non-completed statuses — the real reason behind a retried/failed Request (e.g.
-   * `403 … (insufficient_user_quota)`), for observability — the server's error records /
-   * Cost center read it here because a retried request never produces an abort event. Not
-   * plain `message`: in this protocol "message" means an OmniMessage / model output, and
-   * this field is neither. (Traces written before the rename carry it as `message`; nothing
-   * reads that field semantically after the fact, so no dual-read is kept.)
-   */
-  error_message?: string;
+export interface RetryDetail extends ErrorInfo {
+  // error_code / error_message (ErrorInfo): present only on non-completed statuses — the
+  // classified cause and the real reason behind a retried/failed Request (e.g. `403 …
+  // (insufficient_user_quota)`); the server's error records / Cost center read them here
+  // because a failed request never produces an abort event. Not plain `message`: in this
+  // protocol "message" means an OmniMessage. (Traces written before the rename carry the
+  // text as `message`; nothing reads that field semantically after the fact.)
   /**
    * 1-based ordinal of this Request within its retry run — the authoritative retry count
    * the CLI/Web display verbatim. Stamped on every non-completed request_end and on a
@@ -329,18 +381,19 @@ export interface RetryDetail {
   attempt?: number;
   /**
    * Planned in-run retry wait (ms) — present ONLY when the engine will retry this failure
-   * within the same run (status `timeout`/`malformed` with attempts remaining under the
+   * within the same run (status `retryable` with attempts remaining under the
    * applicable cap). Computed by the same formula as the actual backoff sleep
    * (`reconnectDelayMs`), so the announced wait and the real one cannot drift; the Web App
-   * renders it as a live countdown to the next attempt. Absent on final failures (an abort
-   * follows instead) and on completed requests.
+   * renders it as a live countdown to the next attempt. Absent on completed requests and on
+   * final failures — a non-completed request_end without `retry_in_ms` is the run's
+   * terminal record (no abort event follows: abort marks a user interruption).
    */
   retry_in_ms?: number;
 }
 
 export interface RequestEndPayload extends RetryDetail {
   type: "request_end";
-  /** Terminal state of this Request (reuses the six StopReason values, sharing its source with this turn's complete message's stop_reason / LLMOutcome; `auth` is the credentials-failure signal hosts key on). */
+  /** Terminal state of this Request (the four StopReason values, sharing its source with this turn's complete message's stop_reason / LLMOutcome; `fatal` carries the no-retry failures — credentials included — with the detail on `error_message`). */
   status: StopReason;
 }
 
@@ -355,11 +408,12 @@ export type CompactionMode = "summarize" | "discard";
  * the stream carries only each attempt's `token_usage` and the summary being written as
  * ordinary `partial_text` fragments (or the complete text when nothing streamed) — the
  * compaction request's other raw messages stay Trace-only. Both `reason` and
- * `mode` are carried on both events, for stateless frontend rendering; `status` reuses the
- * six-value `StopReason` protocol (compaction converges to a terminal state, taking
- * `completed` / `failed` / `aborted` in practice — `timeout` / `malformed` are handled internally
- * by the compaction request's existing retry mechanism, collapsing to `failed` once retries are
- * exhausted).
+ * `mode` are carried on both events, for stateless frontend rendering; `status` uses the
+ * shared StopReason vocabulary: `retryable` means "abandoned this time on exhausted
+ * retries — the standing trigger makes it up at the next opportunity", while `fatal`
+ * means the compaction request died on a failure no retry can fix (credentials, a
+ * provider rejection) and needs a config change first. Legacy Traces spell the abandoned
+ * case `failed`.
  */
 export interface CompactionBeginPayload {
   type: "compaction_begin";
@@ -374,7 +428,7 @@ export interface CompactionBeginPayload {
 /**
  * Inherits the shared RetryDetail block: `attempt` is the final attempt's 1-based ordinal
  * (failed attempts and retries included — stamped by summarize mode), `error_message` is
- * the last failure's detail (present only when `status` is `failed`), and `retry_in_ms` is
+ * the last failure's detail (present on `retryable` / `fatal` ends), and `retry_in_ms` is
  * never stamped here (compaction retries are announced on the compaction request's own
  * request_end, which is Trace-only).
  */
@@ -386,22 +440,29 @@ export interface CompactionEndPayload extends RetryDetail {
   status: StopReason;
 }
 
-/** How a goal ended: the goal file's terminal status, or `aborted` when a round was cut off. */
-export type GoalOutcomeStatus = "complete" | "blocked" | "budget_limited" | "aborted";
+/** A hook's decision: at the stop point `continue` keeps the run going (its injected input follows as the next user message) and `stop` lets the run end; at the pre_tool_use point `allow` approves the call without asking and `deny` refuses it. */
+export type HookDecision = "continue" | "stop" | "allow" | "deny";
 
 /**
- * Goal terminal event: the last message of a goal-mode `session.run` (produced by the
- * Session's goal loop, written to the Trace best-effort). Hosts read the outcome from the
- * stream — the CLI's summary line, the Web server's goal_finished SSE event and run-state
- * persistence all map from this one message.
+ * Hook result event: one per non-void answer a hook gave at a hook point — `stop`,
+ * consulted after every Task of a `run` call (see hooks/stop-hook.ts), or `pre_tool_use`,
+ * consulted before each tool call's approval (see hooks/tool-hook.ts). Produced by the
+ * Session, streamed live and written to the Trace best-effort. `name` is the hook's
+ * registered name (`goal`, `continual-learning`, …); `decision` is absent when the hook only
+ * left a record; `output` is the hook's own structured record, scalars only — the goal hook
+ * writes `status` / `round` / `tokens_used` / `budget`, the continual-learning hook `session_id`
+ * / `turns`. A `continue`'s injected input is not here: it is the user message that
+ * follows this event on the stream and in the Trace.
  */
-export interface GoalFinishedPayload {
-  type: "goal_finished";
-  outcome: GoalOutcomeStatus;
-  /** Rounds actually run (the wrap-up round counts). */
-  rounds: number;
-  /** The loop's own accounting: uncached input + output across every round (subagents included). */
-  tokens_used: number;
+export interface HookPayload {
+  type: "hook";
+  /** The hook point that fired. */
+  hook: "stop" | "pre_tool_use";
+  name: string;
+  decision?: HookDecision;
+  /** One line for people, as the hook wrote it. */
+  reason?: string;
+  output?: Record<string, string | number | boolean>;
 }
 
 /**
@@ -434,29 +495,29 @@ export interface ToolListReadyPayload {
   tools: ToolDefinition[];
 }
 
-/** Terminal status of the MCP connect phase (and of each server inside it) — the same style as `compaction_end.status`. */
-export type McpConnectStatus = "completed" | "failed" | "aborted";
-
 /** One MCP server's outcome inside `mcp_connect_end.results`; `duration_ms` covers that server's connect + tool discovery (individual servers have no messages of their own to derive it from). */
 export interface McpServerConnectResult {
   server: string;
   transport: "stdio" | "http" | "sse";
-  status: McpConnectStatus;
+  /** `completed` / `fatal` (connect or discovery failed; not retried within the run) / `aborted`. Legacy Traces spell the failure `failed`. */
+  status: StopReason;
   duration_ms: number;
   /** Number of tools discovered (present on completed). */
   tools?: number;
-  /** Failure detail (present on failed). */
-  error?: string;
+  /** Failure cause and detail (present on fatal); legacy Traces carry the detail as `error`. */
+  error_code?: ErrorCode;
+  error_message?: string;
 }
 
 /**
  * MCP connect boundary events: one pair around the first run's connect + discovery phase,
  * emitted only when MCP Servers are configured. The begin lists the servers being
  * contacted (frontends show a connecting status off it); the end carries the overall
- * `status` (compaction_end-style) plus the per-server results — the phase's total wall
+ * `status` (the shared `StopReason` vocabulary) plus the per-server results — the phase's total wall
  * time is the pair's timestamp difference (messages carry timestamps, so the payload
  * records no duplicate duration). Failures are per-server and non-fatal: an unreachable
- * server is skipped — its tools are absent — and the run continues. `status: "aborted"`
+ * server is skipped — its tools are absent — and the run continues (a failed phase is
+ * `fatal`: nothing retries it within the run). `status: "aborted"`
  * means the user interrupted mid-connect: the attempt is cancelled and the next run
  * reconnects from scratch. Streamed live; written to the Trace right after the run's
  * input so the phase belongs to the new turn (an attempt aborted before the engine
@@ -469,10 +530,10 @@ export interface McpConnectBeginPayload {
   servers: string[];
 }
 
-export interface McpConnectEndPayload {
+export interface McpConnectEndPayload extends ErrorInfo {
   type: "mcp_connect_end";
-  /** Overall terminal status: completed (every server connected) / failed (some server failed) / aborted (user interrupted). */
-  status: McpConnectStatus;
+  /** Overall terminal status: completed (every server connected) / fatal (some server failed) / aborted (user interrupted). Legacy Traces spell the failure `failed`. */
+  status: StopReason;
   /** Per-server outcomes (empty on an aborted attempt — nothing settled is claimed). */
   results: McpServerConnectResult[];
 }
@@ -508,7 +569,7 @@ export type EventPayload =
   | TokenUsagePayload
   | CompactionBeginPayload
   | CompactionEndPayload
-  | GoalFinishedPayload
+  | HookPayload
   | SubagentPayload
   | ToolListReadyPayload
   | McpConnectBeginPayload
@@ -556,6 +617,20 @@ export function isModelMessage(msg: OmniMessage): msg is ModelMessage {
 
 export function isEventMessage(msg: OmniMessage): msg is EventMessage {
   return msg.type === "event_msg";
+}
+
+/**
+ * Whether this is a main-session user text the harness injected (`sender: "harness"`) — a
+ * stop hook's `continue` input, a host-composed companion message such as the goal plugin's
+ * round protocol, or a background-task completion notice. Hosts key origin display on this
+ * stamp; a consumer that means only the loop-driving injections (round boundaries)
+ * additionally excludes the notices by their `[background_task_done]` block.
+ */
+export function isHarnessInput(msg: OmniMessage): boolean {
+  if (msg.origin && msg.origin.length > 0) return false;
+  if (msg.type !== "model_msg") return false;
+  const p = msg.payload as { type?: string; role?: string; sender?: string };
+  return p.type === "text" && p.role === "user" && p.sender === "harness";
 }
 
 export function isSessionMeta(msg: OmniMessage): msg is SessionMetaMessage {

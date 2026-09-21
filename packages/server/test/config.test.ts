@@ -9,6 +9,7 @@
  * PENGUIN_SEED_ADMIN_PASSWORD: unset/empty/whitespace → null (random seed password).
  */
 import { describe, expect, it } from "vitest";
+import path from "node:path";
 import { resolveServerConfig } from "../src/config.js";
 
 const base = { PENGUIN_HOME: "/tmp/penguin-config-test" };
@@ -32,14 +33,12 @@ describe("resolveServerConfig: PORT parsing", () => {
 });
 
 describe("resolveServerConfig: desktop-mode seed password", () => {
-  it("desktop mode without a pinned value generates a fully random seed password", () => {
-    const a = resolveServerConfig({ ...base, PENGUIN_DESKTOP_TOKEN: "tok" }).seedAdminPassword;
-    const b = resolveServerConfig({ ...base, PENGUIN_DESKTOP_TOKEN: "tok" }).seedAdminPassword;
-    expect(a).not.toBeNull();
-    // base64url of 24 random bytes: far beyond the printable penguin-<4 digits> space.
-    expect(a!.length).toBeGreaterThanOrEqual(24);
-    expect(a).not.toMatch(/^penguin-\d{4}$/);
-    expect(a).not.toBe(b);
+  it("desktop mode leaves the seed unpinned, exactly like every other mode", () => {
+    // Nothing pins it: the password the seed generates on its own is already unguessable, so
+    // supplying one here would just be a second way to say the same thing.
+    expect(
+      resolveServerConfig({ ...base, PENGUIN_DESKTOP_TOKEN: "tok" }).seedAdminPassword,
+    ).toBeNull();
   });
 
   it("an explicit PENGUIN_SEED_ADMIN_PASSWORD still wins in desktop mode", () => {
@@ -52,7 +51,7 @@ describe("resolveServerConfig: desktop-mode seed password", () => {
     ).toBe("penguin-2026");
   });
 
-  it("outside desktop mode the unpinned value stays null (random penguin-<4 digits> at seed time)", () => {
+  it("outside desktop mode the unpinned value stays null (the seed generates one)", () => {
     expect(resolveServerConfig({ ...base }).seedAdminPassword).toBeNull();
   });
 });
@@ -70,5 +69,23 @@ describe("resolveServerConfig: PENGUIN_SEED_ADMIN_PASSWORD parsing", () => {
       resolveServerConfig({ ...base, PENGUIN_SEED_ADMIN_PASSWORD: " penguin-9999 " })
         .seedAdminPassword,
     ).toBe("penguin-9999");
+  });
+});
+
+describe("resolveServerConfig: PENGUIN_CLI_ENTRY parsing", () => {
+  it("a value is kept trimmed — it is what the <root>/bin/penguin shim execs", () => {
+    expect(
+      resolveServerConfig({ ...base, PENGUIN_CLI_ENTRY: " /opt/penguin/dist/penguin.js " })
+        .cliEntry,
+    ).toBe("/opt/penguin/dist/penguin.js");
+  });
+
+  it("empty/whitespace falls through to the checkout lookup, like unset", () => {
+    // What the lookup finds depends on whether this checkout has built its CLI, so the
+    // claim here is only that a blank value is not treated as an entry (see cli-shim.test.ts
+    // for checkoutCliEntry itself).
+    const blank = resolveServerConfig({ ...base, PENGUIN_CLI_ENTRY: "   " }).cliEntry;
+    expect(blank).toBe(resolveServerConfig({ ...base }).cliEntry);
+    expect(blank === null || blank.endsWith(`${path.sep}penguin.js`)).toBe(true);
   });
 });

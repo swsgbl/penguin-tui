@@ -37,6 +37,16 @@ export function workspaceGroupKey(workspace: string): string {
   return isTempWorkspace(workspace) ? TEMP_WORKSPACE_GROUP_KEY : workspace.trim();
 }
 
+/**
+ * Query value that names a Workspace group to the server's list endpoint — the group's
+ * path, or the sentinel the server merges every auto-created temporary Workspace under
+ * (its `TEMP_WORKSPACE_GROUP`; stored Workspaces are realpath results and therefore
+ * absolute, so the bare word cannot collide with one).
+ */
+export function workspaceGroupQuery(groupKey: string): string {
+  return groupKey === TEMP_WORKSPACE_GROUP_KEY ? "temp" : groupKey;
+}
+
 /** Short display label: the last path segment (the filesystem root yields "/"). */
 export function workspaceLabel(workspace: string): string {
   const parts = workspace
@@ -56,11 +66,69 @@ export function workspaceLabel(workspace: string): string {
 export const SIDEBAR_PAGE_SIZE = 10;
 
 /**
- * Groups (Agents / Workspace groups) rendered per sidebar "page": the initial render cap,
- * raised by one page per "more groups" click. A pure display cap — with dozens of groups the
- * full list renders too tall to scan (#139); the groups' data loading is unchanged.
+ * Groups (Agents / Workspace groups) rendered per sidebar page. With dozens of groups the
+ * full list renders too tall to scan (#139), so the sidebar paginates them: one page at a
+ * time, stepped by the pager below the list. A pure display window — every group's data
+ * loading is unchanged, and the manual group order is committed over the whole sequence,
+ * not the page on screen.
  */
 export const SIDEBAR_GROUP_PAGE_SIZE = 10;
+
+/** Pages `total` groups take (always at least one, so an empty list still has a page 1). */
+export function groupPageCount(total: number, pageSize = SIDEBAR_GROUP_PAGE_SIZE): number {
+  return Math.max(1, Math.ceil(total / pageSize));
+}
+
+/**
+ * A stored page number pinned inside the pages that currently exist. Groups come and go
+ * (a Workspace is removed, an Agent is deleted, a Project switch swaps the whole list),
+ * and a page that outlived its groups must land on the last real one rather than render
+ * an empty sidebar.
+ */
+export function clampGroupPage(
+  page: number,
+  total: number,
+  pageSize = SIDEBAR_GROUP_PAGE_SIZE,
+): number {
+  return Math.min(Math.max(page, 0), groupPageCount(total, pageSize) - 1);
+}
+
+/** The page a group at `index` of the ordered sequence renders on (0-based both ends). */
+export function groupPageOf(index: number, pageSize = SIDEBAR_GROUP_PAGE_SIZE): number {
+  return Math.floor(Math.max(index, 0) / pageSize);
+}
+
+/** The groups of one page, in the order given (the caller has already sorted them). */
+export function groupPageSlice<T>(
+  groups: readonly T[],
+  page: number,
+  pageSize = SIDEBAR_GROUP_PAGE_SIZE,
+): T[] {
+  const start = clampGroupPage(page, groups.length, pageSize) * pageSize;
+  return groups.slice(start, start + pageSize);
+}
+
+/**
+ * Conversations of one group that its reveal row still hides — what "Show N more chats"
+ * counts. Computed from the group's OWN numbers only: `loaded` rows are in memory,
+ * `shown` of them are past the display cap, and `total` is the group's exact server share
+ * — except once every Agent that could hold its rows is fully fetched (`fullyLoaded`),
+ * when the loaded rows ARE the share. That last clause is what keeps a count drifting
+ * above reality (totals refresh only on reload) from leaving a row that reveals nothing.
+ */
+export function hiddenRowCount({
+  shown,
+  loaded,
+  total,
+  fullyLoaded,
+}: {
+  shown: number;
+  loaded: number;
+  total: number;
+  fullyLoaded: boolean;
+}): number {
+  return Math.max((fullyLoaded ? loaded : Math.max(total, loaded)) - shown, 0);
+}
 
 /**
  * Applies the limit+1 fetch trick: `fetched` came from a request with `limit = pageSize + 1`;
@@ -184,6 +252,26 @@ export function latestConversation(sessions: readonly SessionInfo[]): SessionInf
   return best;
 }
 
+/**
+ * Folds the per-Agent per-Workspace-path newest-Session stamps
+ * (SessionsResponse.workspaceLatest) into workspace-mode group keys: the newest across
+ * Agents, and across every temporary path for the merged temp group. createdAt is uniform
+ * ISO-8601 UTC, so the string maximum is the chronological one.
+ */
+export function aggregateWorkspaceLatest(
+  byAgent: ReadonlyMap<string, Readonly<Record<string, string>>>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const byWorkspace of byAgent.values()) {
+    for (const [workspace, createdAt] of Object.entries(byWorkspace)) {
+      const key = workspaceGroupKey(workspace);
+      const cur = out.get(key);
+      if (cur === undefined || createdAt > cur) out.set(key, createdAt);
+    }
+  }
+  return out;
+}
+
 export interface WorkspaceGroup<T = SessionInfo> {
   /** Stable group key: the Workspace path, or TEMP_WORKSPACE_GROUP_KEY for the merged temp group. */
   key: string;
@@ -236,6 +324,56 @@ export function groupSessionsByWorkspace<T extends { workspace: string; createdA
     return byCreatedDesc(a.sessions[0]?.createdAt ?? "", b.sessions[0]?.createdAt ?? "");
   });
   return groups;
+}
+
+/**
+ * Completes the session-derived grouping with every Workspace the server's counts know:
+ * a group the loaded pages touched no row of is added EMPTY (its rows page in down its own
+ * stream once it is on screen), and the named groups are re-sorted by recency — the newer
+ * of the group's newest loaded row and the server's `latest` stamp — with the merged temp
+ * group last, the order groupSessionsByWorkspace gives. Without this the group list was
+ * only as complete as each Agent's first page: a Workspace whose newest conversation was
+ * older than an Agent's ten newest never formed a group at all, which with dozens of
+ * Workspaces holding hundreds of conversations each is most of them.
+ *
+ * A counted key with no rows left in any category (its last conversation was deleted
+ * since the counts were taken) forms no group; a key already grouped keeps its loaded rows.
+ */
+export function completeWorkspaceGroups<T extends { createdAt: string }>(
+  groups: readonly WorkspaceGroup<T>[],
+  counts: ReadonlyMap<string, GroupCounts>,
+  latest: ReadonlyMap<string, string>,
+): WorkspaceGroup<T>[] {
+  const out = [...groups];
+  const existing = new Set(groups.map((g) => g.key));
+  for (const [key, { totals }] of counts) {
+    if (existing.has(key)) continue;
+    if (!ALL_CATEGORIES.some((category) => totals[category] > 0)) continue;
+    existing.add(key);
+    const temp = key === TEMP_WORKSPACE_GROUP_KEY;
+    out.push({
+      key,
+      label: temp ? "" : workspaceLabel(key),
+      fullPath: temp ? null : key,
+      temp,
+      sessions: [],
+    });
+  }
+  // A group's newest loaded row (groupSessionsByWorkspace sorts members newest first) or
+  // the server's stamp, whichever is newer: a row added locally since the counts were
+  // taken counts, and so does a stamp for rows not loaded.
+  const recency = (g: WorkspaceGroup<T>): string => {
+    const loaded = g.sessions[0]?.createdAt ?? "";
+    const stamped = latest.get(g.key) ?? "";
+    return loaded > stamped ? loaded : stamped;
+  };
+  out.sort((a, b) => {
+    if (a.temp !== b.temp) return a.temp ? 1 : -1;
+    const ra = recency(a);
+    const rb = recency(b);
+    return ra < rb ? 1 : ra > rb ? -1 : 0;
+  });
+  return out;
 }
 
 /**

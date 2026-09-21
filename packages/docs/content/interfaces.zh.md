@@ -3,7 +3,7 @@ title: 接口契约
 description: 自顶向下的接口全览：LLMInterface 与 EnvironmentInterface 的完整签名、内层类型逐字段定义，以及每一处可替换的扩展点。
 ---
 
-context_engine 依赖三个接口：Human、LLM、Environment。协议转换全部发生在接口实现内部——引擎只见 [OmniMessage](/omni-message)。本页自顶向下：先给出两大接口的完整签名与 Human 边界，再逐层展开每个接口的内部类型。类型全部由 `@prismshadow/penguin-core` 导出，源码见 `packages/core/src/interfaces.ts`。
+context_engine 依赖三个接口：Human、LLM、Environment。协议转换全部发生在接口实现内部——引擎只见 [OmniMessage](/omni-message)。本页自顶向下：先给出两大接口的完整签名与 Human 边界，再逐层展开每个接口的内部类型。类型全部由 `@prismshadow/penguin-core` 导出，源码见 `packages/core/src/interfaces/`——`llm.ts`(模型侧所需)、`environment.ts`(Environment 侧所需)、`shared.ts`(两侧确实共用的词汇)，以及 `index.ts`：`@prismshadow/penguin-core/interfaces` 子路径背后的 barrel。
 
 ## 总览
 
@@ -27,6 +27,22 @@ context_engine 依赖三个接口：Human、LLM、Environment。协议转换全�
 | Environment | `EnvironmentInterface.executeTool` 等 | `Environment` + 内置工具注册表 |
 
 两条铁律贯穿所有接口：**从不向引擎抛异常**(错误收敛为带 `stop_reason` 的消息/返回值),**流式纪律**(`start → delta → stop`，随后立即产出完整消息)。
+
+### 消息面与控制面
+
+三条边界上流动的**内容**只有 OmniMessage，没有别的——`session.run` 的输入与流式输出、`streamGenerate` 的输入数组与产出流、`executeTool` 的已批准调用与其输出流、子会话一轮的输入与被转发的消息，以及每一次 Trace 写入。
+
+与之**并行**流动的是**控制面**，刻意不做成消息形态——它们都不是对话内容：
+
+| 控制面项 | 位置 | 为什么不是消息 |
+| --- | --- | --- |
+| `signal: AbortSignal` | `RunOptions`、`GenerativeModelParameters`、`ToolExecutionRequest` | 要在消息队列里排队才生效的打断，就不叫打断了。 |
+| `thinkingLevel` | `GenerativeModelParameters` | 逐次请求参数，与超时同类——它说的是这次请求怎么跑，而不是说了什么。实时值是引擎自有状态（`ContextEngine.setThinkingLevel`，由 `Session.thinkingLevel` 赋值转发，软限制旋钮）；未设置时用 LLM 对象的构造默认值——即上下文开启时的等级（`RunOptions` 不带等级）。 |
+| `approve` 及其 `ApprovalDecision` | `RunOptions`、`ToolExecutionRequest` | 回调的入参是 OmniMessage 工具调用；答案是三值枚举，引擎拿到后立刻转写为 `approval_decision` 消息。 |
+| `LLMOutcome` | `streamGenerate` generator 的返回值 | 本次 Request 的结束态，引擎的重试与重连策略全部据此分支。generator 的返回值由类型强制存在；「最后产出的消息必须是 `request_end`」只能是运行期约定。引擎正是据它写出那条 `request_end`。 |
+
+除此之外仍非 OmniMessage 的部分，属于 Environment 的管理面，见下。
+
 
 ## LLMInterface
 
@@ -87,7 +103,7 @@ interface GenerativeModelConfig {
   maxTokens?: number;
   fastMode?: boolean;              // 单模型快速模式(AgentHub fast_mode;溢价快速档位),默认关闭
   thinkingLevel?: ThinkingLevelName;   // 构造期默认档位(逐请求参数可覆盖);"none" | "low" | "medium" | "high" | "xhigh" | "max"
-  requestTimeoutMs?: number;       // 单次 Request 超时,默认 120000;<=0 关闭
+  requestTimeoutMs?: number;       // Request 的空闲超时:等待上游下一个事件的上限,默认 300000;<=0 关闭
   toolCallIds?: ToolCallIdAllocator;   // Session 级 tool_call_id 唯一性登记表(压缩重建时传同一实例)
 }
 ```
@@ -98,6 +114,7 @@ interface GenerativeModelConfig {
 
 - 网关**有状态**地维护会话历史，每轮只接收新消息；恢复 Session 时经一次性的 `setHistory` 重放已提交历史；
 - 内部的 `EventTranslator` 把网关流式事件翻译为 `partial_*` 分片 + 完整消息，逐条原样保留不透明的 `fidelity` 保真负载；分段与网关自身的聚合一致——thinking 块由其 fidelity 负载闭合，连续相同的 fidelity 归为同一块(OpenAI 兼容客户端给每条增量盖同一个 `{ reasoning_field }`，不能因此切块)，text 段遇到不同的 `fidelity.phase` 即切分、遇到 `fidelity.signature` 即闭合，合并时 fidelity 键累积；完整消息按 thinking → text → tool_call 顺序落盘；
+- 每次请求都向网关索取思考摘要(`thinking_summary`)，没有 Provider 会因此报错——没有对应能力的家族由网关丢弃该字段，Claude 系则据此把思考切为摘要展示。它除了让读者看得见模型在想什么，也让推理阶段持续有事件到达，而这正是 `requestTimeoutMs` 计的东西：计时只在等待上游下一个事件时进行、收到任一事件即归零，消费侧的时间(向前端产出、等待审批、写 Trace)一概不计——它约束的是沉默，不是回复的长度;
 - `ToolCallIdAllocator` 处理个别 Provider 用函数名充当调用 id 的情况(入站追加 `#n`、出站剥离)，作用域覆盖整个 Session;
 - Provider 协议差异(工具调用格式、思考内容、流式事件)全部在网关内抹平，见[模型与 Provider](/models)。
 
@@ -113,6 +130,11 @@ interface EnvironmentInterface {
   dispose?(): void;                                        // 释放运行时资源,幂等
 }
 ```
+
+本接口承载两条面，只有第一条属于 Agent 循环：
+
+- **消息面**——`executeTool`，`context_engine` 在此唯一调用的方法：进去一条 OmniMessage 工具调用，出来一串 OmniMessage；
+- **管理面**——`listTools` 与 `toolPermission`，以及可选的后台命令与子会话成员(各类列举、`killBackgroundCommand`、`sendToBackgroundSubagent`、`abortBackgroundSubagentRun`、监听器挂载与 `dispose`)。它们都不经过引擎：服务于 Session 装配与宿主自己的 UI——Web App 的进程面板与子会话面板、审批模式的权限查询——是返回普通数据的普通方法调用。这正是它们不做成消息形态的原因，也是把它们消息化并不会让引擎边界更纯的原因。
 
 `executeTool` 逐条产出 `partial_tool_call_output`，并以恰好一条完整 `tool_call_output` 收尾；带 `origin` 的嵌套消息(如 `run_subagent` 转发的子 Session 消息)原样透传。内置 Environment 可以把被截断文本保存在 Session scratchpad 中，无需在此公共接口暴露存储生命周期钩子。其模型可见 recovery 路径是普通绝对路径；Windows 上统一写成正斜杠——Node 的 fs API 与包内 (Git) Bash 工具 Shell 都接受这种写法，同一拼写既可直接作 `read_file` 参数、也可用于 Shell 命令。渲染不是本接口的职责——流式渲染由 CLI / Web 前端完成。
 
@@ -141,7 +163,7 @@ type ProxyEnvPolicy = { mode: "strip" } | { mode: "inject"; url: string; noProxy
 
 interface EnvironmentServices {
   subagentRunner?: SubagentRunner;          // run_subagent 所需
-  visionDescriber?: VisionDescriberService; // text-only 模型的 describe_image 所需
+  visionDescriber?: VisionDescriberService; // 仅注入 text-only 模型的 Session:read_file 经它代读图片
   commandSessions?: CommandSessionManager;  // 长驻命令会话登记表(Environment 内部构造)
   subagentSessions?: SubagentSessionManager;// 后台 Subagent 会话登记表(同上)
   backgroundDone?: (event: BackgroundTaskDoneEvent) => void; // run_in_background 完成回报的汇聚点(同上)
@@ -185,7 +207,7 @@ interface ToolDefinitionConfig {
   description: string;
   parameters?: Record<string, unknown>;   // JSON Schema
   permission?: "r" | "rw";
-  forModel?: "vision" | "text-only";      // 按 Session 模型类别装配
+  forModel?: "vision" | "text-only";      // 按 Session 模型类别装配(内置条目不设)
   timeoutMs?: number;                     // 默认 120000;<=0 关闭
   maxOutputLength?: number;               // 默认 16000,头部保留截断;<=0 关闭
 }
@@ -208,7 +230,6 @@ session.run(
 interface RunOptions {
   signal?: AbortSignal;    // 中断信号(如 Ctrl-C)
   approve?: ApproveFn;     // 逐工具审批;未注入时默认全部拒绝
-  thinkingLevel?: ThinkingLevelName;   // 本次 run 的思考等级(逐轮参数;压缩请求不受影响)
 }
 ```
 
@@ -243,7 +264,7 @@ interface SubagentRunner {
 interface SubagentHandle {
   sessionId: string;      // 子 Session id:消息 origin 的一跳,subagent_id 由其尾部派生
   run(input: {
-    prompt: string;
+    messages: OmniMessage[];  // 本轮输入，与 Session.run 接收 Prompt 的形状一致
     signal?: AbortSignal;
     approve?: ApproveFn;  // 父级审批回调,转发即继承
   }): AsyncGenerator<OmniMessage>;
@@ -253,9 +274,11 @@ interface SubagentHandle {
 
 派生(spawn)与运行(run)分离，同一子 Session 可以在一轮结束后接受追加 Prompt 继续运行(长驻 Subagent，经 `input_subagent` 驱动)。子 Session 在同一 Workspace 中运行、拥有独立 Trace；嵌套深度当前限制为 1。
 
+一轮的输入是 OmniMessage 数组——与 `steer` 相同的形状，也与宿主调用 `EnvironmentInterface.sendToBackgroundSubagent` 时相同的形状——通往子会话的两条路径由此说同一套词汇。每条消息的 `sender` 由调用方决定：模型自己派发(`run_subagent`、`input_subagent`)标记 `parent_agent`，宿主面板上真人发出的消息不带 sender，子会话的 Trace 因此记录的是真正说话的人。
+
 ## VisionDescriberService
 
-text-only 模型的图像代读服务(`describe_image` 所需):
+text-only 模型的图像代读服务(`read_file` 读图所需——它的存在即工具判定 Session 模型不能看图的依据):
 
 ```ts
 interface VisionDescriberService {

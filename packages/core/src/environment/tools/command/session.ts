@@ -1,12 +1,12 @@
 /**
  * ManagedSession — runtime state and collection logic for a single command session.
  *
- * Spawns the process with `bash -lc <cmd>` (on Windows, the shell picked by `sessionShell()`
- * — see shell.ts), with stdout/stderr going through plain pipes (no
- * native dependency, clean output; an interactive program that detects no TTY falls back to
- * non-interactive mode, which parses more cleanly for the Agent anyway). `detached` makes the
- * child process the process-group leader, so both Ctrl-C and killing the whole group rely on
- * **process-group signals** (sending a signal to `-pid` also reaches background child processes).
+ * Spawns the process with the shell `sessionShell()` picked — `bash -lc <cmd>` wherever a bash
+ * exists, its fallback chain otherwise (see shell.ts) — with stdout/stderr going through plain
+ * pipes (no native dependency, clean output; an interactive program that detects no TTY falls
+ * back to non-interactive mode, which parses more cleanly for the Agent anyway). `detached`
+ * makes the child process the process-group leader, so both Ctrl-C and killing the whole group
+ * rely on **process-group signals** (a signal to `-pid` also reaches background child processes).
  * Windows has neither process groups nor real signals: every "signal" degrades to a hard
  * TerminateProcess, and tree-wide cleanup goes through `taskkill /t` instead (see signalGroup).
  *
@@ -29,6 +29,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { ToolResult } from "../types.js";
 import { CappedTextBuffer, WakeSignal } from "../background/index.js";
 import { sessionShell } from "./shell.js";
+import { pathPrependPrefix } from "./path-prepend.js";
 import { ServiceUrlScanner } from "./service-url.js";
 import { probeGroupListenPorts } from "./port-probe.js";
 
@@ -71,6 +72,14 @@ export interface SpawnOptions {
   cwd: string;
   /** Child process environment variables (the caller has already injected hardening entries like PAGER/TERM). */
   env: NodeJS.ProcessEnv;
+  /**
+   * Directories to put at the front of PATH from INSIDE the shell, as a statement prefixed
+   * to the command string (see {@link pathPrependPrefix}). The caller has already put them
+   * at the front of `env`'s PATH; this is the half that survives a login profile
+   * re-prepending its own directories. Absent or empty = no prefix, and the command string
+   * is spawned exactly as given.
+   */
+  pathPrepend?: readonly string[];
 }
 
 export class ManagedSession {
@@ -98,7 +107,11 @@ export class ManagedSession {
     this.cmd = opts.cmd;
     this.cwd = opts.cwd;
     const shell = sessionShell();
-    this.child = spawn(shell.command, [...shell.args, opts.cmd], {
+    // `cmd` above keeps the command as the caller wrote it — it is what the host lists and
+    // what the model is shown; only the string actually handed to the shell carries the
+    // PATH statement in front of it.
+    const prefix = pathPrependPrefix(shell.name, opts.pathPrepend ?? []);
+    this.child = spawn(shell.command, [...shell.args, prefix + opts.cmd], {
       cwd: opts.cwd,
       env: opts.env,
       detached: SUPPORTS_PROCESS_GROUP, // Become the process-group leader, so the whole group can be signaled
@@ -191,10 +204,13 @@ export class ManagedSession {
   // One-shot exit watchers (run_in_background completion reports). Consumed on fire; a
   // watcher armed after exit fires on a microtask, so the caller never misses a fast command.
   private exitWatchers: Array<() => void> = [];
+  /** Persistent exit listener (see setExitListener); null until the registry subscribes. */
+  private exitListener: (() => void) | null = null;
   private fireExitWatchers(): void {
     const watchers = this.exitWatchers;
     this.exitWatchers = [];
     for (const cb of watchers) cb();
+    this.exitListener?.();
   }
 
   /** Registers a one-shot callback for the foreground process's terminal state (exit or spawn failure); fires immediately (microtask) when already terminal. */
@@ -209,6 +225,18 @@ export class ManagedSession {
   /** Clears armed exit watchers (a deliberate kill already reports its outcome synchronously, so the completion report is disarmed first). */
   clearExitWatchers(): void {
     this.exitWatchers = [];
+  }
+
+  /**
+   * Attaches the single persistent exit listener: fires once when the foreground process
+   * reaches its terminal state, whatever ended it. Unlike the one-shot watchers above it is
+   * not disarmed by clearExitWatchers — a deliberate kill is still the process leaving the
+   * running set, which is what a registry's membership view has to hear. Fires on a
+   * microtask when the session is already terminal.
+   */
+  setExitListener(listener: () => void): void {
+    this.exitListener = listener;
+    if (this.exited) queueMicrotask(listener);
   }
 
   /** Synchronously drains the yet-undelivered output (the same buffer `collect` serves) — used to build completion reports without an async window. */
@@ -261,6 +289,14 @@ export class ManagedSession {
   /** Whether the command is still running (hasn't exited, spawn hasn't failed). */
   get running(): boolean {
     return !this.exited;
+  }
+  /**
+   * Whether a stop was asked of this session (`kill`/`killHard`) — the host's stop button, a
+   * capacity eviction, an idle reap. The exit that follows is a deliberate stop, never a
+   * crash, and the background completion report says so instead of calling it a failure.
+   */
+  get stopRequested(): boolean {
+    return this.killed;
   }
   /** OS pid of the shell leading the process group; null when the spawn itself failed. */
   get pid(): number | null {
@@ -359,11 +395,24 @@ export class ManagedSession {
   }
 }
 
+/**
+ * Signals that mean "stop", as opposed to "something broke": the harness's own SIGTERM, a
+ * Ctrl-C from a terminal sharing the process group, a `pkill`, a supervisor shutting a dev
+ * server down. Dying from one of these is somebody's decision, not a fault — SIGKILL and the
+ * fault signals stay failures, so an OOM kill or a segfault still reads as one.
+ */
+const STOP_SIGNALS: ReadonlySet<string> = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+
+/** Whether an exit signal means the process was deliberately stopped (see STOP_SIGNALS). */
+export function isStopSignal(signal: NodeJS.Signals | null | undefined): boolean {
+  return signal != null && STOP_SIGNALS.has(signal);
+}
+
 /** Converts exit info into a tool result (the terminal marker is appended via `note`, outside the truncation, so it isn't lost with long output). */
 export function resultForExit(exit: ProcessExit | null): ToolResult {
   if (!exit) return { stopReason: "completed" };
-  if (exit.signal) return { stopReason: "failed", note: `[terminated by signal ${exit.signal}]` };
+  if (exit.signal) return { stopReason: "fatal", note: `[terminated by signal ${exit.signal}]` };
   if (exit.code !== 0)
-    return { stopReason: "failed", note: `[exit code: ${exit.code ?? "unknown"}]` };
+    return { stopReason: "fatal", note: `[exit code: ${exit.code ?? "unknown"}]` };
   return { stopReason: "completed" };
 }

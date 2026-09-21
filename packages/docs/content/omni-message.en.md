@@ -26,7 +26,7 @@ What each message type carries:
 | --- | --- | --- |
 | `session_meta` | The full runtime configuration of one model context | exactly one per context |
 | `model_msg` | Content inside the model context (text, thinking, tool calls and results) | the bulk |
-| `event_msg` | Runtime events outside the context (approvals, usage, compaction, aborts) | alongside |
+| `event_msg` | Runtime events outside the context (approvals, usage, compaction, aborts, hook answers) | alongside |
 
 ## session_meta
 
@@ -43,9 +43,9 @@ interface SessionMetaPayload {
 }
 ```
 
-session_meta holds **per-session invariants only** — the model, system prompt and Workspace are immutable for the Session's lifetime; on resume, the engine takes this Trace line as the runtime config. See [Sessions & Traces](/sessions-and-traces). The thinking level is a per-turn parameter (sent with each Task) and is not recorded here; a `thinking_level` field still present in a legacy Trace's meta is ignored on resume — the resumed Session reads the Agent's current config instead.
+session_meta describes **one model context**: the model and the Workspace are immutable for the Session's lifetime, while the system prompt is fixed per context — the file a compaction's rotation opens starts with a `session_meta` carrying the prompt assembled for the new context from the Agent State as it is then (see [Compaction](/agent-loop)); on resume, the engine takes the latest file's line as the runtime config. See [Sessions & Traces](/sessions-and-traces). The thinking level is not here: it is a per-request parameter — the Session pin (soft-limited, applying from the next request, mid-context), else the Agent config default read at context open — and nothing records it; a `thinking_level` field found in older Traces is displayed but never read back.
 
-The tool schema is **not in the meta**: the toolset is only known after MCP Servers connect, and the meta must not wait for that — the full tool definitions arrive as a standalone `tool_list_ready` event at the first run (see event_msg). Pre-split Traces embedded a `tools` field here; that field is explicitly no longer read (their tool record is not displayed).
+The tool schema is **not in the meta**: the toolset is only known after MCP Servers connect, and the meta must not wait for that — the full tool definitions arrive as a standalone `tool_list_ready` event at the first run and, for every context a compaction opens, right after that context's `session_meta` at the head of its Trace file (see event_msg). Pre-split Traces embedded a `tools` field here; that field is explicitly no longer read (their tool record is not displayed).
 
 ## model_msg: complete payloads
 
@@ -94,7 +94,7 @@ interface ToolCallOutputPayload {
   type: "tool_call_output";
   role: "user";
   output: string;
-  images?: string[];          // data:<mime>;base64,… URLs (e.g. read_image results)
+  images?: string[];          // data:<mime>;base64,… URLs (e.g. read_file's image results)
   tool_call_id: string;
   stop_reason?: StopReason;
 }
@@ -176,7 +176,7 @@ Renderers can therefore paint deltas incrementally and swap in the complete mess
 
 ## event_msg
 
-Eleven event payloads, all listed field by field:
+Twelve event payloads, all listed field by field:
 
 ```ts
 interface ToolListReadyPayload {
@@ -255,7 +255,7 @@ interface ApprovalDecisionPayload {
 
 interface TokenUsagePayload {
   type: "token_usage";
-  session: TokenCounts;       // Session cumulative
+  session: TokenCounts;       // Session cumulative — authored by the engine (the LLM reports `request` only)
   request: TokenCounts;       // this Request
 }
 
@@ -292,6 +292,19 @@ interface AbortPayload {
 interface SubagentPayload {
   type: "subagent";
   session_id: string;         // pointer in the parent Trace to a direct child Session
+}
+
+interface HookPayload {
+  type: "hook";
+  hook: "stop" | "pre_tool_use";    // the hook point that fired (see the agent loop's hooks)
+  name: string;               // the hook's name: "goal", "continual-learning", …
+  decision?: "continue" | "stop"    // stop point
+    | "allow" | "deny";             // pre_tool_use point; absent when the hook only left a record
+  reason?: string;            // one line for people
+  output?: Record<string, string | number | boolean>;
+                              // the hook's own record — the goal hook writes status /
+                              // round / tokens_used / budget; a continue's injected input
+                              // is NOT here: it is the user message that follows
 }
 ```
 

@@ -49,20 +49,21 @@ import type {
   ApprovalDecisionPayload,
   CompactionBeginPayload,
   CompactionEndPayload,
+  HookPayload,
   McpConnectBeginPayload,
   McpConnectEndPayload,
   MessageOrigin,
   OmniMessage,
   PartialTextPayload,
   PartialThinkingPayload,
-  PartialToolCallPayload,
   PartialToolCallOutputPayload,
+  PartialToolCallPayload,
   RequestEndPayload,
-  ToolListReadyPayload,
   TextPayload,
   TokenUsagePayload,
   ToolCallPayload,
   ToolDefinition,
+  ToolListReadyPayload,
 } from "@prismshadow/penguin-core";
 import { renderFileToolApprovalPayload, renderPartialToolCall } from "./tool-render.js";
 import { ToolOutputCollapser, collapseLines } from "./output-collapse.js";
@@ -151,7 +152,7 @@ function callTag(toolCallId: string, origin?: readonly MessageOrigin[]): string 
   return origin && origin.length > 0 ? `agent-${shortId(origin[origin.length - 1]!)}-${tid}` : tid;
 }
 
-/** Converts a token count to a human-readable abbreviation: 1234->1.2k, 1500000->1.5M, <1000 unchanged. */
+/** Converts a token count to a human-readable abbreviation: 1234->1.2k, 1500000->1.5M, 2e9->2B, <1000 unchanged. */
 export function humanizeTokens(n: number): string {
   const abs = Math.abs(n);
   if (abs < 1000) return `${n}`;
@@ -159,8 +160,12 @@ export function humanizeTokens(n: number): string {
     const v = n / 1000;
     return `${trimZero(v)}k`;
   }
-  const v = n / 1_000_000;
-  return `${trimZero(v)}M`;
+  if (abs < 1_000_000_000) {
+    const v = n / 1_000_000;
+    return `${trimZero(v)}M`;
+  }
+  const v = n / 1_000_000_000;
+  return `${trimZero(v)}B`;
 }
 
 /** Keeps one decimal place but drops a trailing `.0`. */
@@ -186,7 +191,14 @@ function humanizeDuration(ms: number): string {
 }
 
 export function formatAbort(p: AbortPayload, t: Messages, c: Palette = STDOUT_PALETTE): string {
-  return dim(t.abortLabel(p.reason ?? undefined), c);
+  return dim(
+    t.abortLabel({
+      ...(p.error_code !== undefined ? { errorCode: p.error_code } : {}),
+      ...(p.error_message !== undefined ? { errorMessage: p.error_message } : {}),
+      ...(p.reason != null ? { reason: p.reason } : {}),
+    }),
+    c,
+  );
 }
 
 /** Options shared by history and streaming rendering. */
@@ -270,7 +282,8 @@ export function renderHistory(
         out.write(`\n> ${dim("[image]", c)}\n`);
         break;
       case "thinking":
-        if (!opts.hideThinking) out.write(`${dim(p.thinking ?? "", c)}${marker}\n`);
+        if (!opts.hideThinking)
+          out.write(`${dim(p.thinking ?? "", c)}${marker}\n`);
         break;
       case "tool_call": {
         if (p.name) toolNames.set(nameKey(msg, p.tool_call_id ?? ""), p.name);
@@ -347,8 +360,6 @@ export class StreamRenderer {
   private readonly c: Palette;
   /** Collapse long tool outputs to head/tail + a dim elision marker (see RenderOptions); toggled live by the chat REPL's `/verbose`. */
   private collapseToolOutput: boolean;
-  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
-  private quietTaskStats: boolean;
   /** Per-stream collapse state (keyed by tool_call_id), created lazily on the first output delta; settled and dropped at the stream's stop (endTask settles leftovers of aborted streams). */
   private readonly toolOutCollapsers = new Map<string, ToolOutputCollapser>();
 
@@ -471,10 +482,14 @@ export class StreamRenderer {
    */
   private taskFirstTsMs: number | null = null;
   private taskLastReqEndMs: number | null = null;
-  /** Retryable terminal state (failed/timeout/malformed) of the previous request: the next request_begin is a retry, at which point a notice is printed. */
-  private pendingRetry: "failed" | "timeout" | "malformed" | null = null;
+  /** Retryable terminal state of the previous request (legacy Traces carry the finer pre-convergence spellings): the next request_begin is a retry, at which point a notice is printed. */
+  private pendingRetry: "retryable" | "failed" | "timeout" | "malformed" | null = null;
+  /** The pending failure's classified cause (request_end.error_code), for the retry line's wording. */
+  private pendingRetryCode: string | undefined;
   /** The pending failure's attempt ordinal (request_end.attempt — the core's authoritative count, printed on the retry line). */
   private pendingRetryAttempt: number | undefined;
+  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
+  private quietTaskStats: boolean;
 
   constructor(
     out: NodeJS.WritableStream = process.stdout,
@@ -795,9 +810,11 @@ export class StreamRenderer {
         this.out.write(`${dim(this.t.approvalDecision(p.decision), this.c)}\n`);
         this.lastLineKey = null;
       } else if (payload.type === "abort") {
-        // Run ended (user interrupt / retries exhausted): clear any pending retry state so the next run doesn't mistakenly print a retry line.
+        // Run ended (a user interruption — failures end on their own terminal records):
+        // clear any pending retry state so the next run doesn't mistakenly print a retry line.
         this.pendingRetry = null;
         this.pendingRetryAttempt = undefined;
+        this.pendingRetryCode = undefined;
         this.finishLine();
         this.out.write(`${formatAbort(payload as AbortPayload, this.t, this.c)}\n`);
         this.lastLineKey = null;
@@ -812,9 +829,12 @@ export class StreamRenderer {
           const attempt = this.pendingRetryAttempt ?? 1;
           this.pendingRetryAttempt = undefined;
           this.finishLine();
-          this.out.write(`${dim(this.t.reconnectLabel(this.pendingRetry, attempt), this.c)}\n`);
+          this.out.write(
+            `${dim(this.t.reconnectLabel(this.pendingRetry, attempt, this.pendingRetryCode), this.c)}\n`,
+          );
           this.lastLineKey = null;
           this.pendingRetry = null;
+          this.pendingRetryCode = undefined;
         }
       } else if (payload.type === "request_end") {
         const p = payload as RequestEndPayload;
@@ -832,15 +852,44 @@ export class StreamRenderer {
             this.hasUsage = true;
           }
         }
-        // Every status the engine reconnects on, `failed` included — only `auth` is terminal.
-        // Leaving `failed` out would print nothing for a retry that is really happening, and
-        // reset the counter mid-ladder so a mixed run renumbers back to retry #1.
-        if (p.status === "failed" || p.status === "timeout" || p.status === "malformed") {
-          this.pendingRetry = p.status;
+        const endStatus = p.status as string;
+        if (endStatus === "fatal") {
+          // A fatal end stops the run; no abort event follows — this request_end is the
+          // terminal record, printed here.
+          this.pendingRetry = null;
+          this.pendingRetryAttempt = undefined;
+          this.pendingRetryCode = undefined;
+          this.finishLine();
+          this.out.write(`${dim(this.t.llmFatalLabel(p.error_message), this.c)}\n`);
+          this.lastLineKey = null;
+        } else if (endStatus === "retryable" && p.retry_in_ms === undefined) {
+          // A live-protocol retryable with no planned wait is the ladder giving up — the
+          // run ends on it. The legacy spellings never take this branch: their era stamped
+          // no retry_in_ms mid-ladder, and their exhaustion printed from the abort event.
+          this.pendingRetry = null;
+          this.pendingRetryAttempt = undefined;
+          this.pendingRetryCode = undefined;
+          this.finishLine();
+          this.out.write(
+            `${dim(this.t.reconnectGaveUpLabel(p.attempt ?? 1, p.error_message), this.c)}\n`,
+          );
+          this.lastLineKey = null;
+        } else if (
+          endStatus === "retryable" ||
+          endStatus === "failed" ||
+          endStatus === "timeout" ||
+          endStatus === "malformed"
+        ) {
+          // Every status the engine reconnects on gets the retry notice (printed when the
+          // retry actually starts); the legacy spellings keep pre-convergence Traces
+          // printing the same way.
+          this.pendingRetry = endStatus;
           this.pendingRetryAttempt = p.attempt;
+          this.pendingRetryCode = p.error_code;
         } else {
           this.pendingRetry = null;
           this.pendingRetryAttempt = undefined;
+          this.pendingRetryCode = undefined;
         }
       } else if (payload.type === "compaction_begin") {
         // Paired compaction events: begin signals compaction is in progress.
@@ -869,10 +918,11 @@ export class StreamRenderer {
         );
         this.lastLineKey = null;
       } else if (payload.type === "mcp_connect_begin") {
-        // Paired MCP connect events (first run only): begin shows which servers are being
-        // contacted so the pre-first-request wait is never a silent hang. The begin
-        // timestamp is kept so the end line can report the wall time (messages carry
-        // their own timestamps; the payload holds no duplicate duration).
+        // Paired MCP connect events (the first run, and every context a compaction opens):
+        // begin shows which servers are being contacted so the wait before the next
+        // request is never a silent hang. The begin timestamp is kept so the end line can
+        // report the wall time (messages carry their own timestamps; the payload holds no
+        // duplicate duration).
         const p = payload as McpConnectBeginPayload;
         this.mcpConnectStartMs = Date.parse(msg.timestamp);
         this.finishLine();
@@ -890,8 +940,12 @@ export class StreamRenderer {
         // One line, reasons included: the failure reason (spawn error, timeout, HTTP
         // status) otherwise never reaches the terminal — only the server-side stderr warning.
         const failures = p.results
-          .filter((r) => r.status === "failed")
-          .map((r) => ({ server: r.server, error: r.error ?? "unknown error" }));
+          .filter((r) => r.status === "fatal" || (r.status as string) === "failed")
+          .map((r) => ({
+            server: r.server,
+            // Live results carry the unified pair; legacy Traces spell the detail `error`.
+            error: r.error_message ?? (r as { error?: string }).error ?? "unknown error",
+          }));
         this.out.write(
           `${dim(this.t.mcpConnectStop(durationMs, failures, p.status === "aborted"), this.c)}\n`,
         );
@@ -899,6 +953,14 @@ export class StreamRenderer {
       } else if (payload.type === "tool_list_ready") {
         // Not rendered; the tool list settles each tool's preview path (description argument).
         this.useToolSchemas((payload as ToolListReadyPayload).tools);
+      } else if (payload.type === "hook") {
+        // A hook's answer, one dim line — except the goal hook's: goal mode's own round and
+        // summary lines (watchTask) already say what it decided.
+        const p = payload as HookPayload;
+        if (p.name === "goal") return;
+        this.finishLine();
+        this.out.write(`${dim(this.t.hookEvent(p.name, p.decision, p.reason), this.c)}\n`);
+        this.lastLineKey = null;
       }
       return;
     }
@@ -980,6 +1042,10 @@ export class StreamRenderer {
   }
 
   private handlePartialThinking(p: PartialThinkingPayload): void {
+    // Between the paired compaction events the stream carries the compaction request's
+    // thinking as ordinary partial_thinking, beside its summary (see handlePartialText): the
+    // CLI keeps its one-line compaction progress and prints none of it.
+    if (this.compactionActive) return;
     if (p.event_type === "stop") {
       this.finishLine();
       return;

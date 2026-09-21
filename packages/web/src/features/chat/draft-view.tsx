@@ -18,6 +18,9 @@
  * the page resumes where you left off; on successful send the cache clears, except
  * the model selection, which carries over as the next conversation's default
  * (switch-becomes-default, mirroring the thinking level persisting on the Agent).
+ * The one thing that does not resume is a prompt a "Create with AI" surface composed
+ * (`aiPrefill`, draft-cache.ts): nobody typed it, so leaving this page without editing
+ * or sending it clears the slot exactly as a send would (see dropAiPrefill).
  * The sidebar group header "+" / menu "New conversation" explicitly specify an
  * Agent via route state (overriding the cached selection); the workspace-mode
  * group header "+" additionally carries a Workspace path pre-filling the
@@ -57,10 +60,13 @@ import { agentDisplayName, useProject } from "../../state/project";
 import { useSessions } from "../../state/sessions";
 import { AgentAvatar } from "../../components/ui/agent-avatar";
 import { Chevron } from "../../components/ui/chevron";
+import { AGENT_GROUP_ICON } from "../../components/ui/group-list";
 import { Dropdown } from "../../components/ui/dropdown";
 import { PenguinLogo } from "../../components/ui/penguin-logo";
 import { toastError } from "../../components/ui/toast";
 import { useVersionInfo } from "../../lib/use-version-info";
+import { versionBadgeFor } from "../../lib/update-flow";
+import { openUpdateModal, useUpdateFlow } from "../../lib/use-update-flow";
 import { ChatInput } from "./chat-input";
 import type { ComposerControl } from "./chat-input";
 import { adoptDockScope } from "../dock/dock-state";
@@ -122,18 +128,18 @@ function saveAppliedRouteKey(field: RouteStateField, key: string): void {
  * competing with the titles, while the folder row is exactly where a glyph earns its place —
  * it is what you scan to pick a category.
  *
- * webapps: a browser window (chrome bar + two dots). agents: the SAME robot head the sidebar's
- * Agents entry uses (NAV_ICONS.agents) — deliberately not a generic refresh loop, because the
- * app already has one glyph that means "agent" and a folder of agent examples should wear it.
- * Duplicated as a literal rather than imported: sidebar.tsx imports from chat-page.tsx, which
- * renders this file, so importing it back would close an import cycle. schedules: a clock face
- * with hands — the plainest mark for "fires on a timer", and distinct from the hourglass that
- * already means a Session is waiting.
+ * webapps: a browser window (chrome bar + two dots). agents: AGENT_GROUP_ICON itself — the one
+ * glyph in the app that means "agent", worn by the sidebar's Agents entry and its grouping
+ * option — imported rather than copied, because a hand-copied duplicate is what silently drifts
+ * the day that glyph is redrawn. (`components/ui/group-list.tsx` pulls in nothing from
+ * `features/`, so there is no cycle to avoid here.) schedules: a clock face with hands — the
+ * plainest mark for "fires on a timer", and distinct from the hourglass that already means a
+ * Session is waiting.
  */
 const FOLDER_GLYPHS: Record<ExampleFolderId, string> = {
   webapps:
     "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6zM3 9h18M6 6.5h.01M9 6.5h.01",
-  agents: "M12 3v3m-6 4a6 6 0 0 1 12 0v5a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3v-5zm3 3h.01M15 13h.01",
+  agents: AGENT_GROUP_ICON,
   schedules: "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20M12 6.5V12l3.5 2",
 };
 
@@ -195,6 +201,13 @@ export function DraftView({
   const [modelRef, setModelRef] = useState<ModelRefDto | null>(cached.modelRef ?? null);
   const textRef = useRef(cached.text ?? "");
   /**
+   * The text came from a "Create with AI" surface rather than a keyboard (`aiPrefill`,
+   * draft-cache.ts): it seeded this draft and dies with it. The mark rides in the cache so a
+   * reload restores the same prefilled draft, and it is dropped by the first edit — from then on
+   * the text is the user's and is cached, parked and kept exactly like any other draft.
+   */
+  const aiPrefillRef = useRef(cached.aiPrefill === true);
+  /**
    * Selected skills (prefilled by "quick invoke" from the Skills page + checked in
    * the input area): passed to ChatInput as the initial selection via initialSkills
    * on mount, then written back through onSkillsChange and persisted immediately
@@ -248,7 +261,10 @@ export function DraftView({
   // on invalid value" effect would let the former write B in one render while the
   // latter, still judging by the stale closure's invalid value, writes the default
   // Agent and clobbers B.
-  const routeState = location.state as { agentId?: string; workspace?: string } | null;
+  const routeState = location.state as {
+    agentId?: string;
+    workspace?: string;
+  } | null;
   const stateAgentId = routeState?.agentId;
   const appliedStateKey = useRef<string | null>(null);
   /** One-shot marker for the project-default Agent (seeding precedence, see below). */
@@ -504,6 +520,9 @@ export function DraftView({
     if (agentId) data.agentId = agentId;
     if (modelRef) data.modelRef = modelRef;
     if (skillsRef.current.length > 0) data.skills = skillsRef.current;
+    // Carried through every write, so a reload finds the prefill still marked as composed
+    // rather than resuming it as if it had been typed here.
+    if (aiPrefillRef.current) data.aiPrefill = true;
     // A parked draft writes back into its own list entry; the active draft into its slot.
     if (draftId !== undefined) saveDraftSession(userId, projectId, draftId, data);
     else saveDraft(draftKey(userId, projectId), data);
@@ -520,6 +539,9 @@ export function DraftView({
   const onTextChange = useCallback(
     (text: string) => {
       textRef.current = text;
+      // Editing an AI-composed prefill makes it the user's own text — an ordinary draft, kept
+      // when the page is left and parkable like any other (see aiPrefillRef).
+      aiPrefillRef.current = false;
       cancelPendingSave();
       saveTimer.current = window.setTimeout(() => {
         saveTimer.current = null;
@@ -535,10 +557,31 @@ export function DraftView({
     persistRef.current();
   }, []);
 
-  // Unmount: if there's still unsaved body text, flush it (so a route change/page switch doesn't lose the last few keystrokes).
+  /**
+   * Leaving an AI-composed prefill the user neither edited nor sent: the slot is left exactly as
+   * a successful send leaves it — model carry-over only — so the prompt cannot reappear in a
+   * later new conversation, and the next "Create with AI" jump has nothing to park. Storage is
+   * all this touches, deliberately: StrictMode runs the unmount cleanup once right after mount,
+   * and the persist effect above then rewrites the slot from component state, which must still
+   * describe the prefilled draft on screen.
+   */
+  const dropAiPrefill = useCallback(() => {
+    if (!userId) return;
+    if (modelRef) saveDraft(draftKey(userId, projectId), { modelRef });
+    else clearDraft(draftKey(userId, projectId));
+  }, [userId, projectId, modelRef]);
+  /** Latest-closure mirror for the unmount cleanup (same convention as persistRef). */
+  const dropAiPrefillRef = useRef(dropAiPrefill);
+  dropAiPrefillRef.current = dropAiPrefill;
+
+  // Unmount: drop an untouched AI prefill, or else flush still-unsaved body text (so a route
+  // change/page switch doesn't lose the last few keystrokes). Exclusive by construction — a
+  // pending save exists only after an edit, and an edit clears the prefill mark.
   useEffect(
     () => () => {
-      if (saveTimer.current !== null) {
+      if (aiPrefillRef.current) {
+        dropAiPrefillRef.current();
+      } else if (saveTimer.current !== null) {
         window.clearTimeout(saveTimer.current);
         persistRef.current();
       }
@@ -574,6 +617,8 @@ export function DraftView({
     cancelPendingSave();
     // Clear the preselected skills too: any subsequent write (e.g. the unmount flush) must not resurrect a selection that's already been sent.
     skillsRef.current = [];
+    // A sent prefill has done its job; the unmount that follows has nothing left to drop.
+    aiPrefillRef.current = false;
     // The unmount flush routes through persistNow, which would otherwise write the
     // just-sent content back (into the parked entry, resurrecting a deleted row): with
     // the text gone the flush becomes an idempotent empty-shell write.
@@ -670,7 +715,7 @@ export function DraftView({
   const composerRef = useRef<ComposerControl | null>(null);
   const fillExample = useCallback((task: ExampleTask) => {
     // S is a live binding swapped on locale change: read the prompt at click time, not at render.
-    composerRef.current?.fillExample(S.chat.exampleTasks[task.id].prompt, task.skills);
+    composerRef.current?.fillPrompt(S.chat.exampleTasks[task.id].prompt, task.skills);
   }, []);
   /**
    * A saved shortcut takes the same path with no Skills to pin: its prompt is the user's own text,
@@ -678,7 +723,7 @@ export function DraftView({
    * empty pin list leaves the composer's Skill selection exactly as the user set it.
    */
   const fillShortcut = useCallback((prompt: string) => {
-    composerRef.current?.fillExample(prompt, []);
+    composerRef.current?.fillPrompt(prompt, []);
   }, []);
 
   /**
@@ -763,7 +808,7 @@ export function DraftView({
         </div>
 
         {/* Example tasks: canned builds showing off the one-sentence → app flow; a click fills
-            the composer with the prompt and the user sends it (see fillExample). The last folder
+            the composer with the prompt and the user sends it (see fillPrompt). The last folder
             is the user's own saved prompts (see shortcuts-folder.tsx).
             Bookmark-style folders with ALWAYS exactly one open — selecting another closes the
             previous, and the open one cannot be collapsed. The block is therefore four folder
@@ -845,16 +890,16 @@ const versionBadgeClass =
  * the running version's release
  * date, stamped into core's BUILD_DATE at build time — displayed as-is, no network;
  * dev builds and releases that predate the stamping (v0.1.2 and earlier) carry null
- * and show the version alone. When the update check knows a newer release, a small
- * superscript badge follows, linking to the release page (this surface's affordance; the
- * sidebar user menu instead routes its single update row into the update dialog).
+ * and show the version alone. When the update flow has something waiting — a release
+ * offered, a download in the background, a restart pending — a small superscript badge
+ * follows, a button into the update modal (the same modal the sidebar's update row opens).
  * Fetching starts on mount — useVersionInfo caches at module level, so after the first
  * resolution anywhere in the app this renders instantly and never refetches. Nothing
  * renders until the version resolves (no placeholder flicker under the brand).
  */
 function VersionLine() {
   const { locale } = useLocale();
-  const { version, update } = useVersionInfo(true);
+  const { version } = useVersionInfo(true);
   if (version === null) return null;
   const date = version.buildDate;
   return (
@@ -862,24 +907,44 @@ function VersionLine() {
       {`v${version.version}${
         date !== null ? ` · ${S.update.lastUpdated(formatMonthDay(date, locale))}` : ""
       }`}
-      {update !== null &&
-        update.updateAvailable &&
-        update.latestVersion !== null &&
-        (update.releaseUrl !== null ? (
-          <a
-            href={update.releaseUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={S.update.newVersion(update.latestVersion)}
-            aria-label={S.update.newVersion(update.latestVersion)}
-            className={`${versionBadgeClass} hover:underline`}
-          >
-            {S.update.newVersionBadge}
-          </a>
-        ) : (
-          <span className={versionBadgeClass}>{S.update.newVersionBadge}</span>
-        ))}
+      <VersionBadge />
     </p>
+  );
+}
+
+/**
+ * The superscript on the version line: a button into the update modal, worded by where the
+ * flow stands. Its title and accessible name carry the update row's own sentence, so the
+ * two surfaces say the same thing about the same release.
+ */
+function VersionBadge() {
+  const { mode, flow } = useUpdateFlow();
+  const badge = versionBadgeFor(flow);
+  if (mode === "none" || badge === null) return null;
+  const text =
+    badge === "available"
+      ? S.update.newVersionBadge
+      : badge === "downloading"
+        ? S.update.badgeDownloading
+        : S.update.badgeReady;
+  const note =
+    flow.kind === "available"
+      ? S.update.newVersion(flow.version)
+      : flow.kind === "downloading"
+        ? S.update.rowDownloading(flow.version, flow.percent)
+        : flow.kind === "ready"
+          ? S.update.restartToUpdate(flow.version)
+          : text;
+  return (
+    <button
+      type="button"
+      onClick={openUpdateModal}
+      title={note}
+      aria-label={note}
+      className={`${versionBadgeClass} hover:underline`}
+    >
+      {text}
+    </button>
   );
 }
 

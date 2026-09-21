@@ -24,7 +24,7 @@ import {
   toolCallOutput,
   withOrigin,
 } from "@prismshadow/penguin-core";
-import type { OmniMessage } from "@prismshadow/penguin-core";
+import type { OmniMessage, StopReason } from "@prismshadow/penguin-core";
 import type { ProjectCreateResponse, UsageErrorsPage, UsageResponse } from "../src/api/types.js";
 import { openDatabase } from "../src/db/database.js";
 import { ErrorsRepo } from "../src/db/repos/errors.js";
@@ -36,6 +36,8 @@ import {
   ErrorRecorder,
   MESSAGE_MAX,
 } from "../src/runtime/error-recorder.js";
+import { messagingErrorKind } from "../src/runtime/messaging/error-kind.js";
+import { MessagingConnectionClosedError } from "../src/runtime/messaging/qq-api.js";
 import { StreamErrorWatcher } from "../src/runtime/stream-error-watcher.js";
 import { apiClient, createTestApp, loginAdmin, provisionUser } from "./helpers.js";
 import type { TestApp } from "./helpers.js";
@@ -129,6 +131,31 @@ describe("errors-repo", () => {
     expect(repo.recent("p1", { agentId: "a1" })).toHaveLength(1);
   });
 
+  it("a trailing window narrows the dates to instants, both ends inclusive, for reads and the clear alike", () => {
+    const window = {
+      from: "2026-07-06",
+      to: "2026-07-06",
+      fromTs: "2026-07-06T10:00:00.000Z",
+      toTs: "2026-07-06T11:00:00.000Z",
+    };
+    for (const [time, message] of [
+      ["09:59:59.999", "just before"],
+      ["10:00:00.000", "at from"],
+      ["10:30:00.000", "inside"],
+      ["11:00:00.000", "at to"],
+      ["11:00:00.001", "just after"],
+    ] as const) {
+      repo.insert(row("2026-07-06", { ts: `2026-07-06T${time}Z`, message }));
+    }
+    // A row stamped exactly on either bound is inside the window …
+    expect(repo.summary("p1", window)).toEqual({ total: 3, unexpected: 3 });
+    expect(repo.recent("p1", window).map((r) => r.message)).toEqual(["at to", "inside", "at from"]);
+    // … and the clear of the same window takes exactly those, sparing the same day's rows a
+    // millisecond outside it.
+    expect(repo.deleteFiltered("p1", window)).toBe(3);
+    expect(repo.recent("p1").map((r) => r.message)).toEqual(["just after", "just before"]);
+  });
+
   it("recent errors: newest first, top limit rows", () => {
     repo.insert(row("2026-07-05", { message: "old" }));
     repo.insert(row("2026-07-06", { message: "new" }));
@@ -144,6 +171,47 @@ describe("errors-repo", () => {
     const rows = db.prepare("SELECT project_id FROM error_records").all();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.project_id).toBeNull();
+  });
+
+  it("deleteFiltered: takes exactly the rows the same filter would have read", () => {
+    repo.insert(row("2026-07-05", { message: "before-range" }));
+    repo.insert(row("2026-07-06", { agentId: "a1", message: "in-range-a1" }));
+    repo.insert(row("2026-07-06", { agentId: "a2", message: "in-range-a2" }));
+    repo.insert(row("2026-07-07", { message: "after-range" }));
+
+    // Narrowed to one Agent inside the range: everything the reader could not see survives.
+    expect(repo.deleteFiltered("p1", { from: "2026-07-06", to: "2026-07-06", agentId: "a1" })).toBe(
+      1,
+    );
+    expect(repo.recent("p1").map((r) => r.message)).toEqual([
+      "after-range",
+      "in-range-a2",
+      "before-range",
+    ]);
+
+    // The range alone still spares the dates outside it.
+    expect(repo.deleteFiltered("p1", { from: "2026-07-06", to: "2026-07-06" })).toBe(1);
+    expect(repo.recent("p1").map((r) => r.message)).toEqual(["after-range", "before-range"]);
+  });
+
+  it("deleteFiltered follows the caller's includeGlobal: a member's clear leaves unattributed rows, an admin's takes them", () => {
+    // Unattributed rows appear in every Project's admin view and in no member's. The clear
+    // reaches exactly what the caller's read reaches, so only a read that includes them
+    // deletes them; another Project's rows are out of reach either way.
+    repo.insert(row("2026-07-06", { projectId: null, source: "process", message: "crash" }));
+    repo.insert(row("2026-07-06", { projectId: "p-other", message: "other tenant" }));
+    repo.insert(row("2026-07-06", { message: "mine" }));
+    const remaining = () =>
+      db
+        .prepare("SELECT message FROM error_records ORDER BY id")
+        .all()
+        .map((r) => r.message);
+
+    expect(repo.deleteFiltered("p1")).toBe(1);
+    expect(remaining()).toEqual(["crash", "other tenant"]);
+
+    expect(repo.deleteFiltered("p1", { includeGlobal: true })).toBe(1);
+    expect(remaining()).toEqual(["other tenant"]);
   });
 
   // —— Row cap (the second line of defense against error storms; the first is ErrorRecorder's short-window dedup) ——
@@ -256,6 +324,34 @@ describe("error-recorder", () => {
     expect(rows[1]).toMatchObject({ kind: "unexpected", source: "llm", status: null });
   });
 
+  it("a gateway close is filed by its own verdict: the routine one leaves the count alone", () => {
+    // The path the messaging bridge takes for a dropped connection: the connector's typed
+    // close, classified by messagingErrorKind, persisted under `messaging_connect_failed`.
+    // Both rows land — the log keeps everything — but only the one a person has to act on
+    // reaches the unexpected count the cost center highlights.
+    const rec = new ErrorRecorder(repo, now);
+    const closed = (message: string, code: number, recovers: boolean) =>
+      new MessagingConnectionClosedError(message, code, recovers);
+    for (const err of [
+      closed("gateway connection closed (code 4009)", 4009, true),
+      closed("gateway connection closed (code 4004)", 4004, false),
+    ]) {
+      rec.record({
+        source: "messaging",
+        err,
+        code: "messaging_connect_failed",
+        kind: messagingErrorKind(err, "messaging_connect_failed"),
+        // Distinct Projects so the recorder's short-window dedup does not swallow the second.
+        ctx: { projectId: err.recovers ? "p-routine" : "p-fault" },
+      });
+    }
+    const rows = db.prepare("SELECT kind, code, message FROM error_records ORDER BY id").all();
+    expect(rows[0]).toMatchObject({ kind: "expected", code: "messaging_connect_failed" });
+    expect(rows[1]).toMatchObject({ kind: "unexpected", code: "messaging_connect_failed" });
+    expect(repo.summary("p-routine")).toEqual({ total: 1, unexpected: 0 });
+    expect(repo.summary("p-fault")).toEqual({ total: 1, unexpected: 1 });
+  });
+
   // —— Short-window dedup (the first line of defense against error storms) ——
 
   const count = () =>
@@ -339,6 +435,14 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
   const rows = () =>
     db.prepare("SELECT * FROM error_records ORDER BY id").all() as Array<Record<string, unknown>>;
 
+  /** A legacy stream's abort: prose reason only (cores from before the unified error pair). */
+  function legacyAbort(reason: string): OmniMessage {
+    const msg = abortEvent();
+    delete (msg.payload as { error_code?: string }).error_code;
+    (msg.payload as { reason?: string }).reason = reason;
+    return msg;
+  }
+
   /** Feeds a sequence of messages and finalizes (close: persists any still-pending failure), returning the persisted rows. */
   function feed(msgs: OmniMessage[]): Array<Record<string, unknown>> {
     const w = watcher();
@@ -373,8 +477,8 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     // lost the turn and it belongs in front of an operator.
     const got = feed([
       requestBegin(),
-      requestEnd("failed"),
-      abortEvent("llm request failed after 5 retries: 400 unknown parameter"),
+      requestEnd("retryable"),
+      legacyAbort("llm request failed after 5 retries: 400 unknown parameter"),
     ]);
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({
@@ -389,50 +493,85 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     });
   });
 
-  it("LLM timeout / malformed → expected (engine retries); message from the abort reason", () => {
+  it("a retried retryable → expected; an exhausted one → unexpected; messages from abort/fallback", () => {
     const got = feed([
       requestBegin(),
-      requestEnd("timeout"), // First attempt times out → the engine retries (revealed by the next request_begin: no reason text yet)
+      requestEnd("retryable"), // First attempt fails → the engine retries (revealed by the next request_begin: no reason text yet)
       requestBegin(),
-      requestEnd("malformed"),
-      abortEvent("malformed response failed after 2 retries"),
+      requestEnd("retryable"),
+      legacyAbort("llm request failed after 2 retries"),
     ]);
     expect(got).toHaveLength(2);
-    expect(got[0]).toMatchObject({ source: "llm", kind: "expected", code: "llm_timeout" });
-    expect(got[0]!.message).toContain("timed out"); // No abort arrived: falls back to the status text
+    expect(got[0]).toMatchObject({ source: "llm", kind: "expected", code: "llm_retried" });
+    // No abort arrived for the carried failure: falls back to the generic status text.
+    expect(got[0]!.message).toContain("reconnects and retries");
     expect(got[1]).toMatchObject({
       source: "llm",
-      kind: "expected",
-      code: "llm_malformed",
-      message: "malformed response failed after 2 retries",
+      kind: "unexpected",
+      code: "llm_failed",
+      message: "llm request failed after 2 retries",
     });
   });
 
-  it("request_end(auth) gets its own llm_auth code, out of the failed dedup bucket", () => {
-    // Credentials rejection needs a code of its own now that `failed` fires on every blip
-    // the ladder absorbs: dedup is (source, code, Project) over a short window, so sharing
-    // a bucket would let a real credential failure be dropped as a duplicate.
+  it("request_end(fatal) gets its own llm_fatal code, out of the retried dedup bucket", () => {
+    // A run-ending rejection needs a code of its own: dedup is (source, code, Project)
+    // over a short window, and `llm_retried` fires on every blip the ladder absorbs —
+    // sharing a bucket would let a real credential failure be dropped as a duplicate.
     const got = feed([
       requestBegin(),
-      requestEnd("auth", { errorMessage: "401 invalid x-api-key (invalid_api_key)" }),
-      abortEvent("llm request error: 401 invalid x-api-key (invalid_api_key)"),
+      requestEnd("fatal", { errorMessage: "401 invalid x-api-key (invalid_api_key)" }),
+      legacyAbort("llm request error: 401 invalid x-api-key (invalid_api_key)"),
     ]);
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({
       source: "llm",
       kind: "unexpected",
-      code: "llm_auth",
+      code: "llm_fatal",
       message: "llm request error: 401 invalid x-api-key (invalid_api_key)",
     });
   });
 
-  it("a failed the ladder carried → expected under its own code, not an operator incident", () => {
-    // The inversion this guards against: the engine retries `failed`, so the same status now
-    // covers "a gateway hiccup the user never saw" and "the run died on it". A following
-    // request_begin proves another attempt happened — that one is expected, like a timeout.
+  it("a fatal with no abort (the live protocol): close persists it with the same prose", () => {
+    // Failures no longer emit an abort event; the pending record resolves at close, and
+    // the message is composed from the request_end's own detail.
     const got = feed([
       requestBegin(),
-      requestEnd("failed", {
+      requestEnd("fatal", { errorMessage: "401 invalid x-api-key (invalid_api_key)" }),
+    ]);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({
+      source: "llm",
+      kind: "unexpected",
+      code: "llm_fatal",
+      message: "llm request error: 401 invalid x-api-key (invalid_api_key)",
+    });
+  });
+
+  it("an exhausted ladder with no abort: the terminal request_end's attempt shapes the record", () => {
+    const got = feed([
+      requestBegin(),
+      requestEnd("retryable", { errorMessage: "socket hang up", attempt: 1, retryInMs: 2000 }),
+      requestBegin(),
+      // The final failure plans no retry (no retry_in_ms) — the run ends on it.
+      requestEnd("retryable", { errorMessage: "socket hang up", attempt: 2 }),
+    ]);
+    expect(got).toHaveLength(2);
+    expect(got[0]).toMatchObject({ code: "llm_retried", kind: "expected" });
+    expect(got[1]).toMatchObject({
+      source: "llm",
+      kind: "unexpected",
+      code: "llm_failed",
+      message: "llm request failed after 1 retry: socket hang up",
+    });
+  });
+
+  it("a retryable the ladder carried → expected under its own code, not an operator incident", () => {
+    // The same status covers "a gateway hiccup the user never saw" and "the run died on
+    // it". A following request_begin proves another attempt happened — that one is
+    // expected.
+    const got = feed([
+      requestBegin(),
+      requestEnd("retryable", {
         errorMessage: "Upstream HTTP/2 stream failed (upstream_http2_stream_error)",
       }),
       requestBegin(),
@@ -442,39 +581,38 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     expect(got[0]).toMatchObject({
       source: "llm",
       kind: "expected",
-      code: "llm_failed_retried",
+      code: "llm_retried",
       // No abort ever arrives on the retry path: the staged request_end's own detail is the
       // message of record.
       message: "Upstream HTTP/2 stream failed (upstream_http2_stream_error)",
     });
   });
 
-  it("a recovered failed does not dedup away a credential failure that lands right after", () => {
-    // The two share a 2s dedup window and used to share the `llm_failed` code, so the auth
-    // record was dropped outright — the one failure that always needs a human, silenced by
-    // the one that never does.
+  it("a recovered retryable does not dedup away a fatal that lands right after", () => {
+    // The two share a 2s dedup window; separate codes keep the one failure that always
+    // needs a human from being silenced by the one that never does.
     const got = feed([
       requestBegin(),
-      requestEnd("failed", { errorMessage: "Upstream HTTP/2 stream failed" }),
+      requestEnd("retryable", { errorMessage: "Upstream HTTP/2 stream failed" }),
       requestBegin(), // The retry: resolves the failure above as recovered.
-      requestEnd("auth", { errorMessage: "401 invalid x-api-key" }),
-      abortEvent("llm request error: 401 invalid x-api-key"),
+      requestEnd("fatal", { errorMessage: "401 invalid x-api-key" }),
+      legacyAbort("llm request error: 401 invalid x-api-key"),
     ]);
     expect(got.map((r) => [r.code, r.kind])).toEqual([
-      ["llm_failed_retried", "expected"],
-      ["llm_auth", "unexpected"],
+      ["llm_retried", "expected"],
+      ["llm_fatal", "unexpected"],
     ]);
   });
 
-  it("a retried failure keeps its real detail: request_end(timeout).message lands in the record", () => {
+  it("a retried failure keeps its real detail: request_end(retryable).message lands in the record", () => {
     // The retry path: the engine reconnects (request_begin) and eventually succeeds, so no
     // abort ever arrives for the staged failure — the request_end's own failure detail
-    // (LLMOutcome.message, e.g. a quota code) is the message of record, not the generic
-    // "timed out" status text. This is what the Cost center shows for a retried quota 403.
+    // (LLMOutcome.errorMessage, e.g. a rate-limit code) is the message of record, not the
+    // generic status text. This is what the Cost center shows for a retried 429.
     const got = feed([
       requestBegin(),
-      requestEnd("timeout", {
-        errorMessage: "403 no active subscription (insufficient_user_quota)",
+      requestEnd("retryable", {
+        errorMessage: "429 rate limited (slow down)",
       }),
       requestBegin(),
       requestEnd("completed"),
@@ -483,16 +621,16 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     expect(got[0]).toMatchObject({
       source: "llm",
       kind: "expected",
-      code: "llm_timeout",
-      message: "403 no active subscription (insufficient_user_quota)",
+      code: "llm_retried",
+      message: "429 rate limited (slow down)",
     });
   });
 
-  it("an abort reason still outranks the staged request_end detail (failed exit path)", () => {
+  it("an abort reason still outranks the staged request_end detail (fatal exit path)", () => {
     const got = feed([
       requestBegin(),
-      requestEnd("failed", { errorMessage: "401 invalid x-api-key (invalid_api_key)" }),
-      abortEvent("llm request error: 401 invalid x-api-key (invalid_api_key)"),
+      requestEnd("fatal", { errorMessage: "401 invalid x-api-key (invalid_api_key)" }),
+      legacyAbort("llm request error: 401 invalid x-api-key (invalid_api_key)"),
     ]);
     expect(got).toHaveLength(1);
     // The abort's prose (with core's "llm request error" framing) wins over the raw detail.
@@ -504,11 +642,12 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     // request_end detail IS the failure's reason — prefer it over the generic status text.
     const got = feed([
       requestBegin(),
-      requestEnd("timeout", { errorMessage: "403 quota exceeded (insufficient_user_quota)" }),
-      abortEvent("aborted during reconnect backoff"),
+      // A backoff interrupt cuts a PLANNED retry short — the failure announced one.
+      requestEnd("retryable", { errorMessage: "429 rate limited (slow down)", retryInMs: 4000 }),
+      abortEvent("backoff_interrupted"),
     ]);
     expect(got).toHaveLength(1);
-    expect(got[0]!.message).toBe("403 quota exceeded (insufficient_user_quota)");
+    expect(got[0]!.message).toBe("429 rate limited (slow down)");
   });
 
   it("aborted (user clicked Stop) is not an error: not recorded; neither is completed", () => {
@@ -518,27 +657,25 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
         requestEnd("completed"),
         requestBegin(),
         requestEnd("aborted"),
-        abortEvent("aborted by user"),
+        abortEvent(),
       ]),
     ).toHaveLength(0);
   });
 
-  it("interrupt during retry backoff: timeout still recorded, interrupt text distrusted", () => {
-    const got = feed([
-      requestBegin(),
-      requestEnd("timeout"),
-      abortEvent("aborted during reconnect backoff"),
-    ]);
+  it("interrupt during retry backoff: the failure still recorded, interrupt text distrusted", () => {
+    const got = feed([requestBegin(), requestEnd("retryable"), abortEvent("backoff_interrupted")]);
     expect(got).toHaveLength(1);
-    expect(got[0]).toMatchObject({ code: "llm_timeout", kind: "expected" });
-    expect(got[0]!.message).toContain("timed out");
+    // No retry followed (the interrupt ended the run): the conservative branch records it
+    // as the unrecovered class.
+    expect(got[0]).toMatchObject({ code: "llm_failed", kind: "unexpected" });
+    expect(got[0]!.message).toContain("did not recover");
     expect(got[0]!.message).not.toContain("aborted");
   });
 
   it("failure pends for its reason; unresolved at run end → close persists (status text)", () => {
     const w = watcher();
     w.observe(requestBegin());
-    w.observe(requestEnd("failed"));
+    w.observe(requestEnd("retryable"));
     expect(rows()).toHaveLength(0); // Pending: waiting for the abort that immediately follows to supply the real reason
     w.close();
     const got = rows();
@@ -549,18 +686,20 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
   });
 
   it("parent/child LLM failures pend separately by origin; abort reasons never cross over", () => {
+    // The child fails fatal and the parent retryable-unrecovered: distinct codes, so the
+    // short-window dedup (source, code, Project) suppresses neither.
     const got = feed([
       requestBegin(), // parent session initiates
       withOrigin(requestBegin(), "session-child"),
-      withOrigin(requestEnd("timeout"), "session-child"),
-      withOrigin(abortEvent("reconnect failed after 2 retries"), "session-child"),
-      requestEnd("failed"), // the parent session's failure only wraps up now
-      abortEvent("llm request error: 500 upstream"),
+      withOrigin(requestEnd("fatal"), "session-child"),
+      withOrigin(legacyAbort("llm request error: 401 invalid api key"), "session-child"),
+      requestEnd("retryable"), // the parent session's failure only wraps up now
+      legacyAbort("llm request error: 500 upstream"),
     ]);
     expect(got).toHaveLength(2);
     expect(got[0]).toMatchObject({
-      code: "llm_timeout",
-      message: "reconnect failed after 2 retries",
+      code: "llm_fatal",
+      message: "llm request error: 401 invalid api key",
     });
     expect(got[1]).toMatchObject({
       code: "llm_failed",
@@ -584,22 +723,22 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       toolCallOutput({
         output: "grep: no match\n[exit code: 1]",
         toolCallId: "tc-1",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
       call("input_command", "tc-2"),
       toolCallOutput({
         output: "make: *** [build] Error 2\n[exit code: 2]",
         toolCallId: "tc-2",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
       call("write_file", "tc-3"),
       toolCallOutput({
         output: "EACCES\n[exit code: 1]",
         toolCallId: "tc-3",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
     ]);
-    expect(got.map((r) => r.code)).toEqual(["tool_failed:write_file"]);
+    expect(got.map((r) => r.code)).toEqual(["tool_fatal:write_file"]);
   });
 
   it("a command tool killed by a signal, or that never spawned, is still recorded", () => {
@@ -613,19 +752,16 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       toolCallOutput({
         output: "cc1plus: out of memory\n[terminated by signal SIGKILL]",
         toolCallId: "tc-1",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
       call("input_command", "tc-2"),
       toolCallOutput({
         output: "[spawn error: ENOENT: no such file or directory, posix_spawn '/bin/nope']",
         toolCallId: "tc-2",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
     ]);
-    expect(got.map((r) => r.code)).toEqual([
-      "tool_failed:exec_command",
-      "tool_failed:input_command",
-    ]);
+    expect(got.map((r) => r.code)).toEqual(["tool_fatal:exec_command", "tool_fatal:input_command"]);
   });
 
   it("a command tool's timeout and a missing session manager are recorded (neither is an exit)", () => {
@@ -638,57 +774,60 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       toolCallOutput({
         output: "still building…\n[tool timeout: exceeded 60000ms]",
         toolCallId: "tc-1",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
       call("input_command", "tc-2"),
       toolCallOutput({
         output: "[input_command unavailable: no command session manager configured]",
         toolCallId: "tc-2",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
     ]);
-    expect(got.map((r) => r.code)).toEqual([
-      "tool_failed:exec_command",
-      "tool_failed:input_command",
-    ]);
+    expect(got.map((r) => r.code)).toEqual(["tool_fatal:exec_command", "tool_fatal:input_command"]);
   });
 
-  it("an exit marker with no cached tool name is dropped, not filed under tool_failed:unknown", () => {
+  it("an exit marker with no cached tool name is dropped, not filed under tool_fatal:unknown", () => {
     // Only the command tools ever write that marker, so a cache miss (the tool_call evicted, or
     // never seen) is still that noise — recording it nameless would defeat the exclusion.
     const got = feed([
-      toolCallOutput({ output: "[exit code: 1]", toolCallId: "tc-1", stopReason: "failed" }),
-      toolCallOutput({ output: "boom", toolCallId: "tc-2", stopReason: "failed" }),
+      toolCallOutput({ output: "[exit code: 1]", toolCallId: "tc-1", stopReason: "fatal" }),
+      toolCallOutput({ output: "boom", toolCallId: "tc-2", stopReason: "fatal" }),
     ]);
-    expect(got.map((r) => [r.code, r.message])).toEqual([["tool_failed:unknown", "boom"]]);
+    expect(got.map((r) => [r.code, r.message])).toEqual([["tool_fatal:unknown", "boom"]]);
   });
 
-  it("tool failed / timeout → environment + expected, code carries the tool name", () => {
+  it("a tool fatal → environment + expected, code carries the tool name; legacy failed/timeout spellings still record", () => {
+    const legacyOutput = (args: { output: string; toolCallId: string; stopReason: string }) =>
+      toolCallOutput(args as Parameters<typeof toolCallOutput>[0]);
     const got = feed([
       call("write_file", "tc-1"),
       toolCallOutput({
         output: "EACCES: permission denied\n[tool error] write failed",
         toolCallId: "tc-1",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
+      // Traces written before the stop-reason unification spell tool failures failed/timeout.
       call("read_file", "tc-2"),
-      toolCallOutput({
+      legacyOutput({
         output: "[tool timeout: exceeded 30000ms]",
         toolCallId: "tc-2",
         stopReason: "timeout",
       }),
+      call("edit_file", "tc-3"),
+      legacyOutput({ output: "[tool error] boom", toolCallId: "tc-3", stopReason: "failed" }),
     ]);
-    expect(got).toHaveLength(2);
+    expect(got).toHaveLength(3);
     expect(got[0]).toMatchObject({
       source: "environment",
       kind: "expected", // error fed back to the model; the Agent adjusts on its own — no human needed
-      code: "tool_failed:write_file",
+      code: "tool_fatal:write_file",
       project_id: "p1",
       agent_id: "a1",
       session_id: "s1",
     });
     expect(got[0]!.message).toContain("[tool error] write failed"); // the actual error text
     expect(got[1]).toMatchObject({ code: "tool_timeout:read_file", kind: "expected" });
+    expect(got[2]).toMatchObject({ code: "tool_failed:edit_file", kind: "expected" });
   });
 
   it("tool aborted (denial / user interrupt) and completed are not recorded", () => {
@@ -711,11 +850,11 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       call("write_file", "tc-1"),
       call("read_file", "tc-2"),
       call("write_file", "tc-3"),
-      toolCallOutput({ output: "boom-2", toolCallId: "tc-2", stopReason: "failed" }),
+      toolCallOutput({ output: "boom-2", toolCallId: "tc-2", stopReason: "fatal" }),
       toolCallOutput({ output: "ok", toolCallId: "tc-3", stopReason: "completed" }),
-      toolCallOutput({ output: "boom-1", toolCallId: "tc-1", stopReason: "failed" }),
+      toolCallOutput({ output: "boom-1", toolCallId: "tc-1", stopReason: "fatal" }),
     ]);
-    expect(got.map((r) => r.code)).toEqual(["tool_failed:read_file", "tool_failed:write_file"]);
+    expect(got.map((r) => r.code)).toEqual(["tool_fatal:read_file", "tool_fatal:write_file"]);
     expect(got.map((r) => r.message)).toEqual(["boom-2", "boom-1"]);
   });
 
@@ -724,18 +863,18 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       call("read_file", "tc-1"), // parent session
       withOrigin(call("write_file", "tc-1"), "session-child"), // sub-session happens to share the same id
       withOrigin(
-        toolCallOutput({ output: "child boom", toolCallId: "tc-1", stopReason: "failed" }),
+        toolCallOutput({ output: "child boom", toolCallId: "tc-1", stopReason: "fatal" }),
         "session-child",
       ),
-      toolCallOutput({ output: "parent boom", toolCallId: "tc-1", stopReason: "failed" }),
+      toolCallOutput({ output: "parent boom", toolCallId: "tc-1", stopReason: "fatal" }),
     ]);
     expect(got).toHaveLength(2);
     expect(got[0]).toMatchObject({
-      code: "tool_failed:write_file", // the sub-session's tool name, not overwritten by the parent's tc-1
+      code: "tool_fatal:write_file", // the sub-session's tool name, not overwritten by the parent's tc-1
       message: "child boom",
       session_id: "s1", // this test didn't feed the sub-session's session_meta → attribution falls back to the parent ctx (see the "attribution" test cases below)
     });
-    expect(got[1]).toMatchObject({ code: "tool_failed:read_file", message: "parent boom" });
+    expect(got[1]).toMatchObject({ code: "tool_fatal:read_file", message: "parent boom" });
   });
 
   it("overlong tool output: message takes the tail (the reason is at the end)", () => {
@@ -744,7 +883,7 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       toolCallOutput({
         output: `${"x".repeat(2000)}\n[tool error] boom`,
         toolCallId: "tc-1",
-        stopReason: "failed",
+        stopReason: "fatal",
       }),
     ]);
     const message = got[0]!.message as string;
@@ -758,7 +897,7 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       feed([
         assistantText("normal output"),
         call("write_file", "tc-1"),
-        partialToolCallOutput({ eventType: "stop", toolCallId: "tc-1", stopReason: "failed" }),
+        partialToolCallOutput({ eventType: "stop", toolCallId: "tc-1", stopReason: "fatal" }),
       ]),
     ).toHaveLength(0);
   });
@@ -769,8 +908,8 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     const got = feed([
       childMeta("session-child", "/data/agents/agent-child/agent_state"),
       withOrigin(requestBegin(), "session-child"),
-      withOrigin(requestEnd("failed"), "session-child"),
-      withOrigin(abortEvent("llm request error: 401 invalid api key"), "session-child"),
+      withOrigin(requestEnd("retryable"), "session-child"),
+      withOrigin(legacyAbort("llm request error: 401 invalid api key"), "session-child"),
     ]);
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({
@@ -788,14 +927,14 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       childMeta("session-child", "/data/agents/agent-child/agent_state"),
       withOrigin(call("write_file", "tc-1"), "session-child"),
       withOrigin(
-        toolCallOutput({ output: "child boom", toolCallId: "tc-1", stopReason: "failed" }),
+        toolCallOutput({ output: "child boom", toolCallId: "tc-1", stopReason: "fatal" }),
         "session-child",
       ),
     ]);
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({
       source: "environment",
-      code: "tool_failed:write_file",
+      code: "tool_fatal:write_file",
       message: "child boom",
       agent_id: "agent-child",
       session_id: "session-child",
@@ -808,31 +947,31 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
       requestBegin(), // parent session initiates
       childMeta("session-child", "/data/agents/agent-child/agent_state"),
       withOrigin(requestBegin(), "session-child"),
-      withOrigin(requestEnd("timeout"), "session-child"),
-      withOrigin(abortEvent("reconnect failed after 2 retries"), "session-child"),
+      withOrigin(requestEnd("fatal"), "session-child"),
+      withOrigin(legacyAbort("llm request error: 401 dead key"), "session-child"),
       withOrigin(call("write_file", "tc-9"), "session-child"),
       withOrigin(
-        toolCallOutput({ output: "child tool boom", toolCallId: "tc-9", stopReason: "failed" }),
+        toolCallOutput({ output: "child tool boom", toolCallId: "tc-9", stopReason: "fatal" }),
         "session-child",
       ),
       call("read_file", "tc-9"), // parent session happens to share the same id
-      toolCallOutput({ output: "parent tool boom", toolCallId: "tc-9", stopReason: "failed" }),
-      requestEnd("failed"), // the parent session's LLM failure only wraps up now
-      abortEvent("llm request error: 500 upstream"),
+      toolCallOutput({ output: "parent tool boom", toolCallId: "tc-9", stopReason: "fatal" }),
+      requestEnd("retryable"), // the parent session's LLM failure only wraps up now
+      legacyAbort("llm request error: 500 upstream"),
     ]);
     // The sub-session's LLM / tool failures attribute to it, the parent's to the parent — the four entries never mix (each has a distinct code, so short-window dedup doesn't suppress any of them).
     expect(got.map((r) => [r.code, r.agent_id, r.session_id])).toEqual([
-      ["llm_timeout", "agent-child", "session-child"],
-      ["tool_failed:write_file", "agent-child", "session-child"],
-      ["tool_failed:read_file", "a1", "s1"],
+      ["llm_fatal", "agent-child", "session-child"],
+      ["tool_fatal:write_file", "agent-child", "session-child"],
+      ["tool_fatal:read_file", "a1", "s1"],
       ["llm_failed", "a1", "s1"],
     ]);
   });
 
   it("failure before session_meta arrives: falls back to the parent ctx, no crash", () => {
     const got = feed([
-      withOrigin(requestEnd("failed"), "session-child"), // the sub-session's meta hasn't arrived yet
-      withOrigin(abortEvent("llm request error: 500"), "session-child"),
+      withOrigin(requestEnd("retryable"), "session-child"), // the sub-session's meta hasn't arrived yet
+      withOrigin(legacyAbort("llm request error: 500"), "session-child"),
     ]);
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({ code: "llm_failed", agent_id: "a1", session_id: "s1" });
@@ -841,8 +980,8 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
   it("malformed agent_state path (empty): not registered, falls back to the parent ctx", () => {
     const got = feed([
       childMeta("session-child", ""), // path.basename(path.dirname("")) === "." → caught by the defensive check
-      withOrigin(requestEnd("failed"), "session-child"),
-      withOrigin(abortEvent("llm request error: 500"), "session-child"),
+      withOrigin(requestEnd("retryable"), "session-child"),
+      withOrigin(legacyAbort("llm request error: 500"), "session-child"),
     ]);
     expect(got).toHaveLength(1);
     expect(got[0]).toMatchObject({ code: "llm_failed", agent_id: "a1", session_id: "s1" });
@@ -850,15 +989,15 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
 
   // —— Compaction ——
 
-  it("a failed compaction records one error row; the message carries attempts and the error", () => {
+  it("an abandoned compaction records one error row; the message carries attempts and the error", () => {
     // Issue #170: a compaction is an ordinary LLM request whose failures core retries under
-    // the standard budget — a failed end means the retries ran out, and the cost center's
-    // row shows how many attempts were spent and what the last failure was.
+    // the standard budget — a retryable end means the retries ran out, and the cost
+    // center's row shows how many attempts were spent and what the last failure was.
     const got = feed([
       compactionEnd({
         reason: "context",
         mode: "summarize",
-        status: "failed",
+        status: "retryable",
         attempt: 5,
         errorMessage: "the response contained no usable summary",
       }),
@@ -876,15 +1015,21 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     });
   });
 
-  it("compaction completed / aborted are not errors; an old-core failed still records", () => {
+  it("compaction completed / aborted are not errors; fatal and an old-core failed still record", () => {
+    const legacyEnd = (status: string) =>
+      compactionEnd({ reason: "turns", mode: "summarize", status: status as StopReason });
     const got = feed([
       compactionEnd({ reason: "context", mode: "summarize", status: "completed", attempt: 1 }),
       compactionEnd({ reason: "manual", mode: "summarize", status: "aborted", attempt: 2 }),
-      // An old core's compaction_end has no attempt/error fields at all.
-      compactionEnd({ reason: "turns", mode: "summarize", status: "failed" }),
+      compactionEnd({ reason: "context", mode: "summarize", status: "fatal", attempt: 1 }),
     ]);
     expect(got).toHaveLength(1);
-    expect(got[0]).toMatchObject({
+    expect(got[0]).toMatchObject({ code: "compaction_failed" });
+    // An old core's compaction_end (retired `failed` spelling, no attempt/error fields)
+    // still records — its own feed, since the short-window dedup shares the code above.
+    const legacy = feed([legacyEnd("failed")]);
+    expect(legacy).toHaveLength(2); // rows are cumulative: the fatal row above plus this one
+    expect(legacy[1]).toMatchObject({
       code: "compaction_failed",
       message: "summarize compaction failed; trigger turns, original context kept.",
     });
@@ -894,7 +1039,7 @@ describe("stream-error-watcher (LLM / Environment errors)", () => {
     const got = feed([
       childMeta("session-child", "/data/agents/agent-child/agent_state"),
       withOrigin(
-        compactionEnd({ reason: "context", mode: "summarize", status: "failed", attempt: 6 }),
+        compactionEnd({ reason: "context", mode: "summarize", status: "retryable", attempt: 6 }),
         "session-child",
       ),
     ]);
@@ -1075,6 +1220,193 @@ describe("HTTP onError persistence (integration)", () => {
     expect((await api.get(`/api/projects/${projectId}/usage/errors?from=2026-13-01`)).status).toBe(
       400,
     );
+    // A `kind` outside the two categories is a bad request, not a silently empty page: the
+    // cost-center badge reads `total` as "is anything waiting", and a typo answering 0 would
+    // read as "nothing is".
+    expect((await api.get(`/api/projects/${projectId}/usage/errors?kind=oops`)).status).toBe(400);
+  });
+
+  it("the paged error route narrows to one category on request, counting only that one", async () => {
+    // What the cost-center badge asks: one row of `unexpected`, for the count and the newest
+    // timestamp its dismissal is stamped against. Seeded directly, so the interleaving is exact.
+    const repo = new ErrorsRepo(t.deps.db);
+    const seed = (kind: string, code: string, ts: string) =>
+      repo.insert({
+        ts,
+        date: ts.slice(0, 10),
+        projectId,
+        agentId: "a1",
+        sessionId: "s1",
+        source: "http",
+        kind,
+        code,
+        status: kind === "unexpected" ? 500 : 404,
+        message: code,
+      });
+    seed("expected", "expected_0", "2026-07-27T00:00:00.000Z");
+    seed("unexpected", "unexpected_0", "2026-07-27T01:00:00.000Z");
+    seed("expected", "expected_1", "2026-07-27T02:00:00.000Z");
+    seed("unexpected", "unexpected_1", "2026-07-27T03:00:00.000Z");
+
+    const probe = (await (
+      await api.get(`/api/projects/${projectId}/usage/errors?offset=0&limit=1&kind=unexpected`)
+    ).json()) as UsageErrorsPage;
+    expect(probe.total).toBe(2); // only the unexpected ones are counted
+    expect(probe.items.map((e) => e.code)).toEqual(["unexpected_1"]); // newest first, one row
+
+    const expectedOnly = (await (
+      await api.get(`/api/projects/${projectId}/usage/errors?offset=0&limit=20&kind=expected`)
+    ).json()) as UsageErrorsPage;
+    expect(expectedOnly.items.map((e) => e.code)).toEqual(["expected_1", "expected_0"]);
+
+    // No `kind` still counts both, so the panel the badge leads to is unchanged.
+    const all = (await (
+      await api.get(`/api/projects/${projectId}/usage/errors?offset=0&limit=20`)
+    ).json()) as UsageErrorsPage;
+    expect(all.total).toBe(4);
+  });
+
+  /** Seeds one row straight into the table, so a batch's dates and Agents are exact. */
+  const seedRow = (o: Partial<ErrorRecordInsert> & { date: string; code: string }) =>
+    new ErrorsRepo(t.deps.db).insert({
+      ts: `${o.date}T00:00:00.000Z`,
+      projectId,
+      agentId: null,
+      sessionId: null,
+      source: "http",
+      kind: "expected",
+      status: 404,
+      message: o.code,
+      ...o,
+    });
+
+  it("clearing errors takes the filter on screen and nothing outside it", async () => {
+    seedRow({ date: "2026-07-05", code: "before_range" });
+    seedRow({ date: "2026-07-06", code: "in_range_a1", agentId: "a1" });
+    seedRow({ date: "2026-07-06", code: "in_range_a2", agentId: "a2" });
+    seedRow({ date: "2026-07-08", code: "after_range" });
+
+    // Narrowed to one Agent inside the range: exactly the rows that filter reads.
+    const narrow = await api.delete(
+      `/api/projects/${projectId}/usage/errors?from=2026-07-06&to=2026-07-06&agentId=a1`,
+    );
+    expect(narrow.status).toBe(200);
+    expect(await narrow.json()).toEqual({ deleted: 1 });
+    expect(errorRows().map((r) => r.code)).toEqual(["before_range", "in_range_a2", "after_range"]);
+
+    // The range on its own still spares the dates the reader was not looking at.
+    const ranged = await api.delete(
+      `/api/projects/${projectId}/usage/errors?from=2026-07-06&to=2026-07-07`,
+    );
+    expect(await ranged.json()).toEqual({ deleted: 1 });
+    expect(errorRows().map((r) => r.code)).toEqual(["before_range", "after_range"]);
+
+    // A missing bound is refused rather than read as unbounded: an open side is the Project's
+    // whole history, which is wider than any filter a panel could have shown.
+    for (const query of ["", "?from=2026-07-06", "?to=2026-07-06"]) {
+      const refused = await api.delete(`/api/projects/${projectId}/usage/errors${query}`);
+      expect(refused.status).toBe(400);
+    }
+    // Those refusals are themselves recorded by onError, so the seeded rows are what is
+    // checked: nothing outside the two deletes above went.
+    expect(
+      errorRows()
+        .map((r) => r.code)
+        .filter((code) => code !== "bad_request"),
+    ).toEqual(["before_range", "after_range"]);
+  });
+
+  it("a trailing-window clear deletes exactly the rows the window listed", async () => {
+    const day = "2026-07-06";
+    seedRow({ date: day, code: "before_window", ts: `${day}T09:59:59.999Z` });
+    seedRow({ date: day, code: "at_from", ts: `${day}T10:00:00.000Z` });
+    seedRow({ date: day, code: "at_to", ts: `${day}T11:00:00.000Z` });
+    seedRow({ date: day, code: "after_window", ts: `${day}T11:00:00.001Z` });
+    const window = `from=${day}&to=${day}&fromTs=${day}T10:00:00.000Z&toTs=${day}T11:00:00.000Z`;
+
+    // What the panel lists for the window …
+    const listed = (await (
+      await api.get(`/api/projects/${projectId}/usage/errors?offset=0&limit=20&${window}`)
+    ).json()) as UsageErrorsPage;
+    expect(listed.items.map((e) => e.code)).toEqual(["at_to", "at_from"]);
+    expect(listed.total).toBe(2);
+
+    // … is what the clear of the same window takes: the same day's rows a millisecond
+    // outside it stay.
+    const cleared = await api.delete(`/api/projects/${projectId}/usage/errors?${window}`);
+    expect(await cleared.json()).toEqual({ deleted: 2 });
+    expect(errorRows().map((r) => r.code)).toEqual(["before_window", "after_window"]);
+
+    // Half a window is refused, as the dashboard refuses it.
+    const half = await api.delete(
+      `/api/projects/${projectId}/usage/errors?fromTs=${day}T10:00:00.000Z`,
+    );
+    expect(half.status).toBe(400);
+  });
+
+  it("a member cannot clear the log, so it is no route to the unattributed rows", async () => {
+    seedRow({ date: "2026-07-06", code: "project_row" });
+    seedRow({ date: "2026-07-06", code: "unattributed_row", projectId: null, source: "process" });
+
+    // The refusals below are recorded by app.onError like any other, so the seeded rows are
+    // read back by code rather than by counting the table.
+    const seeded = () =>
+      errorRows()
+        .map((r) => r.code as string)
+        .filter((c) => c === "project_row" || c === "unattributed_row");
+
+    const member = await provisionUser(t.app, "member_user");
+    expect(member.user.isAdmin).toBe(false);
+    const added = await api.post(`/api/projects/${projectId}/members`, { userId: "member_user" });
+    expect(added.status).toBe(201);
+    const memberApi = apiClient(t.app, member.cookie);
+
+    // Reading the panel is a member's right; emptying it is the owner's, like deleting an Agent.
+    expect((await memberApi.get(`/api/projects/${projectId}/usage/errors?offset=0`)).status).toBe(
+      200,
+    );
+    const refused = await memberApi.delete(`/api/projects/${projectId}/usage/errors`);
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "owner_required",
+    );
+    expect(seeded()).toEqual(["project_row", "unattributed_row"]);
+
+    // A non-member is not told the Project exists, let alone allowed to empty it.
+    const outsider = await provisionUser(t.app, "outsider_user");
+    const outsiderApi = apiClient(t.app, outsider.cookie);
+    expect((await outsiderApi.delete(`/api/projects/${projectId}/usage/errors`)).status).toBe(404);
+    expect(seeded()).toEqual(["project_row", "unattributed_row"]);
+  });
+
+  it("an admin's clear takes the unattributed rows an admin's read showed", async () => {
+    // They show in every Project's admin view and in no member's, so the clear follows the
+    // read: the one person who can see them anywhere empties them from the panel that showed
+    // them, while a member's clear (whose read never lists them) never reaches them.
+    const adminApi = apiClient(t.app, (await loginAdmin(t.app)).cookie);
+    new ErrorsRepo(t.deps.db).insert({
+      ts: "2026-07-06T00:00:00.000Z",
+      date: "2026-07-06",
+      projectId: null,
+      agentId: null,
+      sessionId: null,
+      source: "process",
+      kind: "unexpected",
+      code: "uncaught_exception",
+      status: null,
+      message: "crash",
+    });
+    // The admin can see it from their own Project, which is exactly the view being cleared.
+    const before = (await (
+      await adminApi.get(`/api/projects/default_project/usage/errors?offset=0&limit=20`)
+    ).json()) as UsageErrorsPage;
+    expect(before.items.map((e) => e.code)).toEqual(["uncaught_exception"]);
+
+    const cleared = await adminApi.delete(
+      `/api/projects/default_project/usage/errors?from=2026-07-06&to=2026-07-06`,
+    );
+    expect(await cleared.json()).toEqual({ deleted: 1 });
+    expect(errorRows().filter((r) => r.project_id === null)).toHaveLength(0);
   });
 
   it("Project deletion cascade-cleans that Project's error records", async () => {

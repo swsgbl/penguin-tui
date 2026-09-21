@@ -4,11 +4,17 @@ The same TUI work is offered to [Prism-Shadow/penguin-harness](https://github.co
 as a patch. This branch (`open-source`) exists for the standalone derivative; the
 upstream contribution uses the clean `feat/tui` branch plus these artifacts:
 
-- `penguin-tui-feature.patch` — `git diff 206612c..feat/tui` (3223 lines, 17 files);
-  verified with `git apply --check` against a pristine baseline checkout.
+- `penguin-tui-feature.patch` — the TUI overlay against upstream **v0.2.11**
+  (3723 lines, 15 files: 11 `src/tui/` modules, `commands/tui.ts`, `test/tui.test.ts`,
+  plus the `index.ts` / `render.ts` / `i18n.ts` integration hunks); verified with
+  `git apply --check` against a pristine v0.2.11 tarball tree.
 - `penguin-tui-pr-description.md` — the PR description: what, why this shape (zero new
   dependencies; renderer inheritance; chat-identical semantics), files, verification
   evidence, reviewer notes.
+
+Since upstream v0.2.8 the CLI itself talks to the local server (`ServerClient` + SSE +
+`watchTask`), which the TUI rides — the patch adds no transport code of its own, which
+keeps the "no protocol duplication" claim even stronger.
 
 ## Design points upstream reviewers care about
 

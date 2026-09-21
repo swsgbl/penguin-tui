@@ -10,7 +10,7 @@
  *
  * The list is purely for "finding a model": grouped by vendor (group header = logo + vendor
  * name + count, collapsible), with one card per model within a group — the card shows only
- * the display name + upstream id + status badges (default / vision / proxy-read), while
+ * the display name + status badges (default / vision / proxy-read), while
  * context, pricing, and key status are folded into a single line of small text. Clicking a
  * card opens the config dialog (credentials, context, pricing, vision toggle, plus set as
  * default / set as vision model / delete); the "add model" entry point lives in each group
@@ -29,7 +29,8 @@
  * Saving does a PUT full-table replace (models not present are deleted; an empty apiKey
  * means keep the existing value); only the owner can edit.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DragEvent as ReactDragEvent, ReactNode } from "react";
 import type {
   CredentialInfo,
   ModelProtocolDetectRequest,
@@ -58,7 +59,6 @@ import { Segmented } from "../../components/ui/segmented";
 import { Select } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
 import { toastError, toastInfo, toastSuccess } from "../../components/ui/toast";
-import { Badge } from "../../components/ui/badge";
 import { Chevron } from "../../components/ui/chevron";
 import { GlyphIcon } from "../../components/ui/glyph-icon";
 import { ProviderLogo } from "../../components/ui/provider-logo";
@@ -71,17 +71,25 @@ import {
   catalogEntryFor,
   fastModeProtocol,
   modelHomepageUrl,
+  providerClientType,
   providerInfo,
   resolveModelEnv,
 } from "@prismshadow/penguin-core/model-catalog";
 import type { FastModeProtocol, ModelProviderInfo } from "@prismshadow/penguin-core/model-catalog";
 import {
+  allGroupKeys,
+  discountedPrice,
   groupModelRows,
   hasConfiguredKey,
   isFreeModel,
   sameModelRef,
   userProviderInfo,
 } from "./model-grouping";
+import {
+  commitModelGroupOrder,
+  loadModelGroupOrder,
+  saveModelGroupOrder,
+} from "./model-group-order";
 import { protocolPathForModel } from "./protocol-path";
 import { ProtocolSuffixMenu } from "./protocol-suffix";
 import {
@@ -104,6 +112,12 @@ import {
 } from "./model-group-expansion";
 import { clearDraftModelRef } from "../chat/draft-cache";
 import { syncRowsWithCatalog } from "./catalog-sync";
+import { useUpdateBadges } from "../../lib/use-update-badges";
+import { dismissTodo } from "../../lib/todo-dismissals";
+import { noticeCounts } from "../../lib/bulk-update";
+import { refreshProjectTodos } from "../../lib/use-project-todos";
+import { UpdateDot } from "../../components/ui/update-dot";
+import { TodoNotice } from "../../components/ui/todo-notice";
 import { buildImportedRows } from "./group-import";
 import { tpsTone, ttftTone } from "./speed-test";
 import type { SpeedResult, SpeedTone } from "./speed-test";
@@ -159,6 +173,8 @@ const KEY_ICON =
   "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4";
 const EXTERNAL_LINK_ICON =
   "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3";
+/** Arrow entering a door: authorize with the provider and come back with a key. */
+const SIGN_IN_ICON = "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3";
 
 /** Speed-test glyphs (24x24 line paths): gauge for the group action, clock = TTFT, zap = TPS. */
 const GAUGE_ICON = "M12 14l3.5-3.5M20.49 17A10 10 0 1 0 3.5 17";
@@ -172,11 +188,25 @@ const TONE_CLASS: Record<SpeedTone, string> = {
   red: toneInk.danger,
 };
 
-/** In-page key for one model's speed result. */
-const speedKey = (provider: string, modelId: string) => `${provider}\u0000${modelId}`;
+/**
+ * In-page Map key for a paired reference — the same NUL-separated shape the server uses, and
+ * never persisted. Keys every per-model side table the page holds: speed results, spend totals.
+ */
+const refMapKey = (provider: string, modelId: string) => `${provider}\u0000${modelId}`;
 
-/** Default context window (tokens) for custom models when left unset. */
-const CUSTOM_CONTEXT_DEFAULT = 128000;
+/**
+ * Context window (tokens) recorded for a custom or user-group model whose field is left blank.
+ *
+ * A million, not the 128000 the rest of the app assumes for an *unknown* window. The two answer
+ * different questions: the assumption exists so a model with nothing on file still gets a
+ * conservative compaction threshold, while this is a value the dialog is about to WRITE, on an
+ * entry the user is adding by hand — and models being added by hand today are large-window ones.
+ * Guessing low there costs real capacity (the ring reads full, compaction fires early) for a
+ * model that can hold far more; guessing high costs a number the user narrows once, when the
+ * endpoint turns out to serve less. Preset entries left blank still mean "unknown" and stay
+ * blank.
+ */
+const CUSTOM_CONTEXT_DEFAULT = 1000000;
 
 /** Numeric input filter: context window keeps digits only. */
 export function digitsOnly(v: string): string {
@@ -191,12 +221,19 @@ export function decimalOnly(v: string): string {
 }
 
 /**
- * Moving an existing model to Custom keeps a generic protocol client type (protocol
- * detection / the in-field picker manage those) and otherwise switches to the generic
- * OpenAI Chat Completions client — an unroutable or vendor-pinned type must not leak
- * into a custom group.
+ * The client type an entry carries after it is moved into `provider`.
+ *
+ * A group that pins a protocol takes it unconditionally — that is what the pin means, and
+ * the entry the user dragged in has to speak what the rest of the group speaks. Moving to
+ * Custom keeps a generic protocol client type (protocol detection / the in-field picker
+ * manage those) and otherwise switches to the generic OpenAI Chat Completions client — an
+ * unroutable or vendor-pinned type must not leak into a custom group. Every other group
+ * keeps the current value: a first-party group auto-routes by id, and a gateway's rows
+ * carry the pin their preset already gave them.
  */
 export function clientTypeAfterProviderChange(provider: string, current: string): string {
+  const pinned = providerClientType(provider);
+  if (pinned !== undefined) return pinned;
   if (provider !== "custom") return current;
   return current.trim() !== "" && isGenericProtocolClientType(current) ? current : "openai-chat";
 }
@@ -354,6 +391,72 @@ export function keyStatusText(row: RowState): string {
   return row.envKeyMasked ?? S.models.keyConfigured;
 }
 
+/**
+ * A counter that advances on every clock hour, for prices that change with the time of day.
+ *
+ * DeepSeek's off-peak rate starts and ends on the hour, and every window a catalog schedule can
+ * express is hour-aligned, so waking once an hour is enough to keep a card honest — a page left
+ * open at 08:59 would otherwise still be promising half price at 09:05. It re-aims at the next
+ * hour each time rather than running on a fixed interval, so it neither drifts nor fires 60
+ * times to catch one transition.
+ */
+function useHourTick(): number {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = (): void => {
+      const now = new Date();
+      const next = new Date(now);
+      next.setMinutes(0, 0, 0);
+      next.setHours(next.getHours() + 1);
+      timer = setTimeout(() => {
+        setTick((n) => n + 1);
+        schedule();
+      }, next.getTime() - now.getTime());
+    };
+    schedule();
+    return () => clearTimeout(timer);
+  }, []);
+  return tick;
+}
+
+/**
+ * What to call a model in prose — its display name, or its upstream id when it has none.
+ *
+ * The blank test is `trim()`, not `!== undefined`: the display name is optional and the dialog
+ * clears it to an empty string, so `displayName ?? modelId` would quote an empty name back at
+ * the user — which is how a save confirmation came to read 「」.
+ */
+export function modelLabelOf(displayName: string | undefined, modelId: string): string {
+  return displayName?.trim() || modelId;
+}
+
+/**
+ * What to store for one price bucket on submit: the value as typed, or — when the field still
+ * holds exactly what was loaded into it — the stored number byte for byte.
+ *
+ * Loading rounds the stored USD to four decimals so it is typeable (`usdToInput`), so
+ * re-encoding an untouched field would commit that rounding as the new price: a silent edit of
+ * a number nobody changed. Small, but not nothing — a catalog row billed at CNY 0.05 per
+ * million lands on $0.0071 instead of $0.00714285…, enough to move a promoted row off the
+ * figure its seller bills and drop the discount mark that says so. Editing the field is what
+ * makes the typed value authoritative.
+ */
+export function priceToSubmit(
+  formValue: string,
+  storedUsd: string | undefined,
+  currency: Currency,
+): string {
+  if (
+    storedUsd !== undefined &&
+    storedUsd !== "" &&
+    formValue.trim() === usdToInput(storedUsd, currency)
+  ) {
+    return storedUsd;
+  }
+  return inputToUsd(formValue, currency);
+}
+
 /** DTO -> row edit state (exported for unit tests): provider and modelId are both entry fields, never decomposed. */
 export function toRow(m: ModelsResponse["models"][number]): RowState {
   const row: RowState = {
@@ -495,11 +598,40 @@ export function rowToEntry(row: RowState): ModelUpdateEntry {
   return entry;
 }
 
+/**
+ * Private drag payload type of a provider-group reorder. Deliberately NOT the sidebar's
+ * group MIME: the sidebar renders alongside this page, so one shared type would let a
+ * group dragged out of the conversation list paint a drop line here (and vice versa) —
+ * two unrelated orders that happen to be dragged the same way.
+ */
+const MODEL_GROUP_DRAG_MIME = "application/x-penguin-model-group";
+
+/**
+ * Is the drag in flight one of our group reorders? `types` is readable during dragover
+ * (unlike getData), so the payload authorizes the drop rather than React state alone:
+ * without it, a `dragGroup` left behind by a header that unmounted mid-drag would make the
+ * page swallow an unrelated drag, paint a phantom line, and commit on release.
+ */
+const isModelGroupDrag = (e: ReactDragEvent): boolean =>
+  e.dataTransfer.types.includes(MODEL_GROUP_DRAG_MIME);
+
+/** Dragging a group needs a pointer that can drag — HTML5 drag-and-drop never fires from touch (the sidebar's query). */
+const DRAG_POINTER_QUERY = "(hover: hover) and (pointer: fine)";
+
 export function ModelsPage() {
   useDocumentTitle(S.models.title);
   const { currentProject } = useProject();
   const projectId = currentProject?.projectId ?? null;
   const isOwner = currentProject?.role === "owner";
+  /** The Models trail's raised badge, or undefined — the header's two marks appear with it. */
+  const todo = useUpdateBadges().todos.models;
+  /** What the trail says, read at render time: `S` is a live binding swapped on locale change. */
+  const syncNote = todo ? S.todo.presetUpdates(todo.count) : "";
+  /** The notice's two counts, both off the delta the sync action itself computes. */
+  const syncCounts = todo ? noticeCounts(todo) : null;
+  /** The notice's sync confirmation is open (it lists the refs the delta named). */
+  const [syncConfirmOpen, setSyncConfirmOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const userId = useAuth().user?.userId ?? null;
   /** Per-model speed results (in-memory, reset on every project switch; "pending" while that model's turn is running). */
   const [speedResults, setSpeedResults] = useState<Map<string, SpeedResult | "pending">>(new Map());
@@ -510,7 +642,7 @@ export function ModelsPage() {
 
   const [rows, setRows] = useState<RowState[] | null>(null);
   const [defaultModel, setDefaultModel] = useState<ModelRefDto | undefined>(undefined);
-  // Vision model used for describe_image proxy-reads (describes images for session models with vision=false).
+  // Vision model used for read_file's proxy reads (describes images for session models with vision=false).
   const [visionModel, setVisionModel] = useState<ModelRefDto | undefined>(undefined);
   /** Edit target: paired reference of an existing row. */
   const [editing, setEditing] = useState<ModelRefDto | null>(null);
@@ -529,8 +661,37 @@ export function ModelsPage() {
   useEffect(() => {
     setExpanded(loadExpandedProviders(projectId));
   }, [projectId]);
+  /**
+   * This Project's manual group order (empty = the catalog's own sequence). Hydrated and
+   * re-hydrated exactly like the expansion set above, and written back on every drop.
+   */
+  const [groupOrder, setGroupOrder] = useState<readonly string[]>(() =>
+    loadModelGroupOrder(projectId),
+  );
+  useEffect(() => {
+    setGroupOrder(loadModelGroupOrder(projectId));
+  }, [projectId]);
+  /**
+   * Whether the reorder gesture is offered at all. A stored order still APPLIES without
+   * it: the arrangement is per Project and implicit, so there is nothing to degrade —
+   * a phone renders what its owner arranged at a desk.
+   */
+  const [canDrag, setCanDrag] = useState(() => window.matchMedia(DRAG_POINTER_QUERY).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(DRAG_POINTER_QUERY);
+    const onChange = (e: MediaQueryListEvent) => setCanDrag(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  /** Group header being dragged (its provider id) and the live drop hint (target group + which edge). */
+  const [dragGroup, setDragGroup] = useState<string | null>(null);
+  const [groupDropHint, setGroupDropHint] = useState<{ key: string; after: boolean } | null>(null);
   /** Vendor group (provider id) currently having its API key configured in bulk. */
   const [groupKeyFor, setGroupKeyFor] = useState<string | null>(null);
+  /** Vendor group (provider id) whose authorization dialog is open (groups that publish a key-minting flow only). */
+  const [oauthFor, setOauthFor] = useState<string | null>(null);
+  /** Whether the open authorization actually wrote a key — see the dialog's `onClose`. */
+  const keyLanded = useRef(false);
   /** User-defined group (provider id) whose delete confirmation is open (built-in groups never offer this). */
   const [deleteGroupFor, setDeleteGroupFor] = useState<string | null>(null);
   /** "Add group" popup (user-defined group): create-only hands off to that group's add-model dialog, import mode fills the group from its endpoint (see AddGroupDialog). */
@@ -540,6 +701,15 @@ export function ModelsPage() {
   const [busy, setBusy] = useState(false);
   // Currency follows the user setting (toggled in sidebar settings).
   const { currency } = useTheme();
+
+  /**
+   * Lifetime Token total per model, keyed by the paired reference. Fetched on its own rather
+   * than folded into the model list: it is telemetry hanging off a configuration page, and a
+   * stats failure must cost the figure, not the page — so the failure path just leaves the map
+   * empty and every card renders without its number.
+   */
+  const [usedTokens, setUsedTokens] = useState<Map<string, number>>(new Map());
+  const hourTick = useHourTick();
 
   const load = useCallback(async () => {
     if (!projectId) return;
@@ -556,6 +726,16 @@ export function ModelsPage() {
       setVisionModel(res.visionModel);
     } catch (e) {
       setLoadError(apiErrorText(e));
+    }
+    try {
+      const totals = await api.getUsageModelTotals(projectId);
+      setUsedTokens(
+        new Map(totals.totals.map((t) => [refMapKey(t.provider, t.modelId), t.tokens])),
+      );
+    } catch {
+      // Fail-soft, and deliberately silent: the page's job is configuring models, and a figure
+      // that could not be read is shown as absent rather than as an error the user cannot act on.
+      setUsedTokens(new Map());
     }
   }, [projectId]);
 
@@ -608,7 +788,16 @@ export function ModelsPage() {
     }
   };
 
-  const groups = useMemo(() => (rows ? groupModelRows(rows, query) : []), [rows, query]);
+  const groups = useMemo(
+    () => (rows ? groupModelRows(rows, query, groupOrder) : []),
+    [rows, query, groupOrder],
+  );
+  /**
+   * Every group the library could show, empty built-ins included — the sequence a drop is
+   * committed against, so a provider currently holding no models keeps its catalog place
+   * rather than arriving as a newcomer the day one is added to it.
+   */
+  const allKeys = useMemo(() => allGroupKeys(rows ?? []), [rows]);
   /** Env-fallback variables the server reported a value for: the only ones a key hint may promise. */
   const envKeysDetected = useMemo(() => detectedEnvKeys(rows ?? []), [rows]);
   /** Non-empty search query: groups are filtered to matches and force-opened while it lasts. */
@@ -624,6 +813,11 @@ export function ModelsPage() {
     const merged = syncRowsWithCatalog(rows);
     if (merged.added === 0 && merged.updated === 0) {
       toastInfo(S.models.syncUpToDate);
+      // Re-probe here too: the badge is gated on a cached probe, and an entry brought back into
+      // line by a hand edit leaves that probe claiming a change this sync has just found none
+      // of. Without it the notice keeps offering a button that can only answer "already
+      // up to date" — a loop the user gets out of only by dismissing or reloading.
+      refreshProjectTodos(projectId);
       return;
     }
     await persist(
@@ -632,6 +826,10 @@ export function ModelsPage() {
       visionModel,
       S.models.syncDone(merged.added, merged.updated),
     );
+    // The Models nav badge is gated on the SAVED table, which this page holds only as row
+    // state: re-probe it so the dot goes down on the server's answer rather than on the
+    // assumption that the write covered everything the catalog offered.
+    refreshProjectTodos(projectId);
   };
 
   /**
@@ -645,7 +843,7 @@ export function ModelsPage() {
     setSpeedRunning(providerId);
     try {
       for (const row of targets) {
-        const key = speedKey(row.provider, row.modelId);
+        const key = refMapKey(row.provider, row.modelId);
         setSpeedResults((prev) => new Map(prev).set(key, "pending"));
         try {
           const res = await api.testModel(projectId, {
@@ -724,37 +922,160 @@ export function ModelsPage() {
     saveExpandedProviders(projectId, next);
   };
 
+  /**
+   * Drag-reorder wiring of one group header. Returns the props the header row spreads and
+   * the edge a drop would land on, or nothing at all when the gesture is not offered:
+   * without a drag-capable pointer, and while a search query is active — the query filters
+   * the list to matches, so a drop there would commit an arrangement made against a subset
+   * the user is about to dismiss.
+   */
+  const groupDragProps = (key: string) => {
+    if (!canDrag || searching) {
+      return { header: {}, dropEdge: null as "above" | "below" | null };
+    }
+    const dragging = dragGroup;
+    /** Which half of the header the pointer is in — the edge the drop would land on. */
+    const edgeOf = (e: ReactDragEvent) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      return e.clientY - rect.top > rect.height / 2;
+    };
+    const acceptsDrop = dragging !== null && dragging !== key;
+    return {
+      header: {
+        draggable: true,
+        onDragStart: (e: ReactDragEvent) => {
+          // dragstart fires AT the source node, so target === currentTarget exactly when
+          // the header row itself is what the browser picked up. The row also carries the
+          // provider's external key link, which is natively draggable: a drag begun there
+          // is a link drag, and claiming it would overwrite the link's payload and effect
+          // and turn a release over any other header into a silent reorder.
+          if (e.target !== e.currentTarget) return;
+          e.dataTransfer.setData(MODEL_GROUP_DRAG_MIME, key);
+          e.dataTransfer.effectAllowed = "move" as const;
+          setDragGroup(key);
+        },
+        onDragEnd: () => {
+          setDragGroup(null);
+          setGroupDropHint(null);
+        },
+        onDragOver: (e: ReactDragEvent) => {
+          if (!acceptsDrop || !isModelGroupDrag(e)) return;
+          e.preventDefault();
+          // preventDefault alone only says "a drop may land here"; the effect still has to
+          // be one effectAllowed permits, or a modifier held during the drag resolves it to
+          // "none" and the drop event never fires.
+          e.dataTransfer.dropEffect = "move";
+          const after = edgeOf(e);
+          setGroupDropHint((prev) =>
+            prev?.key === key && prev.after === after ? prev : { key, after },
+          );
+        },
+        // dragleave also fires when the pointer merely crosses onto one of the header's OWN
+        // children — the collapse button spans most of the row, and up to five actions
+        // follow it — so clearing unconditionally strobes the indicator. relatedTarget is
+        // where the drag is going: still inside means nothing changed.
+        onDragLeave: (e: ReactDragEvent) => {
+          const to = e.relatedTarget;
+          if (to instanceof Node && e.currentTarget.contains(to)) return;
+          setGroupDropHint((prev) => (prev?.key === key ? null : prev));
+        },
+        onDrop: (e: ReactDragEvent) => {
+          if (!acceptsDrop || dragging === null || !isModelGroupDrag(e)) return;
+          e.preventDefault();
+          const next = commitModelGroupOrder(groupOrder, allKeys, dragging, key, edgeOf(e));
+          // commitModelGroupOrder hands back its input for a drop that moves nothing: no state
+          // update, and no freshly allocated identical array written to storage.
+          if (next !== groupOrder) {
+            setGroupOrder(next);
+            saveModelGroupOrder(projectId, next);
+          }
+          setDragGroup(null);
+          setGroupDropHint(null);
+        },
+      },
+      dropEdge:
+        acceptsDrop && groupDropHint?.key === key
+          ? groupDropHint.after
+            ? ("below" as const)
+            : ("above" as const)
+          : null,
+    };
+  };
+
   return (
     <div className="h-full overflow-y-auto p-4 md:p-6">
       <div className="mx-auto max-w-5xl">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <h1 className="flex items-center gap-1.5 text-xl font-semibold">
-            {S.models.title}
-            {!isOwner && <InfoPopover label={S.models.title}>{S.models.readOnlyHint}</InfoPopover>}
-          </h1>
-          {/* The header holds search plus the owner-only "sync presets" action (add-model
-              entry points live in each group header); on narrow screens (flex-wrap wraps it
-              to its own line) the search box shrinks flexibly, fixed width at >=sm. */}
-          <div className="flex min-w-0 max-w-full grow items-center gap-2 sm:grow-0">
-            <div className="min-w-0 flex-1 sm:w-56 sm:flex-none">
-              <Input
-                size="sm"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={S.models.searchPlaceholder}
-              />
+        <div className="mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h1 className="flex items-center gap-1.5 text-xl font-semibold">
+              {S.models.title}
+              {!isOwner && (
+                <InfoPopover label={S.models.title}>{S.models.readOnlyHint}</InfoPopover>
+              )}
+            </h1>
+            {/* The header holds search plus the owner-only "sync presets" action (add-model
+                entry points live in each group header); on narrow screens (flex-wrap wraps it
+                to its own line) the search box shrinks flexibly, fixed width at >=sm. */}
+            <div className="flex min-w-0 max-w-full grow items-center gap-2 sm:grow-0">
+              <div className="min-w-0 flex-1 sm:w-56 sm:flex-none">
+                <Input
+                  size="sm"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={S.models.searchPlaceholder}
+                />
+              </div>
+              {/* The dot stays on the control that ACTS, not on the notice below: it marks the
+                  button the trail ends at, and a mark that moved off it would point at nothing.
+                  Owner-only, like the button — the gate never raises this for a member. The dot
+                  straddles the button's top-right corner (update-dot.tsx's rule for a button)
+                  and is decorative: the sr-only sentence folds what is waiting into the button's
+                  accessible name, in the wording the trail carried down. */}
+              {isOwner && (
+                <Button
+                  size="sm"
+                  className="relative"
+                  onClick={() => void syncPresets()}
+                  disabled={busy || rows === null}
+                  title={
+                    todo ? `${S.models.syncCatalogHint} · ${syncNote}` : S.models.syncCatalogHint
+                  }
+                >
+                  {S.models.syncCatalog}
+                  {todo && (
+                    <>
+                      <UpdateDot
+                        size="inline"
+                        position="right-0.5 top-0.5 -translate-y-1/2 translate-x-1/2"
+                      />
+                      <span className="sr-only"> · {syncNote}</span>
+                    </>
+                  )}
+                </Button>
+              )}
             </div>
-            {isOwner && (
-              <Button
-                size="sm"
-                onClick={() => void syncPresets()}
-                disabled={busy || rows === null}
-                title={S.models.syncCatalogHint}
-              >
-                {S.models.syncCatalog}
-              </Button>
-            )}
           </div>
+          {/* Last stop on the Models trail, in the one shape all four dismissible trails use:
+              directly under the title, naming what is waiting, carrying the sync itself, and
+              carrying the way down for someone who has looked and decided to stay off the
+              catalog. This is the one page whose two counts are both real — the catalog is a
+              list of entries, so an entry the table lacks is genuinely new — and both come off
+              the delta the sync action itself computes (catalog-sync.ts), never a second count.
+              The toolbar's "sync presets" button is unchanged and still runs it directly. */}
+          {isOwner && todo && syncCounts && (
+            <TodoNotice
+              text={
+                syncCounts.added === null
+                  ? S.todo.changesUpgradable(syncCounts.updated)
+                  : S.todo.changesWithAdded(syncCounts.added, syncCounts.updated)
+              }
+              actionLabel={S.todo.updateNow}
+              busy={syncing}
+              onAction={() => setSyncConfirmOpen(true)}
+              dismissLabel={S.todo.dismiss}
+              onDismiss={() => dismissTodo(projectId, "models", todo.signature)}
+            />
+          )}
         </div>
 
         {rows === null ? (
@@ -772,176 +1093,246 @@ export function ModelsPage() {
           <div className="space-y-3">
             {groups.map((group) => {
               const open = isGroupExpanded(expanded, group.provider.id, searching);
+              const drag = groupDragProps(group.provider.id);
               return (
-                <section
-                  key={group.provider.id}
-                  className="overflow-hidden rounded-md border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900"
-                >
-                  {/* Group header: collapse button (logo + vendor name + count) + group-level
+                // The drop indicator is drawn against the WHOLE group, so "below" reads as
+                // after this group and its model cards rather than between the header and
+                // its own first card. It needs this wrapper to live in: the section clips
+                // its children (overflow-hidden carries the expand/collapse transition).
+                // Absolutely positioned, so it costs no layout width and cannot push the
+                // header's up-to-five actions out of a narrow page.
+                <div key={group.provider.id} className="relative">
+                  {drag.dropEdge !== null && (
+                    <div
+                      aria-hidden
+                      className={`pointer-events-none absolute inset-x-0 z-10 h-0.5 rounded-full bg-[var(--accent-bg)] ${
+                        drag.dropEdge === "above" ? "-top-1.5" : "-bottom-1.5"
+                      }`}
+                    />
+                  )}
+                  <section className="overflow-hidden rounded-md border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+                    {/* Group header: collapse button (logo + vendor name + count) + group-level
                       actions on the right. Actions are separate elements because buttons can't
                       nest. The row is a size container: the sidebar can narrow it while the
                       viewport remains desktop-sized, so action labels must respond to this
                       row's actual width rather than viewport breakpoints. Narrow rows never
                       hide an action — each one keeps its icon (with aria-label + title) and
-                      only sheds its text label. */}
-                  <div className="@container flex items-center gap-2 bg-gray-50 pr-2 transition-colors duration-150 hover:bg-gray-100 dark:bg-gray-900/60 dark:hover:bg-gray-800/60">
-                    <button
-                      type="button"
-                      aria-expanded={open}
-                      onClick={() => toggleGroup(group.provider.id)}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2.5 text-left"
+                      only sheds its text label. The row is also the drag handle for
+                      reordering the group (groupDragProps). */}
+                    <div
+                      {...drag.header}
+                      className={`@container flex items-center gap-2 bg-gray-50 pr-2 transition-colors duration-150 hover:bg-gray-100 dark:bg-gray-900/60 dark:hover:bg-gray-800/60${canDrag && !searching ? " cursor-grab" : ""}`}
                     >
-                      <ProviderLogo
-                        provider={group.provider.id}
-                        className="h-5 w-5 shrink-0 text-gray-700 dark:text-gray-300"
-                      />
-                      {/* Vendor name can truncate (min-w-0): the actions on the right must not
-                          shrink, otherwise on narrow screens it would get pushed out of the
-                          button box and overlap the action text. */}
-                      <span className="min-w-0 truncate text-sm font-semibold">
-                        {group.provider.label}
-                      </span>
-                      <span className="shrink-0 whitespace-nowrap font-mono text-xs text-gray-400">
-                        {S.models.modelCount(group.rows.length)}
-                      </span>
-                    </button>
-                    {isOwner && (
-                      // Add-model entry point: present on every group header (including
-                      // custom), new models belong to that group. Narrow rows never hide a
-                      // group action — they drop its label and keep the icon (same pattern
-                      // for every action in this row), so the button stays reachable.
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="shrink-0"
-                        disabled={busy}
-                        aria-label={`${S.models.addToGroup} ${group.provider.label}`}
-                        title={S.models.addToGroup}
-                        onClick={() => setAddingTo(group.provider.id)}
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        onClick={() => toggleGroup(group.provider.id)}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2.5 text-left"
                       >
-                        <GlyphIcon d={PLUS_ICON} size={13} />
-                        <span className="hidden @3xl:inline">{S.models.addToGroup}</span>
-                      </Button>
-                    )}
-                    {isOwner && group.provider.id !== "custom" && (
-                      // Bulk key action: icon-only while this row is narrow, labeled from
-                      // @3xl up. The button itself never disappears — aria-label + title
-                      // carry the name while the visible label is dropped.
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="shrink-0"
-                        disabled={busy}
-                        aria-label={`${S.models.groupApiKey} ${group.provider.label}`}
-                        title={S.models.groupApiKey}
-                        onClick={() => setGroupKeyFor(group.provider.id)}
-                      >
-                        <GlyphIcon d={KEY_ICON} size={13} />
-                        <span className="hidden @3xl:inline">{S.models.groupApiKey}</span>
-                      </Button>
-                    )}
-                    {isOwner && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="shrink-0"
-                        disabled={busy || speedRunning !== null}
-                        aria-label={`${S.models.speedTest} ${group.provider.label}`}
-                        title={
-                          speedRunning === group.provider.id
-                            ? S.models.speedPending
-                            : S.models.speedTest
-                        }
-                        onClick={() => setSpeedFor(group.provider.id)}
-                      >
-                        <GlyphIcon d={GAUGE_ICON} size={13} />
-                        {/* Compact rows keep this accessible action icon-only. */}
-                        <span className="hidden @3xl:inline">
-                          {speedRunning === group.provider.id
-                            ? S.models.speedPending
-                            : S.models.speedTest}
+                        <ProviderLogo
+                          provider={group.provider.id}
+                          className="h-5 w-5 shrink-0 text-gray-700 dark:text-gray-300"
+                        />
+                        {/* The vendor name is the only thing in this row allowed to take the
+                            remaining space, and the only one that truncates. Giving it a
+                            minimum width is what made a narrow row overlap: the items beside
+                            it never shrink, so once their widths plus that floor exceeded the
+                            button, the whole group overflowed the box and ran under the
+                            actions. The floor is gone; what gives way instead is the two marks
+                            after it, which drop out on a narrow row (below, and the actions'
+                            labels do the same at @3xl). The name then always has the leftovers
+                            to itself and truncates inside them, so nothing can overlap. */}
+                        <span className="min-w-0 truncate text-sm font-semibold">
+                          {group.provider.label}
                         </span>
-                      </Button>
-                    )}
-                    {isOwner && !MODEL_PROVIDERS.some((p) => p.id === group.provider.id) && (
-                      // Whole-group delete, user-defined groups only: a built-in group is
-                      // catalog identity (its rows delete one by one), a user-defined group
-                      // exists solely through its rows and can go as a unit.
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="shrink-0"
-                        disabled={busy}
-                        aria-label={`${S.models.deleteGroup} ${group.provider.label}`}
-                        title={S.models.deleteGroup}
-                        onClick={() => setDeleteGroupFor(group.provider.id)}
+                        <span className="hidden shrink-0 whitespace-nowrap font-mono text-xs text-gray-400 @xl:inline">
+                          {S.models.modelCount(group.rows.length)}
+                        </span>
+                        {/* The recommendation rides the collapse bar itself, so it is read with
+                            the group's name rather than as a caption floating above the
+                            section. `shrink-0` keeps it whole: the vendor name beside it is
+                            the element allowed to truncate on a narrow page. */}
+                        {group.provider.recommended && (
+                          // Not a `Badge`: its `brand` tone is deliberately gray — neutral
+                          // emphasis outside the status vocabulary — and an endorsement is
+                          // neither a status nor neutral, which is the category tone.ts keeps
+                          // out on purpose. Unfilled, like the card marks below it: an outline
+                          // is enough to make it a pill, and a block of colour on the collapse
+                          // bar competes with the vendor name it is endorsing. It holds on
+                          // longer than the model count beside it and gives way before the
+                          // name does.
+                          //
+                          // Gold, and the darker end of it: `yellow-700` (#a16207) is the last
+                          // rung that still clears 4.5:1 against this bar's gray-50 — 11px bold
+                          // is not WCAG "large text", so the brighter golds above it are not
+                          // available in light mode. Dark mode takes yellow-400, the bright
+                          // gold, which clears it comfortably on this app's near-black. The
+                          // ring is the text's own hue at 40%, in both themes: a ring brighter
+                          // than the words it encloses reads as a highlighter, not as gold.
+                          <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-yellow-700/40 px-2 py-0.5 text-[11px] font-semibold text-yellow-700 @lg:inline dark:border-yellow-400/40 dark:text-yellow-400">
+                            {S.models.recommendedGroup}
+                          </span>
+                        )}
+                      </button>
+                      {isOwner && (
+                        // Add-model entry point: present on every group header (including
+                        // custom), new models belong to that group. Narrow rows never hide a
+                        // group action — they drop its label and keep the icon (same pattern
+                        // for every action in this row), so the button stays reachable.
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0"
+                          disabled={busy}
+                          aria-label={`${S.models.addToGroup} ${group.provider.label}`}
+                          title={S.models.addToGroup}
+                          onClick={() => setAddingTo(group.provider.id)}
+                        >
+                          <GlyphIcon d={PLUS_ICON} size={13} />
+                          <span className="hidden @3xl:inline">{S.models.addToGroup}</span>
+                        </Button>
+                      )}
+                      {isOwner && group.provider.oauth && (
+                        // Authorize-a-key action: rendered off the group's own catalog
+                        // descriptor, so a provider gains this button by publishing a flow
+                        // rather than by being named here. Same narrow-row rule as its
+                        // neighbours — the label goes, the icon and its names stay. It leads the
+                        // manual key action: where a group can mint a key, that is the shorter path.
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0"
+                          disabled={busy}
+                          aria-label={`${S.models.oauthKey} ${group.provider.label}`}
+                          title={S.models.oauthKey}
+                          onClick={() => setOauthFor(group.provider.id)}
+                        >
+                          <GlyphIcon d={SIGN_IN_ICON} size={13} />
+                          <span className="hidden @3xl:inline">{S.models.oauthKey}</span>
+                        </Button>
+                      )}
+                      {isOwner && group.provider.id !== "custom" && (
+                        // Bulk key action: icon-only while this row is narrow, labeled from
+                        // @3xl up. The button itself never disappears — aria-label + title
+                        // carry the name while the visible label is dropped.
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0"
+                          disabled={busy}
+                          aria-label={`${S.models.groupApiKey} ${group.provider.label}`}
+                          title={S.models.groupApiKey}
+                          onClick={() => setGroupKeyFor(group.provider.id)}
+                        >
+                          <GlyphIcon d={KEY_ICON} size={13} />
+                          <span className="hidden @3xl:inline">{S.models.groupApiKey}</span>
+                        </Button>
+                      )}
+                      {isOwner && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0"
+                          disabled={busy || speedRunning !== null}
+                          aria-label={`${S.models.speedTest} ${group.provider.label}`}
+                          title={
+                            speedRunning === group.provider.id
+                              ? S.models.speedPending
+                              : S.models.speedTest
+                          }
+                          onClick={() => setSpeedFor(group.provider.id)}
+                        >
+                          <GlyphIcon d={GAUGE_ICON} size={13} />
+                          {/* Compact rows keep this accessible action icon-only. */}
+                          <span className="hidden @3xl:inline">
+                            {speedRunning === group.provider.id
+                              ? S.models.speedPending
+                              : S.models.speedTest}
+                          </span>
+                        </Button>
+                      )}
+                      {isOwner && !MODEL_PROVIDERS.some((p) => p.id === group.provider.id) && (
+                        // Whole-group delete, user-defined groups only: a built-in group is
+                        // catalog identity (its rows delete one by one), a user-defined group
+                        // exists solely through its rows and can go as a unit.
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0"
+                          disabled={busy}
+                          aria-label={`${S.models.deleteGroup} ${group.provider.label}`}
+                          title={S.models.deleteGroup}
+                          onClick={() => setDeleteGroupFor(group.provider.id)}
+                        >
+                          <GlyphIcon d={TRASH_ICON} size={13} />
+                          <span className="hidden @3xl:inline">{S.models.deleteGroup}</span>
+                        </Button>
+                      )}
+                      {group.provider.apiKeyUrl && (
+                        // External link: its label is the last one admitted as space grows
+                        // (@4xl); below that it collapses to the external-link glyph with a
+                        // small padding bump for a usable touch target.
+                        <a
+                          href={group.provider.apiKeyUrl}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          aria-label={`${S.models.getApiKey} ${group.provider.label}`}
+                          title={S.models.getApiKey}
+                          className="inline-flex shrink-0 items-center whitespace-nowrap p-1 text-xs text-brand-600 underline-offset-2 hover:underline @4xl:p-0 dark:text-brand-300"
+                        >
+                          <GlyphIcon d={EXTERNAL_LINK_ICON} size={13} className="@4xl:hidden" />
+                          <span className="hidden @4xl:inline">{S.models.getApiKey} ↗</span>
+                        </a>
+                      )}
+                      {/* Collapse arrow sits at the far right of the header (after group actions); it too can be clicked to collapse. */}
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        aria-label={group.provider.label}
+                        onClick={() => toggleGroup(group.provider.id)}
+                        className="shrink-0 p-1.5"
                       >
-                        <GlyphIcon d={TRASH_ICON} size={13} />
-                        <span className="hidden @3xl:inline">{S.models.deleteGroup}</span>
-                      </Button>
-                    )}
-                    {group.provider.apiKeyUrl && (
-                      // External link: its label is the last one admitted as space grows
-                      // (@4xl); below that it collapses to the external-link glyph with a
-                      // small padding bump for a usable touch target.
-                      <a
-                        href={group.provider.apiKeyUrl}
-                        target="_blank"
-                        rel="noreferrer noopener"
-                        aria-label={`${S.models.getApiKey} ${group.provider.label}`}
-                        title={S.models.getApiKey}
-                        className="inline-flex shrink-0 items-center whitespace-nowrap p-1 text-xs text-brand-600 underline-offset-2 hover:underline @4xl:p-0 dark:text-brand-300"
-                      >
-                        <GlyphIcon d={EXTERNAL_LINK_ICON} size={13} className="@4xl:hidden" />
-                        <span className="hidden @4xl:inline">{S.models.getApiKey} ↗</span>
-                      </a>
-                    )}
-                    {/* Collapse arrow sits at the far right of the header (after group actions); it too can be clicked to collapse. */}
-                    <button
-                      type="button"
-                      aria-expanded={open}
-                      aria-label={group.provider.label}
-                      onClick={() => toggleGroup(group.provider.id)}
-                      className="shrink-0 p-1.5"
-                    >
-                      <Chevron open={open} className="text-gray-400" />
-                    </button>
-                  </div>
+                        <Chevron open={open} className="text-gray-400" />
+                      </button>
+                    </div>
 
-                  {/* Expand/collapse height transition: grid-template-rows tweens between
+                    {/* Expand/collapse height transition: grid-template-rows tweens between
                       0fr and 1fr, with the inner overflow-hidden handling clipping — pure
                       CSS, no need to measure content height. Content stays in the DOM while
                       collapsed (height is 0), so both directions animate. */}
-                  <div
-                    className={`grid transition-[grid-template-rows] duration-200 ease-out ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`}
-                  >
-                    {/* inert while collapsed: a card with zero height shouldn't still be Tab-focusable or clickable. */}
-                    <div className="overflow-hidden" inert={!open}>
-                      <div
-                        className={`grid gap-2 border-t border-gray-200 p-2.5 transition-opacity duration-200 sm:grid-cols-2 lg:grid-cols-3 dark:border-gray-800 ${open ? "opacity-100" : "opacity-0"}`}
-                      >
-                        {group.rows.length === 0 ? (
-                          // An empty group only ever occurs for custom (always shown when there's no search query, to host the add entry point).
-                          <p className="col-span-full py-1 text-center text-xs text-gray-400 dark:text-gray-500">
-                            {S.models.groupEmptyHint}
-                          </p>
-                        ) : (
-                          group.rows.map((row) => (
-                            <ModelCard
-                              key={`${row.provider}:${row.modelId}`}
-                              row={row}
-                              currency={currency}
-                              isDefault={sameModelRef(rowRef(row), defaultModel)}
-                              isVisionModel={sameModelRef(rowRef(row), visionModel)}
-                              speed={speedResults.get(speedKey(row.provider, row.modelId))}
-                              onOpen={() => setEditing(rowRef(row))}
-                            />
-                          ))
-                        )}
+                    <div
+                      className={`grid transition-[grid-template-rows] duration-200 ease-out ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`}
+                    >
+                      {/* inert while collapsed: a card with zero height shouldn't still be Tab-focusable or clickable. */}
+                      <div className="overflow-hidden" inert={!open}>
+                        <div
+                          className={`grid grid-cols-1 gap-2 border-t border-gray-200 p-2.5 transition-opacity duration-200 sm:grid-cols-2 lg:grid-cols-3 dark:border-gray-800 ${open ? "opacity-100" : "opacity-0"}`}
+                        >
+                          {group.rows.length === 0 ? (
+                            // An empty group only ever occurs for custom (always shown when there's no search query, to host the add entry point).
+                            <p className="col-span-full py-1 text-center text-xs text-gray-400 dark:text-gray-500">
+                              {S.models.groupEmptyHint}
+                            </p>
+                          ) : (
+                            group.rows.map((row) => (
+                              <ModelCard
+                                key={`${row.provider}:${row.modelId}`}
+                                row={row}
+                                currency={currency}
+                                isDefault={sameModelRef(rowRef(row), defaultModel)}
+                                isVisionModel={sameModelRef(rowRef(row), visionModel)}
+                                speed={speedResults.get(refMapKey(row.provider, row.modelId))}
+                                usedTokens={usedTokens.get(refMapKey(row.provider, row.modelId))}
+                                hourTick={hourTick}
+                                onOpen={() => setEditing(rowRef(row))}
+                              />
+                            ))
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </section>
+                  </section>
+                </div>
               );
             })}
             {isOwner && query.trim() === "" && (
@@ -990,6 +1381,37 @@ export function ModelsPage() {
         />
       )}
 
+      {/* NOT gated on `rows`, unlike its neighbours. This dialog outlives a table reload: it
+          stays open after the key lands to report the outcome, and `load()` blanks `rows` on
+          its first line, so gating it there would unmount it mid-flow — and its mount effect
+          opens a NEW authorization, which is how a completed authorization ended up offering
+          itself again. `count` is only read while the flow is still running, so a reload's
+          momentary absence of rows reads as zero and is never seen. */}
+      {projectId && oauthFor !== null && (
+        <ModelOAuthDialog
+          projectId={projectId}
+          provider={MODEL_PROVIDERS.find((p) => p.id === oauthFor) ?? userProviderInfo(oauthFor)}
+          count={rows?.filter((r) => r.provider === oauthFor).length ?? 0}
+          onClose={() => {
+            setOauthFor(null);
+            // The reload waits for the dismissal rather than racing the open dialog: the key
+            // was written server-side, so the table in hand is stale in exactly one place, and
+            // reloading brings the masked key back. Gated on a key having landed, because
+            // `load` also drops this Project's speed results — measurements that cost real API
+            // quota and live only in page memory — and a cancelled flow changed nothing.
+            if (keyLanded.current) void load();
+            keyLanded.current = false;
+          }}
+          onApplied={() => {
+            // The dialog stays open and reports the outcome itself (its `done` phase), because
+            // the authorization ran in another tab and a toast would be announced to a window
+            // nobody is looking at. All this seam does is record that the dismissal has a
+            // reload to do.
+            keyLanded.current = true;
+          }}
+        />
+      )}
+
       {rows && deleteGroupFor !== null && (
         <ConfirmModal
           open
@@ -1018,6 +1440,41 @@ export function ModelsPage() {
               rows.filter((r) => r.provider === deleteGroupFor).length,
             )}
           </p>
+        </ConfirmModal>
+      )}
+
+      {/* The notice's bulk sync. Same union the toolbar button runs (syncPresets), but
+          confirm-first: the button on the notice is reached from a block announcing a batch, and
+          a sync rewrites the catalog-owned fields of every entry it names. The body is the
+          toolbar button's own description of those semantics, verbatim — the wording that has
+          always stated what a sync keeps and what it overwrites. */}
+      {todo && syncConfirmOpen && (
+        <ConfirmModal
+          open
+          title={S.todo.modelsConfirmTitle(todo.count)}
+          tone="primary"
+          confirmLabel={S.models.syncCatalog}
+          busy={syncing}
+          onClose={() => setSyncConfirmOpen(false)}
+          onConfirm={() => {
+            setSyncing(true);
+            void syncPresets().finally(() => {
+              setSyncing(false);
+              setSyncConfirmOpen(false);
+            });
+          }}
+        >
+          <div className="space-y-3">
+            <p className="text-sm text-gray-600 dark:text-gray-300">{S.models.syncCatalogHint}</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400">{S.todo.willTouch}</p>
+            <ul className="max-h-60 divide-y divide-gray-100 overflow-y-auto rounded-md border border-gray-200 dark:divide-gray-800 dark:border-gray-800">
+              {todo.items.map((ref) => (
+                <li key={ref} className="px-3 py-1.5 font-mono text-xs">
+                  {ref}
+                </li>
+              ))}
+            </ul>
+          </div>
         </ConfirmModal>
       )}
 
@@ -1412,7 +1869,36 @@ function AddGroupDialog({
 // ---------------------------------------------------------------------------
 
 /**
- * Card: display name + upstream id + status badges; context / pricing / key status folded
+ * Card tag palette. Every mark wears one small neutral pill — the same faint surface and border
+ * whatever it says — and the hue survives only in the text. Six marks filling six coloured
+ * chips turned a row of tags into confetti; on a page whose job is scanning names, the marks
+ * are meant to be noticed second.
+ *
+ * Three inks, so the row groups instead of enumerating: what the model IS (its default status),
+ * what it CAN do, and what it COSTS. Identity is carried by the words in every case — the ink
+ * only sorts them at a glance, and never alone says which mark this is.
+ *
+ * These are identities, not judgements, which is why they are spelled here instead of in
+ * `lib/tone.ts`, whose five tones each rate a thing's state — the same reason
+ * `category-colors.ts` and `update-dot.tsx` keep their own colours. Contrast against the
+ * surfaces a card sits on (white and gray-50 in light; this app's overridden gray-950 `#000000`
+ * and gray-900 `#0d0d0d` in dark) clears 4.5:1 for every ink; the shared border is decorative,
+ * so it is not held to 3:1.
+ */
+/** The pill itself: no fill at all, so a row of marks sits on the card rather than on top of it. */
+const TAG_SHAPE =
+  "whitespace-nowrap rounded-full border border-gray-200 px-1.5 text-[10px] font-medium leading-[15px] dark:border-gray-700";
+const TAG_INK = {
+  /** This model's standing in the Project. */
+  status: "text-brand-700 dark:text-brand-300",
+  /** What it can do. */
+  capability: "text-emerald-700 dark:text-emerald-400",
+  /** What it costs. */
+  price: "text-amber-700 dark:text-amber-400",
+} as const;
+
+/**
+ * Card: display name + lifetime Token spend + status badges; context / pricing / key status folded
  * into one line of small text; group speed-test results (TTFT / TPS, tone-colored) ride the
  * title row's right edge. The whole card is clickable (the model homepage link lives in the
  * config dialog).
@@ -1423,6 +1909,8 @@ function ModelCard({
   isDefault,
   isVisionModel,
   speed,
+  usedTokens,
+  hourTick,
   onOpen,
 }: {
   row: RowState;
@@ -1430,19 +1918,118 @@ function ModelCard({
   isDefault: boolean;
   isVisionModel: boolean;
   speed?: SpeedResult | "pending";
+  /** Lifetime Tokens spent on this model; absent for a model that has never run. */
+  usedTokens?: number;
+  /** Bumped on the hour (see useHourTick): the cue to re-read a time-of-day price. */
+  hourTick: number;
   onOpen: () => void;
 }) {
   const priced = row.cacheRead || row.cacheWrite || row.output;
-  const meta = [
+  /**
+   * A promoted catalog row. `discountedPrice` returns nothing once the price has been edited
+   * away from the catalog's, and nothing for a row on a time-of-day schedule while it is inside
+   * its peak windows — at peak it is simply at list price, which is what is stored.
+   *
+   * `hourTick` is in the dependency list for that second case: a scheduled row's price changes
+   * on the hour with nobody touching the page, and a card left open would otherwise keep
+   * printing a rate that stopped applying.
+   */
+  const discount = useMemo(() => discountedPrice(row), [row, hourTick]);
+  // The buckets to print: what the seller bills right now. They differ from the stored numbers
+  // only for a scheduled discount, whose stored price is the peak one.
+  const shownPrice = discount
+    ? {
+        cacheRead: String(discount.billed.cacheRead),
+        cacheWrite: String(discount.billed.cacheWrite),
+        output: String(discount.billed.output),
+      }
+    : { cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, output: row.output };
+  /**
+   * Every standing mark this row carries, in one horizontal row of its own.
+   *
+   * They had been sharing the title's line, where each was width the model's NAME had to give
+   * up — a long name truncated to make room for a mark that could have been read anywhere. A
+   * row of their own costs one line and gives the name the whole of the first.
+   *
+   * Order is fixed rather than by which happen to be true, so the eye can learn where to look:
+   * what this Project chose (default, vision proxy) before what the model is (vision, fast,
+   * free) before what it costs today (the discount).
+   */
+  const tags: Array<{ key: string; label: string; title?: string; className: string }> = [
+    ...(isDefault
+      ? [
+          {
+            key: "default",
+            label: S.models.default,
+            className: TAG_INK.status,
+          },
+        ]
+      : []),
+    ...(row.vision
+      ? [
+          {
+            key: "vision",
+            label: S.models.visionBadge,
+            className: TAG_INK.capability,
+          },
+        ]
+      : []),
+    ...(isVisionModel
+      ? [
+          {
+            key: "visionModel",
+            label: S.models.visionModelBadge,
+            className: TAG_INK.capability,
+          },
+        ]
+      : []),
+    ...(row.fastMode
+      ? [
+          {
+            key: "fastMode",
+            label: S.models.fastModeBadge,
+            className: TAG_INK.capability,
+          },
+        ]
+      : []),
+    ...(isFreeModel(row)
+      ? [
+          {
+            key: "free",
+            label: S.models.freeBadge,
+            className: TAG_INK.price,
+          },
+        ]
+      : []),
+    ...(discount
+      ? [
+          {
+            key: "discount",
+            label: S.models.discountBadge(discount.percent),
+            title: discount.scheduled
+              ? S.models.offPeakTitle(discount.percent)
+              : S.models.discountTitle(discount.percent),
+            className: TAG_INK.price,
+          },
+        ]
+      : []),
+  ];
+
+  const priceLine = (a: string, b: string, c: string): string =>
+    `${displayPrice(a, currency)} / ${displayPrice(b, currency)} / ${displayPrice(c, currency)}`;
+  const meta: ReactNode[] = [
     row.contextWindow ? humanizeTokens(Number(row.contextWindow)) : null,
     // Three prices (cache read / cache write / output); units are explained in the config dialog, not repeated on the card.
-    priced
-      ? `${displayPrice(row.cacheRead, currency)} / ${displayPrice(row.cacheWrite, currency)} / ${displayPrice(row.output, currency)}`
-      : null,
+    // One price, the one being billed right now. What the row would cost without the promotion
+    // answers no question a reader of this list is asking, and spending the meta line's width
+    // on it pushes out the figures that do.
+    priced ? (
+      <span>{priceLine(shownPrice.cacheRead, shownPrice.cacheWrite, shownPrice.output)}</span>
+    ) : null,
     // Key status (see keyStatusText): the stored mask, a detected env fallback's mask, a plain
     // "configured" for a key typed but not yet saved, or "not configured".
     keyStatusText(row),
-  ].filter((v): v is string => v !== null);
+  ].filter((v) => v !== null);
 
   const speedBadges =
     speed === "pending" ? (
@@ -1482,35 +2069,51 @@ function ModelCard({
     <button
       type="button"
       onClick={onOpen}
-      className="flex w-full flex-col gap-0.5 rounded-md border border-gray-200 px-3 py-2.5 text-left transition-colors duration-150 hover:border-gray-300 hover:bg-gray-50 dark:border-gray-800 dark:hover:border-gray-700 dark:hover:bg-gray-800/40"
+      className="flex w-full flex-col gap-1 rounded-md border border-gray-200 px-3 py-2.5 text-left transition-colors duration-150 hover:border-gray-300 hover:bg-gray-50 dark:border-gray-800 dark:hover:border-gray-700 dark:hover:bg-gray-800/40"
     >
-      <span className="flex flex-wrap items-center gap-1.5">
-        <span className="text-sm font-medium">{row.displayName ?? row.modelId}</span>
-        {isDefault && <Badge tone="brand">{S.models.default}</Badge>}
-        {/* Free rows (all three price buckets 0, e.g. :free variants / openrouter/free): a
-            light-yellow badge so zero-cost models stand out at a glance (informational, kept
-            distinct from the amber warning tone the proxy-vision badge uses). */}
-        {isFreeModel(row) && <Badge tone="yellow">{S.models.freeBadge}</Badge>}
-        {row.vision && <Badge tone="green">{S.models.visionBadge}</Badge>}
-        {isVisionModel && <Badge tone="amber">{S.models.visionModelBadge}</Badge>}
-        {/* Fast mode moves the model onto a premium price list that the recorded prices do not
-            reflect, so it has to be visible without opening the dialog (amber, like the other
-            badge that flags a standing cost/behavior choice). */}
-        {row.fastMode && <Badge tone="amber">{S.models.fastModeBadge}</Badge>}
-      </span>
-      {/* Upstream id in small text (grouping already separates by group, no composite id is
-          shown anymore); when there's no display name, the main line is already the
-          upstream id, so it isn't repeated on a second line. */}
-      {row.displayName !== undefined && (
-        <span className="truncate font-mono text-[11px] text-gray-500 dark:text-gray-400">
-          {row.modelId}
+      {/* 1. What the model is called — the name alone. The upstream id used to share this row,
+          but it is a detail you go looking for rather than one you scan by, and it is a click
+          away in the config dialog; the width it was taking now belongs to the name. */}
+      <span className="flex w-full min-w-0 items-baseline gap-2">
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+          {modelLabelOf(row.displayName, row.modelId)}
         </span>
-      )}
-      {/* Meta line: the truncating text takes the flexible space; speed badges keep their own
+        {/* What this model has spent over its whole life, on the row's right edge. Recessive by
+            design — grey and a size below the meta line: it is context for a name you are
+            scanning past, not a figure the page is about. A model that has never run shows
+            nothing rather than a zero, which would read as a measurement instead of an
+            absence. */}
+        {usedTokens !== undefined && usedTokens > 0 && (
+          <span
+            className="shrink-0 text-[10px] tabular-nums text-gray-400 dark:text-gray-500"
+            title={S.models.usedTokensTitle}
+          >
+            {S.models.usedTokens(humanizeTokens(usedTokens))}
+          </span>
+        )}
+      </span>
+      {/* 2. Every standing mark, on one row of its own (see `tags`). The row is rendered even
+          when empty: most models carry no mark at all, and letting it collapse would leave the
+          grid ragged — cards in the same row of a two-column grid stretch to the tallest, so an
+          absent line shows up as uneven padding rather than as a shorter card. Its height is
+          the tags' own, so a card with marks and a card without are exactly as tall. */}
+      <span className="flex min-h-[17px] w-full flex-wrap items-center gap-1">
+        {tags.map((tag) => (
+          <span key={tag.key} title={tag.title} className={`${TAG_SHAPE} ${tag.className}`}>
+            {tag.label}
+          </span>
+        ))}
+      </span>
+      {/* 3. Meta line: the truncating text takes the flexible space; speed badges keep their own
           non-shrinking slot on the right so the numbers never wrap or get pushed out. */}
       <span className="flex w-full items-center gap-1.5">
         <span className="min-w-0 flex-1 truncate text-[11px] text-gray-400 dark:text-gray-500">
-          {meta.join(" · ")}
+          {meta.map((part, i) => (
+            <Fragment key={i}>
+              {i > 0 && " · "}
+              {part}
+            </Fragment>
+          ))}
         </span>
         {speedBadges}
       </span>
@@ -1575,16 +2178,20 @@ function ModelDialog({
         output: usdToInput(row.output, currency),
       };
     }
-    // New model: protocol follows group semantics — a first-party vendor group
-    // doesn't persist client_type (AgentHub auto-routes by upstream id, with env fallback
-    // resolved live from the id); custom / user-defined groups / gateways use a fixed
-    // openai-chat protocol (env fallback OPENAI_*), and gateways additionally pre-fill their
-    // endpoint base URL. provider keeps the entry point's original value (a user-defined
-    // group must not collapse into custom), stored as a separate field from model_id, with
-    // no concatenation on save.
+    // New model: protocol follows group semantics — a group that pins one (vLLM) hands it
+    // to the new entry outright; a first-party vendor group doesn't persist client_type
+    // (AgentHub auto-routes by upstream id, with env fallback resolved live from the id);
+    // custom / user-defined groups / gateways use a fixed openai-chat protocol (env fallback
+    // OPENAI_*), and gateways additionally pre-fill their endpoint base URL. provider keeps
+    // the entry point's original value (a user-defined group must not collapse into custom),
+    // stored as a separate field from model_id, with no concatenation on save.
     const info = providerInfo(addProvider);
+    const pinnedClientType = providerClientType(addProvider);
     const vendorAdd =
-      info !== undefined && info.id !== "custom" && info.gatewayBaseUrl === undefined;
+      info !== undefined &&
+      info.id !== "custom" &&
+      info.gatewayBaseUrl === undefined &&
+      pinnedClientType === undefined;
     return {
       provider: addProvider,
       modelId: "",
@@ -1599,7 +2206,8 @@ function ModelDialog({
       // No protocol is preselected for a custom / user-defined group: it is detected from
       // the endpoint (on demand, or on save while still unset) or picked by hand. Vendor
       // groups auto-route by model id, and gateways keep their preset Chat Completions pin.
-      clientType: vendorAdd || isCustomLikeGroup(addProvider) ? "" : "openai-chat",
+      clientType:
+        pinnedClientType ?? (vendorAdd || isCustomLikeGroup(addProvider) ? "" : "openai-chat"),
       cacheRead: "",
       cacheWrite: "",
       output: "",
@@ -1907,6 +2515,8 @@ function ModelDialog({
   const suffixLabel =
     showProtocolPicker && protocolChoice === null ? S.models.protocolUnset : protocolPath;
 
+  const modelLabel = modelLabelOf(form.displayName, form.modelId);
+
   const validated = (): RowState | null => {
     const modelId = form.modelId.trim();
     const ref: ModelRefDto = { provider: form.provider, modelId };
@@ -1957,9 +2567,9 @@ function ModelDialog({
       // Custom models with an empty context window fall back to the default value (preset models left empty just mean "unknown", not auto-filled).
       contextWindow:
         !preset && !contextWindow ? String(CUSTOM_CONTEXT_DEFAULT) : form.contextWindow,
-      cacheRead: inputToUsd(form.cacheRead, currency),
-      cacheWrite: inputToUsd(form.cacheWrite, currency),
-      output: inputToUsd(form.output, currency),
+      cacheRead: priceToSubmit(form.cacheRead, row?.cacheRead, currency),
+      cacheWrite: priceToSubmit(form.cacheWrite, row?.cacheWrite, currency),
+      output: priceToSubmit(form.output, row?.output, currency),
     };
   };
 
@@ -2007,14 +2617,18 @@ function ModelDialog({
     form.modelId.trim(),
     envHintClientType(form.provider, form.clientType),
   )?.envKey;
-  // First-party provider group (built-in, non-gateway, non-custom): adding
-  // goes through auto-routing — show a hint when the id can't be routed
+  // The protocol this group pins on every entry, user-added ones included (vLLM); undefined
+  // for every group that leaves the protocol to auto-routing, a gateway preset, or detection.
+  const pinnedGroupClientType = providerClientType(form.provider);
+  // First-party provider group (built-in, non-gateway, non-custom, no group-level pin):
+  // adding goes through auto-routing — show a hint when the id can't be routed
   // (doesn't block saving: the routing table evolves with the AgentHub
   // version, so it's judged at runtime).
   const vendorGroup =
     dialogProvider !== undefined &&
     dialogProvider.id !== "custom" &&
-    dialogProvider.gatewayBaseUrl === undefined;
+    dialogProvider.gatewayBaseUrl === undefined &&
+    pinnedGroupClientType === undefined;
   const autoRouteMiss =
     vendorGroup &&
     !form.clientType.trim() &&
@@ -2203,26 +2817,44 @@ function ModelDialog({
       }
     >
       <div className="space-y-3">
-        {/* Header: logo + display name + badges + upstream id (existing model); the model
-            homepage entry lives here as a small secondary button on the right (moved out of
-            the form body — it's a property of the model, not an input). */}
+        {/* Header: the logo, and beside it one line each for the name, the upstream id and the
+            marks. The marks used to share the name's line, where they pushed a long name into
+            wrapping under them and left the header two ragged lines tall; on a line of their
+            own the name keeps the width it needs. Same pills the cards wear, so the list and
+            the dialog agree about what a mark looks like. The model homepage entry stays a
+            small secondary button on the right — a property of the model, not an input. */}
         {!isNew && (
           <div className="flex items-center gap-2.5 rounded-md bg-gray-50 px-3 py-2 dark:bg-gray-800/60">
             <ProviderLogo
               provider={form.provider}
               className="h-6 w-6 shrink-0 text-gray-700 dark:text-gray-300"
             />
-            <div className="flex min-w-0 flex-1 flex-col">
-              <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-                {form.displayName ?? form.modelId}
-                {isDefault && <Badge tone="brand">{S.models.default}</Badge>}
-                {form.vision && <Badge tone="green">{S.models.visionBadge}</Badge>}
-                {isVisionModel && <Badge tone="amber">{S.models.visionModelBadge}</Badge>}
-              </span>
-              {/* Upstream id in small text: when there's no display name, the main line is already showing it, so don't repeat. */}
-              {form.displayName !== undefined && (
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate text-sm font-medium">{modelLabel}</span>
+              {/* Upstream id in small text: when there's no display name the line above is
+                  already showing it, so don't repeat. Tested on the trimmed value, not on
+                  `undefined`: clearing the field leaves an empty string, which is just as
+                  nameless. */}
+              {form.displayName?.trim() && (
                 <span className="truncate font-mono text-xs text-gray-500 dark:text-gray-400">
                   {form.modelId}
+                </span>
+              )}
+              {(isDefault || form.vision || isVisionModel) && (
+                <span className="flex flex-wrap items-center gap-1 pt-0.5">
+                  {isDefault && (
+                    <span className={`${TAG_SHAPE} ${TAG_INK.status}`}>{S.models.default}</span>
+                  )}
+                  {form.vision && (
+                    <span className={`${TAG_SHAPE} ${TAG_INK.capability}`}>
+                      {S.models.visionBadge}
+                    </span>
+                  )}
+                  {isVisionModel && (
+                    <span className={`${TAG_SHAPE} ${TAG_INK.capability}`}>
+                      {S.models.visionModelBadge}
+                    </span>
+                  )}
                 </span>
               )}
             </div>
@@ -2243,18 +2875,21 @@ function ModelDialog({
 
         {/* Adding a model: protocol note first (preset direct-vendor group = only the
             vendor's official protocol, named via the group label — the in-field suffix
-            on the base URL below says which path; custom / self-defined group / gateway
-            = fixed OpenAI protocol), then the identity fields ("get model id / API key"
-            links next to the respective inputs; fill in the id to test connectivity —
-            verify before saving). */}
+            on the base URL below says which path; a group that pins a protocol = that
+            protocol, named outright, plus its own endpoint; custom / self-defined group /
+            gateway = fixed OpenAI protocol), then the identity fields ("get model id /
+            API key" links next to the respective inputs; fill in the id to test
+            connectivity — verify before saving). */}
         {isNew && (
           <>
             <p className="text-xs text-gray-500 dark:text-gray-400">
               {vendorGroup && dialogProvider
                 ? S.models.vendorProtocolHint(dialogProvider.label)
-                : customLikeGroup
-                  ? S.models.addProtocolHintDetect
-                  : S.models.addProtocolHint}
+                : pinnedGroupClientType !== undefined
+                  ? S.models.addProtocolHintPinned(pinnedGroupClientType)
+                  : customLikeGroup
+                    ? S.models.addProtocolHintDetect
+                    : S.models.addProtocolHint}
             </p>
             {identityFields}
           </>
@@ -2568,13 +3203,16 @@ function ModelDialog({
         {!isNew && identityFields}
         {/* Legacy entries carrying a client_type other than the standard openai-chat
             (historical config): read-only display. Compared canonically so the deprecated
-            bare "openai" spelling (pre-0.4.2 configs) is not flagged as legacy either, and
+            bare "openai" spelling (pre-0.4.2 configs) is not flagged as legacy either,
             skipped when the protocol selector above already represents it (generic protocol
-            types in custom-like groups are editable there). */}
+            types in custom-like groups are editable there), and skipped when the value IS
+            the group's own pin — that is this group's normal protocol, not a leftover from
+            an older config, and "kept as configured" would misdescribe it. */}
         {!isNew &&
           !preset &&
           !showProtocolSelector &&
           form.clientType &&
+          form.clientType !== pinnedGroupClientType &&
           canonicalClientType(form.clientType) !== "openai-chat" && (
             <p className="text-xs text-gray-400 dark:text-gray-500">
               {S.models.clientTypeLocked(form.clientType)}
@@ -2595,7 +3233,7 @@ function ModelDialog({
                 (read-only, so no cell at all); custom models toggle it here — an iOS-style
                 switch sitting inline right next to the label (per owner: no full-row stretch,
                 no standing explanation text). Only the OFF state shows one small muted line:
-                images are then read via the configured vision proxy model (describe_image). */}
+                images are then read via the configured vision proxy model (read_file hands them to it). */}
             {showVision && (
               <div className={toggleCellClass}>
                 {/* Detect sits inline after the switch — the protocol control's idiom, but next
@@ -2734,7 +3372,7 @@ function ModelDialog({
           }}
         >
           <p className="text-sm text-gray-700 dark:text-gray-300">
-            {CONFIRM_BODY[confirming](form.displayName ?? form.modelId)}
+            {CONFIRM_BODY[confirming](modelLabel)}
           </p>
         </ConfirmModal>
       )}
@@ -2813,6 +3451,235 @@ function GroupKeyDialog({
           >
             {S.models.getApiKey} ↗
           </a>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Authorize a new API key for a provider group
+// ---------------------------------------------------------------------------
+
+/** Where the dialog is: opening a flow, holding one, waiting on an outcome, or reporting a failure. */
+/**
+ * `done` exists because the authorization happens in ANOTHER TAB. A toast fired at the moment
+ * the poll sees the key would be announced to a window the user is not looking at, and by the
+ * time they switch back it has faded — the outcome of the one step they left the app for is the
+ * one thing they must not have to guess at. So the dialog stays put and says it instead, and is
+ * dismissed deliberately.
+ */
+type OAuthPhase = "starting" | "ready" | "waiting" | "failed" | "done";
+
+/** How often the redirect flow's outcome is asked for while the user is in the other tab. */
+const OAUTH_POLL_MS = 2000;
+
+/**
+ * Mint a fresh API key for a whole provider group by authorizing in the browser.
+ *
+ * The dialog never handles the key, and never handles the PKCE verifier either: it opens a
+ * flow, sends the user to the provider's page, and asks the server how that flow ended. Two
+ * routes back — the provider redirects to the server (polled here), or, when that redirect
+ * cannot reach the harness, the user carries a one-time code across by hand.
+ */
+function ModelOAuthDialog({
+  projectId,
+  provider,
+  count,
+  onClose,
+  onApplied,
+}: {
+  projectId: string;
+  provider: ModelProviderInfo;
+  /** Models in the group; every one of them gets the new key. */
+  count: number;
+  onClose: () => void;
+  onApplied: (applied: number) => void;
+}) {
+  const [manual, setManual] = useState(false);
+  const [phase, setPhase] = useState<OAuthPhase>("starting");
+  const [flow, setFlow] = useState<{ flowId: string; authorizeUrl: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  /** How many models the key was written to — the sentence the `done` phase reports. */
+  const [applied, setApplied] = useState(0);
+  /** Bumped to reopen a flow after a failure; switching modes reopens one too (the URL differs). */
+  const [attempt, setAttempt] = useState(0);
+  // Latest-callback ref: the parent passes an inline arrow, and depending on its identity
+  // would tear down and restart the poll interval on every render.
+  const onAppliedRef = useRef(onApplied);
+  onAppliedRef.current = onApplied;
+
+  // A flow is opened as soon as the dialog shows, so the authorize URL is already in hand
+  // when the button is pressed — window.open then runs inside that click's own user
+  // activation, which is what keeps a popup blocker out of the way.
+  useEffect(() => {
+    let cancelled = false;
+    setPhase("starting");
+    setFlow(null);
+    setError(null);
+    setCode("");
+    void (async () => {
+      try {
+        const res = await api.startModelOAuth(projectId, {
+          provider: provider.id,
+          mode: manual ? "manual" : "callback",
+        });
+        if (cancelled) return;
+        setFlow(res);
+        setPhase("ready");
+      } catch (e) {
+        if (cancelled) return;
+        setError(apiErrorText(e));
+        setPhase("failed");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, provider.id, manual, attempt]);
+
+  // Redirect mode: the outcome lands on the server, so this tab only learns of it by asking.
+  // A flow that has expired answers 404, which reads the same as never coming back.
+  useEffect(() => {
+    if (phase !== "waiting" || manual || flow === null) return;
+    let stopped = false;
+    const tick = async (): Promise<void> => {
+      try {
+        const res = await api.getModelOAuthStatus(projectId, flow.flowId);
+        if (stopped) return;
+        if (res.status === "done") {
+          // The server's own count, not the table in hand: `rows` is kept through a rejected
+          // save so the user can fix and retry, so it can name models the server never wrote.
+          const n = res.applied ?? count;
+          setApplied(n);
+          setPhase("done");
+          onAppliedRef.current(n);
+          return;
+        }
+        if (res.status === "error") {
+          setError(res.error ? S.models.oauthErrors[res.error] : S.models.oauthTimedOut);
+          setPhase("failed");
+        }
+      } catch {
+        if (stopped) return;
+        setError(S.models.oauthTimedOut);
+        setPhase("failed");
+      }
+    };
+    const timer = window.setInterval(() => void tick(), OAUTH_POLL_MS);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [phase, manual, flow, projectId, count]);
+
+  const openAuthorizePage = (): void => {
+    if (flow === null) return;
+    window.open(flow.authorizeUrl, "_blank", "noopener,noreferrer");
+    if (!manual) setPhase("waiting");
+  };
+
+  const submitCode = async (): Promise<void> => {
+    if (flow === null) return;
+    setPhase("waiting");
+    setError(null);
+    try {
+      const res = await api.submitModelOAuthCode(projectId, flow.flowId, code.trim());
+      if (res.ok) {
+        const n = res.applied ?? count;
+        setApplied(n);
+        setPhase("done");
+        onAppliedRef.current(n);
+        return;
+      }
+      setError(res.error ? S.models.oauthErrors[res.error] : S.models.oauthTimedOut);
+      setPhase("failed");
+    } catch (e) {
+      setError(apiErrorText(e));
+      setPhase("failed");
+    }
+  };
+
+  const primary =
+    phase === "failed" ? (
+      <Button variant="primary" onClick={() => setAttempt((n) => n + 1)}>
+        {S.models.oauthRetry}
+      </Button>
+    ) : manual ? (
+      <Button
+        variant="primary"
+        disabled={flow === null || phase === "waiting" || !code.trim()}
+        onClick={() => void submitCode()}
+      >
+        {S.models.oauthSubmitCode}
+      </Button>
+    ) : (
+      <Button variant="primary" disabled={flow === null} onClick={openAuthorizePage}>
+        {S.models.oauthAuthorize}
+      </Button>
+    );
+
+  return (
+    <Modal
+      open
+      title={S.models.oauthTitle(provider.label)}
+      onClose={onClose}
+      footer={
+        // Done is an outcome, not a choice: a "cancel" beside it would offer to undo a key that
+        // is already written.
+        phase === "done" ? (
+          <Button onClick={onClose}>{S.common.close}</Button>
+        ) : (
+          <>
+            <Button onClick={onClose}>{S.common.cancel}</Button>
+            {primary}
+          </>
+        )
+      }
+    >
+      <div className="space-y-3">
+        {phase === "done" ? (
+          <p className="text-sm text-gray-700 dark:text-gray-300">
+            {S.models.oauthAppliedBody(provider.label, applied)}
+          </p>
+        ) : (
+          <p className="text-sm text-gray-700 dark:text-gray-300">
+            {S.models.oauthIntro(provider.label, count)}
+          </p>
+        )}
+        {phase !== "done" && manual && (
+          <>
+            <Button variant="ghost" disabled={flow === null} onClick={openAuthorizePage}>
+              <GlyphIcon d={SIGN_IN_ICON} size={13} />
+              {S.models.oauthAuthorize}
+            </Button>
+            <Input
+              size="sm"
+              label={S.models.oauthCodeLabel}
+              hint={S.models.oauthManualHint}
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="font-mono"
+              autoComplete="off"
+            />
+          </>
+        )}
+        {phase === "waiting" && !manual && (
+          <p className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">
+            <span className="inline-block h-2.5 w-2.5 shrink-0 animate-spin rounded-full border border-current border-t-transparent" />
+            {S.models.oauthWaiting}
+          </p>
+        )}
+        {error !== null && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
+        {phase !== "done" && (
+          <button
+            type="button"
+            onClick={() => setManual((v) => !v)}
+            className="text-xs text-brand-600 underline-offset-2 hover:underline dark:text-brand-300"
+          >
+            {manual ? S.models.oauthCallbackSwitch : S.models.oauthManualSwitch}
+          </button>
         )}
       </div>
     </Modal>

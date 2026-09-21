@@ -13,7 +13,9 @@
  * icon, hover shows the hit rate = cache hit ÷ input), this round's output,
  * plus tool-call count / cost / duration / output TPS. The conversation
  * page's stats row only gives input/output totals — cache composition and
- * this kind of debugging detail belongs here.
+ * this kind of debugging detail belongs here. Every figure, cost included, is
+ * the server's: the analysis prices each round with the cost center's rule,
+ * so the file's total is what the toolbar shows for the same requests.
  *
  * Task attribution: model segments/tool spans carry their own taskIndex
  * (computed by the server), and messages fall into a Task's time range by
@@ -24,7 +26,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { OmniMessage } from "@prismshadow/penguin-core/omnimessage";
 import type {
-  ModelsResponse,
   TraceAnalysisResponse,
   TraceModelSegment,
   TraceOtherSpan,
@@ -169,11 +170,27 @@ function InputChip({ buckets }: { buckets: Buckets }) {
   );
 }
 
+/**
+ * The parenthesised API / tool breakdown printed after a duration, or the empty string when
+ * neither component has anything. The two are measurements of the same span, not a partition
+ * of it: a tool running in the background overlaps the model's decoding, while approval waits
+ * and harness overhead belong to neither — so they may exceed or fall short of the duration
+ * they follow, and neither is ever derived from the other.
+ */
+function durationSplit(apiMs: number, toolMs: number): string {
+  if (apiMs <= 0 && toolMs <= 0) return "";
+  return `${S.chat.statParenOpen}${S.chat.statElapsedSplit(
+    humanizeDuration(apiMs),
+    humanizeDuration(toolMs),
+  )}${S.chat.statParenClose}`;
+}
+
 export function TraceFileView({
   projectId,
   agentId,
   sessionId,
   index,
+  reloadSignal,
   highlight,
   onHighlight,
 }: {
@@ -181,6 +198,13 @@ export function TraceFileView({
   agentId: string;
   sessionId: string;
   index: number;
+  /**
+   * Bumped by the panel every time it re-lists (a re-show, or a turn settling while the panel
+   * is showing). Any change means "re-read this file": a Trace is APPENDED TO while the
+   * Session runs, so the same `index` at a larger size is the ordinary case and a load keyed
+   * on `index` alone would never re-run for it.
+   */
+  reloadSignal: number;
   highlight: TraceHighlight | null;
   onHighlight: (h: TraceHighlight | null) => void;
 }) {
@@ -190,7 +214,6 @@ export function TraceFileView({
   /** events' starting index within the file (pagination offset): used to align with analysis.tasks' index ranges. */
   const [eventsOffset, setEventsOffset] = useState(0);
   const [total, setTotal] = useState(0);
-  const [models, setModels] = useState<ModelsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(new Set());
   /** Message row pinned highlighted after a bar-click jump; auto-clears when its timer fires (independent of hover highlighting, and can stack with it). */
@@ -205,25 +228,39 @@ export function TraceFileView({
     [],
   );
 
-  useEffect(() => {
+  // Switching to a DIFFERENT file clears the view — back to the skeleton, with the collapsed
+  // rounds and the pinned row forgotten because they name rounds this file does not have.
+  // Reset during render (React's documented "adjust state when a prop changes" pattern), which
+  // is what keeps it out of the load effect below: that effect also runs for a REFRESH of the
+  // file already on screen, and blanking there would flash a skeleton, drop the highlight and
+  // reopen every round card the user collapsed, several times per run.
+  const fileKey = `${projectId}/${agentId}/${sessionId}/${index}`;
+  const [renderedFileKey, setRenderedFileKey] = useState(fileKey);
+  if (renderedFileKey !== fileKey) {
+    setRenderedFileKey(fileKey);
     setAnalysis(null);
     setEvents([]);
     setError(null);
     setCollapsed(new Set());
     setPinnedRow(null);
+  }
+
+  // Load the file, and re-load it whenever the panel's signal moves. Results overwrite what is
+  // on screen in place — an in-flight refresh keeps the current content readable, and its
+  // outcome is what clears or sets the error, since nothing was cleared up front.
+  useEffect(() => {
     let cancelled = false;
     Promise.all([
       api.getAgentTraceAnalysis(projectId, agentId, sessionId, index),
       api.getAgentTraceEvents(projectId, agentId, sessionId, index, 0, 1000),
-      api.getModels(projectId).catch(() => null),
     ])
-      .then(([a, e, m]) => {
+      .then(([a, e]) => {
         if (cancelled) return;
         setAnalysis(a);
         setEvents(e.events);
         setEventsOffset(e.offset);
         setTotal(e.total);
-        setModels(m);
+        setError(null);
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(apiErrorText(err));
@@ -231,32 +268,13 @@ export function TraceFileView({
     return () => {
       cancelled = true;
     };
-  }, [projectId, agentId, sessionId, index]);
+  }, [projectId, agentId, sessionId, index, reloadSignal]);
 
-  // Pricing for the session's Model (main session only; sub-session Tokens
-  // live in their own Trace and aren't part of this file): session_meta carries a paired
-  // reference (provider + model_id), matched against model config by that whole pair.
-  // A Trace whose session_meta has no provider is legacy data (core refuses to resume it
-  // for the same reason) — the model_id alone identifies nothing, since the same id can
-  // exist under several providers at different prices, so no pricing is shown rather than
-  // an arbitrary first match.
-  const pricing = useMemo(() => {
-    const meta = events.find((m) => m.type === "session_meta");
-    const ref = meta ? (meta.payload as { model_id?: string; provider?: string }) : undefined;
-    if (!ref?.model_id || !ref.provider) return undefined;
-    return models?.models.find((m) => m.modelId === ref.model_id && m.provider === ref.provider)
-      ?.pricing;
-  }, [events, models]);
-
-  const costOf = (b: Buckets): number | null => {
-    if (!pricing) return null;
-    return (
-      (b.cacheRead * pricing.cacheRead +
-        b.cacheWrite * pricing.cacheWrite +
-        b.output * pricing.output) /
-      1e6
-    );
-  };
+  // Cost is not priced here: the analysis carries each round's cost (and the file's), priced by
+  // the server with the cost center's own rule — the Project's current rates for the file's
+  // model, at the tier each Request's timestamp fell in — so what this file adds up to is what
+  // the conversation toolbar shows for the same requests. An unpriced model (or a legacy head
+  // naming no provider) simply carries no cost, and formatMoney renders that as a dash.
 
   // Session context window (the upper bound for each round's donut ring): read once from session_meta, falling back to 128000 if unconfigured.
   const contextMax = useMemo(() => {
@@ -364,7 +382,11 @@ export function TraceFileView({
     return { tasks, global: g, statsByTask, globalLlmMs: gLlm };
   }, [analysis, events, eventsOffset]);
 
-  if (error) return <p className="text-xs text-red-600 dark:text-red-400">{error}</p>;
+  // The error takes the whole view only while there is nothing to take it from: this re-reads
+  // on every settled turn now, so a blip mid-read would otherwise blank a file the user is in
+  // the middle of. With a file already rendered the failure is a line above it (below).
+  if (error !== null && analysis === null)
+    return <p className="text-xs text-red-600 dark:text-red-400">{error}</p>;
   if (!analysis) return <Skeleton className="h-40" />;
 
   // Duration is likewise "the sum across rounds" computed by the server over
@@ -412,6 +434,9 @@ export function TraceFileView({
 
   return (
     <div ref={rootRef} className="space-y-4">
+      {/* A re-read that failed: what follows is the last read that succeeded, so it may be a
+          turn or two behind. */}
+      {error !== null && <p className="text-xs text-red-600 dark:text-red-400">{error}</p>}
       {/* Global summary: split into three groups by nature (count / Token
           usage / duration·cost·TPS), separated by vertical rules — a dozen
           metrics laid out in one row would read as a blur of digits; grouping lets you spot the kind you want at a glance. */}
@@ -447,11 +472,14 @@ export function TraceFileView({
           <div>
             <SummaryRow
               label={S.common.cost}
-              value={formatMoney(costOf(global.buckets), currency)}
+              value={formatMoney(analysis.cost ?? null, currency)}
             />
             <SummaryRow
               label={S.chat.statElapsed}
-              value={humanizeDuration(Math.max(0, globalMs))}
+              value={`${humanizeDuration(Math.max(0, globalMs))}${durationSplit(
+                analysis.apiMs,
+                analysis.toolMs,
+              )}`}
             />
             {/* Global TPS = the output of every round (including compaction
                 rounds) ÷ the sum of LLM generation time, same scope as the
@@ -520,13 +548,13 @@ export function TraceFileView({
                 />
                 <StatChip
                   icon={STAT_ICONS.cost}
-                  value={formatMoney(costOf(tokens), currency)}
+                  value={formatMoney(st?.cost ?? null, currency)}
                   label={`${S.common.cost}（${currency}）`}
                 />
                 <StatChip
                   icon={STAT_ICONS.elapsed}
                   value={humanizeDuration(t.durationMs)}
-                  label={S.chat.statElapsed}
+                  label={`${S.chat.statElapsed}${durationSplit(st?.llmMs ?? 0, st?.toolMs ?? 0)}`}
                 />
                 <StatChip
                   icon={STAT_ICONS.tps}

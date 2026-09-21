@@ -35,6 +35,7 @@ import {
   assistantText,
   compactionBegin,
   compactionEnd,
+  addTokenCounts,
   emptyTokenCounts,
   isCompleteModelMessage,
   isSessionMeta,
@@ -48,7 +49,6 @@ import {
 import {
   buildContextSummaryText,
   buildTurnAbortedBlock,
-  downgradeGoalInput,
   extractSummary,
   buildTurnRetriedBlock,
   transcribeText,
@@ -60,12 +60,14 @@ import {
   userSteeringText,
 } from "../omnimessage/markers/index.js";
 import type {
+  ErrorCode,
   ApprovalDecision,
   CompactionMode,
   CompactionReason,
   OmniMessage,
   StopReason,
   TextPayload,
+  TextSender,
   ThinkingPayload,
   TokenCounts,
   TokenUsagePayload,
@@ -73,18 +75,24 @@ import type {
   ToolCallPayload,
 } from "../omnimessage/index.js";
 import type {
+  RunCutoff,
   ApproveFn,
+  PreToolUseFn,
+  PreToolUseOutcome,
   EnvironmentInterface,
   LLMInterface,
   LLMOutcome,
   ThinkingLevelName,
-} from "../interfaces.js";
+} from "../interfaces/index.js";
+import { MergeQueue, pumpOpener } from "../internal/merge-queue.js";
 
 /** Trace sink: `write` a complete/event/meta message; `rotate` starts a new file (compaction splits files). */
 export interface TraceSink {
   write(msg: OmniMessage): Promise<void>;
   /** Optional: start a new Trace file (index+1), used to record the new model context after compaction. */
   rotate?(): Promise<void>;
+  /** Optional: absolute path of the file the next `write` lands in (what stop hooks read the conversation from). */
+  currentPath?(): string;
 }
 
 /**
@@ -101,14 +109,46 @@ export interface CompactionSettings {
   prompt: string;
 }
 
-/** Result of one compaction run: status is a terminal state (completed / failed / aborted); carries the summary message when summarize succeeds. */
+/**
+ * A model context opened by {@link ContextEngineDeps.openNextContext} after a completed compaction:
+ * the fresh LLM object, plus what the opener re-read for it — the `session_meta` the rotated
+ * Trace file opens with (so that file's head describes the context it records) and the
+ * per-context engine settings. Every optional field absent means "the previous context's
+ * stays": an opener that could not re-read the Agent State returns the LLM alone.
+ */
+export interface OpenedContext {
+  llm: LLMInterface;
+  sessionMeta?: OmniMessage;
+  /** Maximum LLM turns per Task in this context; -1 removes the cap. */
+  maxTurns?: number;
+  /** Compaction settings of this context (thresholds, mode, Prompt). */
+  compaction?: CompactionSettings;
+}
+
+/** What {@link ContextEngineDeps.openNextContext} is called with. */
+export interface OpenContextOptions {
+  /**
+   * Publishes a record the opener produces while opening — the `mcp_connect_begin` /
+   * `mcp_connect_end` pair bracketing its MCP connect, and the `tool_list_ready` carrying the
+   * context's toolset. The engine yields each one live, in call order, and writes them at the
+   * head of the rotated Trace file right after the context's `session_meta`, so the new file
+   * is self-contained; an opener that emits nothing leaves the previous context's toolset
+   * record in place there.
+   */
+  emit: (msg: OmniMessage) => void;
+}
+
+/** Result of one compaction run: a StopReason terminal state (completed / aborted / retryable — abandoned, made up at the next trigger / fatal — needs a config change first); carries the summary message when summarize succeeds. */
 interface CompactionResult {
   status: StopReason;
   summary?: OmniMessage;
+  /** The failure's classified cause and detail (mirrors the compaction_end's error pair) — present on `retryable` / `fatal` ends. */
+  errorCode?: ErrorCode;
+  errorMessage?: string;
   /**
    * Whether at least one summarize attempt was **committed** by AgentHub (only a `completed`
-   * attempt commits — timeout/malformed end an incomplete stream and failed/auth/aborted throw
-   * or cut off before a clean end). The carry rule at every caller is a two-case binary on
+   * attempt commits — a `retryable` attempt ends an incomplete stream and fatal/aborted
+   * throw or cut off before a clean end). The carry rule at every caller is a two-case binary on
    * this flag (issue #85): committed → the input the caller folded in (mid-Task tool outputs,
    * or the carry-over a manual `compact()` folds in) now lives in the old LLM object's history
    * and must never be resent — strict providers reject the duplicates as stale tool_results;
@@ -130,12 +170,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Per-tool approval callback; defaults to denying everything (conservative, to avoid accidental approval when unattended). */
   approve?: ApproveFn;
-  /**
-   * Thinking level for this run's LLM requests (a per-turn parameter): forwarded to every
-   * `streamGenerate` of this run — reconnect retries included; compaction requests keep the
-   * construction-time default (no override). Omitted = the LLM object's default.
-   */
-  thinkingLevel?: ThinkingLevelName;
+  /** Pre-tool-use hook consult, called before `approve` for each complete tool_call; its events are recorded on the stream, its decision applied (see {@link PreToolUseFn}). */
+  preToolUse?: PreToolUseFn;
 }
 
 /**
@@ -157,7 +193,7 @@ export interface EngineInitialState {
    * after a restart — both have zero turns and are not the same message to a user.
    */
   fromCompaction?: boolean;
-  /** Carried-over Session cumulative token counts (handed to the new object when compaction swaps it in). */
+  /** Carried-over Session cumulative token counts (the engine resumes its own accumulator from them). */
   sessionTokens?: TokenCounts;
   /** Most recent token_usage's request.total (the context usage figure, keeps compaction threshold checks continuous). */
   lastRequestTotal?: number;
@@ -172,7 +208,7 @@ export interface ContextEngineDeps {
   trace?: TraceSink;
   /** Engine initial state (derived by replaying Trace on Session resumption). */
   initialState?: EngineInitialState;
-  /** Maximum LLM turns for a single Task; -1 removes the cap. Omitted means -1 too — the agent-config default and the SDK fallback agree (unlimited). */
+  /** Maximum LLM turns for a single Task in the first context; -1 removes the cap. Omitted means -1 too — the agent-config default and the SDK fallback agree (unlimited). A context `openNextContext` opens may bring its own. */
   maxTurns?: number;
   /**
    * Maximum automatic retries for LLM timeout/reconnect within a single run. Defaults
@@ -181,6 +217,14 @@ export interface ContextEngineDeps {
    * recovery window instead of five retries burning out in about a second (issue #218).
    */
   maxReconnects?: number;
+  /**
+   * Absolute ceiling on the attempts a single turn may make, counting every attempt whether
+   * or not it received anything. Defaults to 20. It only binds once received content has
+   * reset the consecutive ladder (`maxReconnects`) at least once, and exists solely to keep
+   * that reset from turning an endpoint that streams a few tokens and drops into an endless
+   * retry loop.
+   */
+  maxTurnAttempts?: number;
   /**
    * Exponential backoff base (ms): the wait before reconnect retry N is
    * `base × 2^(N−1)`, capped at `reconnectBackoffMaxMs` (see reconnectDelayMs).
@@ -192,7 +236,7 @@ export interface ContextEngineDeps {
   /**
    * Maximum retries for a failing compaction request — one budget for every failure kind:
    * the transport statuses (see RETRY_STATUSES) and a committed response that isn't a usable
-   * summary (empty, or tool calls) all draw from it; only `auth` stops without retrying.
+   * summary (empty, or tool calls) all draw from it; only `fatal` stops without retrying.
    * Defaults to the shared `maxReconnects`: a compaction request is an ordinary LLM request
    * and deserves the same patience (issue #170 — the earlier tighter budget made a
    * struggling provider fail compaction fast, and a session whose every turn re-triggers
@@ -201,22 +245,48 @@ export interface ContextEngineDeps {
    */
   compactionMaxReconnects?: number;
   /**
-   * Creates a new LLM object after compaction (a fresh model context); the argument is the
-   * current Session cumulative token counts, for the new object to carry forward
-   * (token_usage.session stays continuous across compaction). Context compaction is
-   * unavailable if this is not provided.
+   * Opens a fresh model context after compaction: the new LLM object, plus whatever the
+   * opener re-read for the new context — its session_meta and its engine settings (see
+   * {@link OpenedContext}) — and, through `opts.emit`, the records it produced while opening
+   * (see {@link OpenContextOptions}). May rebuild the toolset and connect MCP servers, hence
+   * possibly async and possibly slow; the engine yields the emitted records live meanwhile.
+   * Session token continuity is the engine's own bookkeeping — it seeds the returned LLM's
+   * `sessionTokens` itself. Context compaction is unavailable if this is not provided.
    */
-  createLLM?: (sessionTokens: TokenCounts) => LLMInterface;
-  /** Context compaction settings; only takes effect if provided together with `createLLM`. */
+  openNextContext?: (opts: OpenContextOptions) => OpenedContext | Promise<OpenedContext>;
+  /** The first context's compaction settings; only takes effect if provided together with `openNextContext`. A context `openNextContext` opens may bring its own. */
   compaction?: CompactionSettings;
-  /** This Session's session_meta message; written at the start of the new Trace file after compaction splits it. */
+  /**
+   * Live compaction settings, re-read at every point the engine consults them for a decision:
+   * the post-request checkpoint (threshold and turn count), and the start of a compaction
+   * (mode and prompt). This is what takes compaction configuration out of the strict tier —
+   * an edit saved to the Agent's config reaches a running Session at its next checkpoint
+   * instead of waiting for a rotation.
+   *
+   * Refreshes an existing baseline; it never creates one. An embedder that supplies only
+   * `compaction` keeps today's fixed-per-context behaviour, and one that supplies neither has
+   * no compaction at all — so whether compaction is *configured* stays a constant of the
+   * Session, which is what `compactability()` may answer synchronously.
+   *
+   * The provider is expected to be cheap enough to call once per checkpoint (the Agent's caches
+   * by the config file's identity on disk). A read that throws leaves the previous settings in
+   * force and is logged once: a config file that briefly cannot be read must not end a run.
+   */
+  readCompaction?: () => CompactionSettings | Promise<CompactionSettings>;
+  /**
+   * The first context's session_meta message: written at the start of each Trace file a
+   * compaction's rotation opens, until an `openNextContext` result brings the meta of the context
+   * it opened — from then on that one is written, so every file's head describes its own
+   * context.
+   */
   sessionMeta?: OmniMessage;
   /**
-   * This Session's tool_list_ready event (the resolved toolset). Written once right after
-   * the first run's input (following `bootstrapRecords`), and rewritten right after
-   * sessionMeta on each post-compaction Trace file — every file's tool record stays
-   * self-contained. Held here alone; deliberately NOT part of `bootstrapRecords`, so the
-   * one message isn't carried twice.
+   * The first context's tool_list_ready event (the resolved toolset). Written once right
+   * after the first run's input (following `bootstrapRecords`), and again right after
+   * sessionMeta on each Trace file a compaction's rotation opens — until an `openNextContext`
+   * emits the records of the context it opened, which take its place there — so every
+   * file's tool record stays self-contained. Held here alone; deliberately NOT part of
+   * `bootstrapRecords`, so the one message isn't carried twice.
    */
   toolList?: OmniMessage;
   /**
@@ -244,8 +314,11 @@ export interface ContextEngineDeps {
    * drains at every input-assembly point — run start included — yielding each message to the
    * output stream and writing it to Trace (like steering, this text never reached the
    * consumer any other way); `pending` is the boundary peek that keeps a discard/summary
-   * from ending the run while notices still wait. Absent = no notice source (tests,
-   * standalone embedders).
+   * from ending the run while notices still wait. This drain IS the steering delivery path:
+   * the source builds each message with `delivery: steering` on its block, marking it as
+   * injected into an already-started Task rather than a task-starting input (only the host's
+   * idle take produces the unstamped form). Absent = no notice source (tests, standalone
+   * embedders).
    */
   backgroundNotices?: { drain(): OmniMessage[]; pending(): number };
 }
@@ -311,112 +384,51 @@ interface TurnResult {
   toolCalls: OmniMessage<ToolCallPayload>[];
   /** Complete thinking/text segments produced by the model this turn (including partial segments finalized on interruption), for carry-over flattening. */
   assistantSegments: OmniMessage[];
+  /**
+   * Whether this attempt received anything at all from the LLM stream. It is what the
+   * reconnect loop resets its ladder on: one message is proof the connection was established
+   * and the model was producing. Deliberately wider than the collected arrays — a drop
+   * mid-tool-call synthesizes a tool_call that is never dispatched and so never reaches
+   * `toolCalls`, yet those bytes did arrive.
+   */
+  receivedContent: boolean;
   /** Terminal state of this turn's LLM request (completed / failed / aborted / timeout / malformed). */
   outcome: LLMOutcome;
 }
 
 /**
- * Merge queue: lets multiple concurrent producers (the LLM stream consumer + several tool
- * executions) push OmniMessage entries; a single consumer (run's generator) pulls and
- * yields them in push order. Finishes once all producers are done and the queue is drained.
- * Docs: /docs/message-flow § "The merge point: MergeQueue".
+ * A turn's retry bookkeeping, threaded into `runTurn` so its `request_end` can announce the
+ * next attempt's planned backoff. `attempts` counts every attempt the turn has made so far
+ * (the ordinal hosts render, and what the absolute ceiling measures); `consecutive` counts
+ * only the tail of them that came back having received nothing — the backoff rung, and what
+ * `maxReconnects` measures. The two diverge as soon as an attempt receives content: see the
+ * reconnect loop in runToCompletion.
  */
-class MergeQueue {
-  private items: OmniMessage[] = [];
-  private producers = 0;
-  private wake: (() => void) | null = null;
-
-  /** Registers a producer. */
-  addProducer(): void {
-    this.producers += 1;
-  }
-
-  /** Deregisters a producer (its stream has finished). */
-  removeProducer(): void {
-    this.producers -= 1;
-    this.signal();
-  }
-
-  /** Pushes a message and wakes the consumer. */
-  push(msg: OmniMessage): void {
-    this.items.push(msg);
-    this.signal();
-  }
-
-  private signal(): void {
-    if (this.wake) {
-      const w = this.wake;
-      this.wake = null;
-      w();
-    }
-  }
-
-  /** Takes the next message; waits if empty but producers remain; returns null if empty and no producers remain. */
-  async next(): Promise<OmniMessage | null> {
-    for (;;) {
-      if (this.items.length > 0) return this.items.shift()!;
-      if (this.producers === 0) return null;
-      await new Promise<void>((resolve) => {
-        this.wake = resolve;
-      });
-    }
-  }
+interface TurnRetryState {
+  attempts: number;
+  consecutive: number;
 }
 
 /**
- * Rewrites a dead goal's round input before carry-over re-sends it.
- *
- * How such a message gets here: a goal round is interrupted (user stop, LLM failure,
- * reconnect exhaustion) → the interruption also ends the whole goal → yet the engine still
- * holds that round's input in pendingCarryOver and will prepend it to the NEXT task's
- * request. Without this rewrite the model would receive the full protocol block as if it
- * were current instructions and likely resume chasing the dead objective instead of the
- * user's new task:
- *
- *     [goal]
- *     round: 1
- *     This message was sent automatically by goal mode: work toward the objective …
- *     … GOAL.yaml path and status rules, completion/blocked audits …
- *     [/goal]
- *
- *     make all tests pass
- *
- * The rewrite keeps the context but kills the instructions:
- *
- *     [goal round 1 of an ended goal run — protocol omitted; do not act on it]
- *     make all tests pass
- *
- * Only user text that parses as a goal round is touched — tool outputs (the pairing
- * carry-over), events, and plain user text pass through unchanged. Applied at the two
- * carry-over CONSUMER sites (next-run input assembly, manual-compact summarize) rather
- * than at each hold site, which also covers carry-over rebuilt by resume; the
- * [turn_aborted] transcript path is handled separately at transcription time
- * (buildTurnAbortedText). The downgrade itself lives in markers/goal-block.ts.
- */
-function downgradeCarriedGoalInput(msg: OmniMessage): OmniMessage {
-  const p = msg.payload as { type?: string; role?: string; text?: string };
-  if (msg.type !== "model_msg" || p.type !== "text" || p.role !== "user" || !p.text) return msg;
-  const downgraded = downgradeGoalInput(p.text);
-  if (downgraded === p.text) return msg;
-  return { ...msg, payload: { ...msg.payload, text: downgraded } as OmniMessage["payload"] };
-}
-
-/**
- * LLM outcomes that reconnect in-run — everything but `auth`, which cannot be retried into
- * working, and a `failed` carrying `permanent: true` (a deterministic client-side rejection,
- * see LLMOutcome.permanent), which the turn loop aborts on before consulting this set.
- * `failed` is otherwise included on purpose: the classifier producing it is an allowlist of
- * known transport codes and message vocabulary, so a gateway phrasing a transient fault its
- * own way lands here; retrying a genuinely permanent error costs the ladder and ends the same
- * way, while aborting a transient one destroys the turn.
+ * LLM outcomes that reconnect in-run: exactly `retryable`. The classification lives in the
+ * LLM interface (see LLMOutcome) — transport drops, timeouts, 408/429/5xx, malformed
+ * responses and everything unclassifiable come back `retryable`, while definitive provider
+ * rejections and credential failures come back `fatal` and the turn loop aborts on them
+ * before consulting this set.
  *
  * Both loops retry the same set on the same backoff ladder, and by default with the same
  * budget: compaction runs on `compactionMaxReconnects`, which follows `maxReconnects` unless
  * set explicitly (issue #170 — a compaction request is an ordinary LLM request and gets the
  * turn loop's patience; compaction additionally routes a committed-but-unusable summary
  * through the same budget, see summarizeContext).
+ *
+ * One rule is the turn loop's alone: received content resets its ladder. Compaction cannot
+ * borrow it precisely because of that extra class — its budget also covers responses that
+ * were committed but unusable (an empty summary, or tool calls), where "produced content" is
+ * not evidence of progress at all, and resetting on it would turn issue #83's guard into a
+ * loop that re-asks a model already answering wrong, at maximum context, forever.
  */
-const RETRY_STATUSES: readonly StopReason[] = ["failed", "timeout", "malformed"];
+const RETRY_STATUSES: readonly StopReason[] = ["retryable"];
 
 /**
  * Delay before reconnect attempt N (1-based): exponential growth from `base` with a hard
@@ -434,22 +446,50 @@ export function reconnectDelayMs(base: number, max: number, attempt: number): nu
 }
 
 export class ContextEngine {
-  private readonly maxTurns: number;
+  /** Per-context settings: the first context's from the deps, then whatever each opened context brings (see `startNewContext`). */
+  private maxTurns: number;
+  /** Compaction settings in force. Baseline per context (deps, then each opened context), and re-read from `deps.readCompaction` at every checkpoint in between. */
+  private compaction: CompactionSettings | undefined;
+  /** Whether a `readCompaction` failure has already been reported; one line per Session, not one per checkpoint. */
+  private compactionReadWarned = false;
   private readonly maxReconnects: number;
+  private readonly maxTurnAttempts: number;
   private readonly reconnectBackoffMs: number;
   private readonly reconnectBackoffMaxMs: number;
   private readonly compactionMaxReconnects: number;
   /** Interruption cleanup: content to resend generated when the previous run was aborted, held on the engine across runs. */
   private pendingCarryOver: OmniMessage[] = [];
-  /** Current LLM object; swapped for a new one created by `createLLM` after a successful compaction (a fresh model context). */
+  /** Current LLM object; swapped for the one `openNextContext` returns after a successful compaction (a fresh model context). */
   private llm: LLMInterface;
+  /**
+   * session_meta of the current context, written at the head of the Trace file the deferred
+   * rotation opens (see `write`): the first context's at construction, then whatever meta each
+   * `openNextContext` result brings — a context that brought none keeps the previous one.
+   */
+  private contextMeta: OmniMessage | undefined;
+  /**
+   * The records written right after `contextMeta` at that rotation — the context's toolset
+   * record and, when it connected MCP servers, the connect pair before it: the first context's
+   * `toolList` at construction, then what each `openNextContext` emitted — a context that emitted
+   * nothing keeps the previous records.
+   */
+  private contextRecords: OmniMessage[];
   /** Session cumulative turn count: counted per LLM Request that produces token_usage, across Tasks; reset to zero after compaction completes. */
   private sessionTurns = 0;
   /** Whether the current context was produced by a compaction (`startNewContext`); this flag becomes meaningless once a new completed turn occurs. */
   private fromCompaction = false;
+  /**
+   * The Session's current thinking level — the soft-limited runtime parameter as
+   * engine-owned state: `setThinkingLevel` (fed by the `Session.thinkingLevel` setter) moves it
+   * mid-context, and every subsequent turn request carries it as the per-request override.
+   * Undefined = no pin: the LLM object's construction default (the context's opening base)
+   * applies. Compaction requests ignore it and keep the context's base — their prefix must
+   * stay byte-identical at the moment the context is largest.
+   */
+  private thinkingLevel?: ThinkingLevelName;
   /** Most recent token_usage's request.total, i.e. the current context usage figure. */
   private lastRequestTotal = 0;
-  /** Most recent token_usage's session cumulative counts, handed to the new LLM object when compaction swaps it in. */
+  /** The Session-cumulative token series — engine-owned: accumulated from each token_usage's request counts and stamped onto the message before it is yielded or written (the LLM's lifetime is one context; the engine's is the Session). */
   private lastSessionTokens: TokenCounts = emptyTokenCounts();
   /** Summary produced by a Task-boundary compaction: used as the prefix of the next `run` input (merged with the next user Prompt). */
   private pendingSummary: OmniMessage | null = null;
@@ -506,10 +546,14 @@ export class ContextEngine {
     this.pendingBootstrapRecords = deps.bootstrapRecords ?? null;
     this.maxTurns = deps.maxTurns ?? -1;
     this.maxReconnects = deps.maxReconnects ?? 5;
+    this.maxTurnAttempts = deps.maxTurnAttempts ?? 20;
     this.reconnectBackoffMs = deps.reconnectBackoffMs ?? 2000;
     this.reconnectBackoffMaxMs = deps.reconnectBackoffMaxMs ?? 30_000;
     this.compactionMaxReconnects = deps.compactionMaxReconnects ?? this.maxReconnects;
+    this.compaction = deps.compaction;
     this.llm = deps.llm;
+    this.contextMeta = deps.sessionMeta;
+    this.contextRecords = deps.toolList ? [deps.toolList] : [];
     // Session resumption: apply the initial state derived from replay.
     const init = deps.initialState;
     if (init) {
@@ -523,6 +567,11 @@ export class ContextEngine {
     }
   }
 
+  /** Moves the Session's thinking level mid-context (see the `thinkingLevel` field); applies from the next turn request. */
+  setThinkingLevel(level: ThinkingLevelName): void {
+    this.thinkingLevel = level;
+  }
+
   /**
    * Runs a Task to completion, streaming out OmniMessage. `newMessages` is this call's
    * Prompt (only the newly added input, not the full history — history is maintained by the
@@ -530,12 +579,17 @@ export class ContextEngine {
    * per-tool approval callback.
    * Docs: /docs/agent-loop § "The loop at a glance".
    */
-  async *run(newMessages: OmniMessage[], opts?: RunOptions): AsyncGenerator<OmniMessage> {
+  async *run(
+    newMessages: OmniMessage[],
+    opts?: RunOptions,
+  ): AsyncGenerator<OmniMessage, RunCutoff | null> {
     // Steering window: only while this generator is being driven. The finally also covers
     // abort/failure exits — anything still queued is discarded (see steeringQueue).
     this.taskRunning = true;
     try {
-      yield* this.runToCompletion(newMessages, opts);
+      // The return value says how the run ended (yield* propagates it): null = ran to
+      // completion; a RunCutoff = ended early, with the terminal record's error pair.
+      return yield* this.runToCompletion(newMessages, opts);
     } finally {
       this.taskRunning = false;
       this.steeringQueue = [];
@@ -616,11 +670,17 @@ export class ContextEngine {
     const fold = input.some(isImageMessage) ? this.deps.foldInputImages : undefined;
     const messages = fold ? await fold(input) : input;
     const texts: string[] = [];
+    // The delivered [user_steering] message keeps the queued input's sender: a parent agent
+    // steering its child (input_subagent) records as "parent_agent" in the child's Trace,
+    // while human steering keeps the field absent — origin stays a structural fact.
+    let sender: TextSender | undefined;
     const rest: OmniMessage[] = [];
     for (const msg of messages) {
-      const p = msg.payload as { type?: string; role?: string; text?: string };
-      if (p.type === "text" && p.role === "user") texts.push(p.text ?? "");
-      else rest.push(msg);
+      const p = msg.payload as { type?: string; role?: string; text?: string; sender?: TextSender };
+      if (p.type === "text" && p.role === "user") {
+        texts.push(p.text ?? "");
+        sender ??= p.sender;
+      } else rest.push(msg);
     }
     // `foldInputImages` is public API, so a third-party adapter can return something else, and
     // both ways it can break lose the picture: an image that survived the fold goes to the one
@@ -630,27 +690,25 @@ export class ContextEngine {
     if (fold && (rest.some(isImageMessage) || texts.length === 0)) {
       throw new Error("foldInputImages must return the input's images folded into a user text.");
     }
-    return [userText(userSteeringText(texts.join("\n\n"))), ...rest];
+    return [userText(userSteeringText(texts.join("\n\n")), sender), ...rest];
   }
 
   /** The actual Task loop behind `run` (split out so run's finally can close the steering window on every exit path). */
   private async *runToCompletion(
     newMessages: OmniMessage[],
     opts?: RunOptions,
-  ): AsyncGenerator<OmniMessage> {
+  ): AsyncGenerator<OmniMessage, RunCutoff | null> {
     const signal = opts?.signal;
     // Default approval policy: deny (conservative). CLI/Web will inject a real callback (interactive or permission-mode based).
     const approve: ApproveFn = opts?.approve ?? (async () => "deny");
-    // Per-turn thinking level: applies to each of this run's LLM requests (reconnects included);
-    // compaction requests are out of scope and keep the LLM default.
-    const thinkingLevel = opts?.thinkingLevel;
+    const preToolUse = opts?.preToolUse;
 
     // Merge the Task-boundary compaction summary (the new context's first input, merged with
     // this Prompt), the carry-over left over from the last interruption, and this call's new
     // input, to form this Request's input.
     const summary = this.pendingSummary;
     this.pendingSummary = null;
-    const carryOver = this.pendingCarryOver.map(downgradeCarriedGoalInput);
+    const carryOver = this.pendingCarryOver;
     this.pendingCarryOver = [];
     const prefix = summary ? [summary, ...carryOver] : carryOver;
     const input = prefix.length ? [...prefix, ...newMessages] : newMessages;
@@ -679,8 +737,8 @@ export class ContextEngine {
       // multimodal input isn't lost. The message is already written to Trace, so it won't be
       // rewritten on the next send.
       this.pendingCarryOver = input;
-      yield* this.emitAbort("aborted by user");
-      return;
+      yield* this.emitAbort("user_abort");
+      return { kind: "abort", errorCode: "user_abort" };
     }
 
     let turnCount = 0;
@@ -705,15 +763,15 @@ export class ContextEngine {
         // (400, see issue #33).
         this.pendingCarryOver = nextInput;
         yield* this.emitMaxTurns();
-        return;
+        return { kind: "max_turns" };
       }
       turnCount += 1;
 
       // This turn's input. The safety invariant behind resending it: **no retryable attempt
       // is ever committed to AgentHub's history**. AgentHub appends a turn to `_history` only
       // after its stream has been consumed to the end and validated, so every abnormal exit —
-      // `timeout`, `malformed` and `failed` alike, whether the stream was cut, the payload
-      // failed to parse, or the request was rejected outright — leaves history untouched.
+      // whether the stream was cut, the payload failed to parse, or the request was rejected
+      // outright — leaves history untouched.
       // Nothing can therefore be duplicated or left as an unanswered tool_use by a reconnect;
       // that is what makes it safe to resend this turn's input unchanged, appending a
       // `[turn_retried]` block carrying what the failed attempt already produced — the model
@@ -723,7 +781,11 @@ export class ContextEngine {
       // GenerativeModel precisely so it never reaches this loop.)
       const failedTurns: TurnResult[] = [];
       let attemptInput = nextInput;
-      let reconnects = 0;
+      // Two counters, because the ladder and the ceiling answer different questions (see
+      // TurnRetryState): `attempts` is every attempt this turn has made, `consecutive` only
+      // the tail that received nothing. Both live and die with the turn.
+      let attempts = 0;
+      let consecutive = 0;
       let turn: TurnResult;
 
       for (;;) {
@@ -732,76 +794,81 @@ export class ContextEngine {
         // it decides retry/resend purely from `outcome`. The retry count so far is threaded
         // in so the turn's request_end can announce the planned backoff (retry_in_ms) —
         // the counter lives in this loop while the event is built inside the turn.
-        turn = yield* this.runTurn(attemptInput, approve, signal, thinkingLevel, reconnects);
+        turn = yield* this.runTurn(
+          attemptInput,
+          approve,
+          signal,
+          { attempts, consecutive },
+          preToolUse,
+        );
+        attempts += 1;
 
         // User interruption (the LLM stream was aborted, outcome=aborted, or `signal` fired
         // during tool execution): stop and hand control back to the user.
         if (signal?.aborted || turn.outcome.status === "aborted") {
           this.pendingCarryOver = this.buildCarryOver(attemptInput, turn);
-          yield* this.emitAbort("aborted by user");
-          return;
+          yield* this.emitAbort("user_abort");
+          return { kind: "abort", errorCode: "user_abort" };
         }
-        // `auth` is the one status that stops the run: a rejected credential cannot be retried
-        // into working, and hosts read it off the turn's request_end to gate input. Everything
-        // else — `failed` included — goes to the reconnect loop below.
-        if (turn.outcome.status === "auth") {
+        // `fatal` stops the run: a definitive provider rejection, a dead credential, or a
+        // deterministic client-side rejection — the identical request can never succeed, so
+        // the ladder would only delay the actionable message the outcome already carries.
+        // No abort event: abort marks a user interruption, and the already-written
+        // request_end (status `fatal`, `error_message`, no `retry_in_ms`) is the terminal
+        // record frontends and observability read.
+        if (turn.outcome.status === "fatal") {
           this.pendingCarryOver = this.buildCarryOver(attemptInput, turn);
-          yield* this.emitAbort(`llm request error: ${turn.outcome.errorMessage ?? "unknown"}`);
-          return;
-        }
-        // A permanent `failed` is the other non-retried terminal: a deterministic
-        // client-side rejection thrown before any network I/O (fast_mode on a model
-        // without a fast tier — see LLMOutcome.permanent), where the identical request can
-        // never succeed and the fix is a config change. The general retry-everything
-        // rationale below doesn't apply: this isn't a gateway phrasing a transient fault
-        // its own way, it's AgentHub's own typed error, so the ladder would only delay the
-        // actionable message.
-        if (turn.outcome.status === "failed" && turn.outcome.permanent) {
-          this.pendingCarryOver = this.buildCarryOver(attemptInput, turn);
-          yield* this.emitAbort(`llm request error: ${turn.outcome.errorMessage ?? "unknown"}`);
-          return;
+          return {
+            kind: "llm_failure",
+            ...(turn.outcome.errorCode !== undefined ? { errorCode: turn.outcome.errorCode } : {}),
+            ...(turn.outcome.errorMessage !== undefined
+              ? { errorMessage: turn.outcome.errorMessage }
+              : {}),
+          };
         }
         // Completed normally.
         if (turn.outcome.status === "completed") break;
 
-        // failed / timeout / malformed remain: reconnect automatically within the same run.
-        //
-        // `failed` retries too, even though the classifier judged it non-transient. That
-        // judgement is a hint, not a verdict: it is an allowlist of known network codes,
-        // statuses and message vocabulary, so every gateway that phrases a transient failure
-        // its own way falls through it — `Upstream HTTP/2 stream failed
-        // (upstream_http2_stream_error)` is plainly a transport fault and matched nothing.
-        // Retrying a genuinely permanent error costs the ladder and then ends the same way;
-        // aborting a transient one destroys the turn. So the *classification* stays honest
-        // (`failed` is still recorded as a real failure, not relabelled a timeout) while the
-        // *policy* retries it. Only `auth` is terminal, above.
+        // `retryable` remains: reconnect automatically within the same run. The class is
+        // deliberately wide — the LLM interface sends every unclassifiable error here,
+        // because its fatal detector is an allowlist and a gateway phrasing a transient
+        // fault its own way (`Upstream HTTP/2 stream failed (upstream_http2_stream_error)`)
+        // must keep its retries; the concrete failure rides on errorMessage.
         //
         // When retries are exhausted or the backoff is interrupted, the retry input is held
         // as-is as carry-over (the original input is already written to Trace, so it isn't
         // rewritten). The frontend surfaces the retry process and count via
-        // request_end(failed|timeout|malformed) followed by the next request_begin.
+        // request_end(retryable) followed by the next request_begin.
         failedTurns.push(turn);
         attemptInput = this.withRetriedTurns(nextInput, failedTurns);
-        if (reconnects >= this.maxReconnects) {
+        // Received content resets the ladder. An attempt the stream sent anything to had a
+        // working connection and a model writing into it, so its drop is a fresh transport
+        // fault — not the n-th piece of evidence that this endpoint is unreachable. A socket
+        // that dies twice in one turn shouldn't add up to a reason to stop while
+        // `[turn_retried]` carries the accumulated output into every retry and the turn keeps
+        // inching forward. What bounds this is the ceiling below, not the ladder: an endpoint
+        // that streams a few tokens and drops, every single time, would otherwise be retried
+        // forever.
+        if (turn.receivedContent) consecutive = 0;
+        // Exhausted: give up without an abort event — abort marks a user interruption,
+        // and the last failure's request_end (status `retryable` with no `retry_in_ms`,
+        // since no retry is planned) is the terminal record frontends and observability
+        // read; `attempt` and `error_message` ride on it.
+        if (consecutive >= this.maxReconnects || attempts >= this.maxTurnAttempts) {
           this.pendingCarryOver = attemptInput;
-          // This reason is user-visible (the Web App's error panel, the CLI's abort line) and
-          // is what observability persists as the error message, so it has to read as a
-          // sentence: what gave out, then how many attempts it took, then — for the one class
-          // that carries provider words worth showing — the detail, last.
-          const reason =
-            turn.outcome.status === "malformed"
-              ? `malformed response failed after ${this.maxReconnects} retries`
-              : turn.outcome.status === "failed"
-                ? `llm request failed after ${this.maxReconnects} retries: ${turn.outcome.errorMessage ?? "unknown"}`
-                : `reconnect failed after ${this.maxReconnects} retries`;
-          yield* this.emitAbort(reason);
-          return;
+          return {
+            kind: "llm_failure",
+            ...(turn.outcome.errorCode !== undefined ? { errorCode: turn.outcome.errorCode } : {}),
+            ...(turn.outcome.errorMessage !== undefined
+              ? { errorMessage: turn.outcome.errorMessage }
+              : {}),
+          };
         }
-        reconnects += 1;
-        if (!(await this.backoff(reconnects, signal))) {
+        consecutive += 1;
+        if (!(await this.backoff(consecutive, signal))) {
           this.pendingCarryOver = attemptInput;
-          yield* this.emitAbort("aborted during reconnect backoff");
-          return;
+          yield* this.emitAbort("backoff_interrupted");
+          return { kind: "abort", errorCode: "backoff_interrupted" };
         }
       }
 
@@ -809,16 +876,21 @@ export class ContextEngine {
       // applies mid-Task — when runTurn returns, all of this turn's
       // tool results are ready and paired with their tool_call.
       const midTask = turn.toolOutputs.length > 0;
+      // The checkpoint is where compaction configuration is consulted, so it is where it is
+      // re-read: the threshold and turn count `compactionTrigger` compares against, and the
+      // `mode` picked from the same settings immediately below, are the values on disk right
+      // now rather than the ones this context opened with.
+      await this.refreshCompaction();
       const compactionReason = this.compactionTrigger();
       if (compactionReason) {
-        const mode = this.deps.compaction!.mode;
+        const mode = this.compaction!.mode;
         if (mode === "discard") {
           // Once discarded, the current Task can't continue: defer until the Task really
           // ends (mid-Task, or steering/notices still queued that must continue the loop).
           // The queues are only peeked here — delivery happens at the input assembly below.
           if (!midTask && this.steeringQueue.length === 0 && this.pendingNoticeCount() === 0) {
             yield* this.discardContext(compactionReason);
-            return;
+            return null;
           }
         } else {
           const result = yield* this.summarizeContext(
@@ -835,7 +907,7 @@ export class ContextEngine {
               // Task boundary: the summary is merged with the next user Prompt as the new
               // context's first input.
               this.pendingSummary = result.summary!;
-              return;
+              return null;
             }
             // Mid-Task: the summary itself becomes the new LLM object's first input (this
             // turn's tool results were already folded into the compaction request and absorbed
@@ -869,15 +941,22 @@ export class ContextEngine {
                 ...this.buildCarryOver(attemptInput, turn),
               ];
             }
-            yield* this.emitAbort(
-              result.status === "aborted" ? "aborted during compaction" : "compaction failed",
-            );
-            return;
+            // Only the user interruption is an abort; a failed compaction's terminal
+            // record is the compaction_end (status + error_message) already written.
+            if (result.status === "aborted") {
+              yield* this.emitAbort("compaction_interrupted");
+              return { kind: "abort", errorCode: "compaction_interrupted" };
+            }
+            return {
+              kind: "compaction_failure",
+              ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}),
+              ...(result.errorMessage !== undefined ? { errorMessage: result.errorMessage } : {}),
+            };
           }
           // Task boundary: the final reply has already streamed out. A user abort hands
           // control straight back; a failure falls through — queued steering may still
           // continue the loop, and the assembly below otherwise ends the run.
-          if (result.status === "aborted") return;
+          if (result.status === "aborted") return null;
         }
       }
 
@@ -885,21 +964,25 @@ export class ContextEngine {
       // (harness user messages) and steering ([user_steering] user messages) ride alongside
       // this turn's tool outputs (or alone as the continuation input when the turn produced
       // no tool calls, instead of ending the Task — subject to the max-turns guard at the
-      // top of the loop). Notices first; the user's own words come last.
+      // top of the loop). Notices first; the user's own words come last. The whole batch is
+      // user-side and reaches AgentHub as ONE user message (streamGenerate merges a
+      // request's input into a single UniMessage), so injections never put two adjacent
+      // user messages on the wire — the per-message granularity exists only in the
+      // OmniMessage stream and the Trace.
       const injected = [
         ...(yield* this.deliverBackgroundNotices()),
         ...(yield* this.deliverSteering()),
       ];
       // No tool_call this turn and nothing injected -> the Task ends (the final reply has
       // already been streamed out). A compaction stash, if any, rides the next run.
-      if (!midTask && injected.length === 0) return;
+      if (!midTask && injected.length === 0) return null;
       // Anything a failed boundary compaction stashed (synthesized repair outputs from
       // rejected attempts) rides the very next request, ahead of the turn outputs so
       // tool_results stay contiguous and first.
       const stashed = this.pendingCarryOver;
       this.pendingCarryOver = [];
       nextInput = [...stashed, ...turn.toolOutputs, ...injected];
-      if (nextInput.length === 0) return;
+      if (nextInput.length === 0) return null;
     }
   }
 
@@ -936,21 +1019,24 @@ export class ContextEngine {
    */
   compactability(): CompactAvailability {
     return compactAvailability({
-      configured: Boolean(this.deps.compaction && this.deps.createLLM),
+      configured: Boolean(this.compaction && this.deps.openNextContext),
       sessionTurns: this.sessionTurns,
       fromCompaction: this.fromCompaction,
     });
   }
 
   async *compact(opts?: { signal?: AbortSignal }): AsyncGenerator<OmniMessage> {
-    if (!this.deps.compaction || !this.deps.createLLM) return;
+    // The manual entry into a compaction, and the second place the live settings decide
+    // something: the `mode` below, and the prompt summarizeContext reads from them.
+    await this.refreshCompaction();
+    if (!this.compaction || !this.deps.openNextContext) return;
     // The current context has no completed LLM turns: nothing to compact, return immediately.
     // This also guards against two /compact calls in a row — the new context is empty right
     // after the previous compaction, so running again would overwrite the not-yet-consumed
     // pendingSummary with an "empty summary," permanently losing the only record of the prior
     // conversation.
     if (this.sessionTurns === 0) return;
-    if (this.deps.compaction.mode === "discard") {
+    if (this.compaction.mode === "discard") {
       this.pendingCarryOver = this.pendingCarryOver.filter(
         (m) => (m.payload as { type?: string }).type !== "tool_call_output",
       );
@@ -959,17 +1045,14 @@ export class ContextEngine {
     }
     // The carry seam is a clean binary on whether the compaction committed anything to
     // AgentHub (PR #87 review):
-    //   - nothing committed (every attempt timeout/malformed/failed/auth/aborted): the fold
+    //   - nothing committed (every attempt retryable/fatal/aborted): the fold
     //     never reached the model context — restore the prior carry-over **verbatim**. Zero
     //     committed attempts also means zero synthesized repairs, so there is no stash to
     //     interleave with (pinned by tests);
     //   - something committed: the carry-over is **consumed** — it lives in the committed
     //     history now and must never be resent; only the repair stash (unanswered tool_call
     //     pairing left by a final rejection, already in pendingCarryOver) remains pending.
-    // Dead-goal rounds are downgraded on the drained snapshot (goal mode's consumer-site
-    // rule): a no-commit restore keeps the downgraded copies — the downgrade is idempotent
-    // and every consumer applies it anyway, while non-goal messages keep their identity.
-    const folded = this.pendingCarryOver.map(downgradeCarriedGoalInput);
+    const folded = this.pendingCarryOver;
     this.pendingCarryOver = [];
     const result = yield* this.summarizeContext("manual", folded, opts?.signal);
     if (result.status === "completed") {
@@ -995,9 +1078,6 @@ export class ContextEngine {
     cap: number,
     retries: readonly StopReason[],
   ): number | undefined {
-    // A permanent failure is aborted on, never retried (see the turn loop): announcing a
-    // countdown for it would be a lie.
-    if (outcome.permanent) return undefined;
     if (!retries.includes(outcome.status)) return undefined;
     if (reconnectsSoFar >= cap) return undefined;
     return reconnectDelayMs(
@@ -1072,9 +1152,9 @@ export class ContextEngine {
     input: OmniMessage[],
     approve: ApproveFn,
     signal?: AbortSignal,
-    thinkingLevel?: ThinkingLevelName,
-    /** Retries already performed for this turn (from the caller's reconnect loop): lets request_end announce the NEXT attempt's planned backoff. */
-    reconnectsSoFar = 0,
+    /** This turn's retry bookkeeping from the caller's reconnect loop: lets request_end announce the NEXT attempt's planned backoff (and announce none once a budget is spent). */
+    retry: TurnRetryState = { attempts: 0, consecutive: 0 },
+    preToolUse?: PreToolUseFn,
   ): AsyncGenerator<OmniMessage, TurnResult> {
     const queue = new MergeQueue();
     // Tool outputs are collected in **completion order** (for streaming yield to the frontend);
@@ -1088,6 +1168,8 @@ export class ContextEngine {
     const assistantSegments: OmniMessage[] = [];
     // This turn's LLM terminal state: taken from streamGenerate's generator return value.
     let outcome: LLMOutcome = { status: "completed" };
+    // Set by the first message the stream yields (see TurnResult.receivedContent).
+    let receivedContent = false;
 
     // Driver task: consumes the LLM stream + approves one at a time + dispatches tool
     // execution. It is itself a producer.
@@ -1102,10 +1184,11 @@ export class ContextEngine {
         await this.write(startEvt);
         // Iterate manually to capture the generator's **return value** (LLMOutcome); LLM
         // guarantees it never throws.
+        const level = this.thinkingLevel;
         const gen = this.llm.streamGenerate({
           newMessages: input,
           ...(signal ? { signal } : {}),
-          ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+          ...(level !== undefined ? { thinkingLevel: level } : {}),
         });
         for (;;) {
           const res = await gen.next();
@@ -1116,18 +1199,28 @@ export class ContextEngine {
             // (the errors panel) can learn the real reason (e.g. a quota code). When the
             // engine will retry in-run, the planned backoff rides along as retry_in_ms
             // (the frontend's live countdown); absent on final failures and completions.
-            const retryInMs = this.plannedRetryDelayMs(
-              outcome,
-              reconnectsSoFar,
-              this.maxReconnects,
-              RETRY_STATUSES,
-            );
+            // Mirrors the reconnect loop exactly, or the announced countdown is a lie: an
+            // attempt that received content restarts the ladder at its first rung, and either
+            // budget running out means no retry is planned at all.
+            const retryInMs =
+              retry.attempts + 1 >= this.maxTurnAttempts
+                ? undefined
+                : this.plannedRetryDelayMs(
+                    outcome,
+                    receivedContent ? 0 : retry.consecutive,
+                    this.maxReconnects,
+                    RETRY_STATUSES,
+                  );
             const stopEvt = requestEnd(outcome.status, {
+              ...(outcome.errorCode !== undefined ? { errorCode: outcome.errorCode } : {}),
               ...(outcome.errorMessage !== undefined ? { errorMessage: outcome.errorMessage } : {}),
-              // The authoritative attempt ordinal (1-based, within this retry run); a clean
-              // first-try completion stays unstamped so the common case adds no noise.
-              ...(outcome.status !== "completed" || reconnectsSoFar > 0
-                ? { attempt: reconnectsSoFar + 1 }
+              // The authoritative attempt ordinal (1-based, within this retry run): the
+              // turn's TOTAL attempt count, which never rewinds when received content resets
+              // the backoff ladder — hosts render "attempt N", and a counter that went
+              // backwards mid-turn would read as a lost attempt. A clean first-try completion
+              // stays unstamped so the common case adds no noise.
+              ...(outcome.status !== "completed" || retry.attempts > 0
+                ? { attempt: retry.attempts + 1 }
                 : {}),
               ...(retryInMs !== undefined ? { retryInMs } : {}),
             });
@@ -1136,12 +1229,15 @@ export class ContextEngine {
             break;
           }
           const msg = res.value;
+          receivedContent = true;
+          // token_usage means "this Request completed normally": record the context usage /
+          // Session cumulative counts — stamped onto the message BEFORE it is yielded or
+          // written, so the stream and the Trace carry the Session series rather than the
+          // LLM's per-request stand-in — and increment the Session turn count (counted per
+          // LLM Request, across Tasks; used for compaction threshold checks).
+          if (this.observeTokenUsage(msg)) this.sessionTurns += 1;
           queue.push(msg);
           await this.write(msg);
-          // token_usage means "this Request completed normally": record the context usage /
-          // Session cumulative counts, and increment the Session turn count (counted per LLM
-          // Request, across Tasks; used for compaction threshold checks).
-          if (this.observeTokenUsage(msg)) this.sessionTurns += 1;
           // Collect complete thinking/text segments (including partial segments finalized on
           // interruption), for carry-over flatten.
           if (
@@ -1157,9 +1253,9 @@ export class ContextEngine {
           // added to this turn's ledger, and gets no paired output backfilled: such a tool_call
           // was never committed to history by AgentHub, so there's nothing to pair. This turn
           // must then end with a non-completed outcome (only interruption closure produces such
-          // a tool_call): a retryable outcome (failed/timeout/malformed) is cleaned up by
+          // a tool_call): a retryable outcome is cleaned up by
           // reconnect resending the flatten carry-over, while the run-ending ones
-          // (aborted/auth) exit directly.
+          // (aborted/fatal) exit directly.
           if (isCompleteModelMessage(msg) && msg.payload.type === "tool_call") {
             const tc = msg as OmniMessage<ToolCallPayload>;
             if (tc.payload.stop_reason !== "completed") continue;
@@ -1169,17 +1265,43 @@ export class ContextEngine {
             // Already interrupted: stop dispatching new tools, but keep consuming until the LLM
             // returns its outcome (the LLM will close out quickly and return aborted).
             if (signal?.aborted) continue;
+            // Pre-tool-use hooks (RunOptions.preToolUse, wired by the Session from the
+            // Agent's installed hook packages): consulted before the approval boundary,
+            // every answer recorded as a `hook` event in stream order. A throw collapses
+            // to no opinion — a broken hook must not decide anything.
+            let hooked: PreToolUseOutcome | null = null;
+            if (preToolUse) {
+              try {
+                hooked = await preToolUse(tc);
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                process.stderr.write(`[penguin] preToolUse consult threw: ${message}; ignoring.\n`);
+              }
+              if (hooked) {
+                for (const ev of hooked.events) {
+                  queue.push(ev);
+                  await this.write(ev);
+                }
+              }
+              if (signal?.aborted) continue;
+            }
             // The approval callback is injected externally (RunOptions.approve): any throw
             // collapses to deny (conservative), so the exception never escapes the engine —
             // otherwise it would propagate through session.run without building carry-over,
-            // leaving the already-committed tool_use unanswered.
+            // leaving the already-committed tool_use unanswered. A hook decision skips the
+            // callback: deny refuses without asking, allow approves without asking (the
+            // Session already gave the command policy the last word on an allow).
             let decision: ApprovalDecision;
-            try {
-              decision = await approve(tc);
-            } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
-              process.stderr.write(`[penguin] approve callback threw: ${message}; denying.\n`);
-              decision = "deny";
+            if (hooked?.decision === "deny" || hooked?.decision === "allow") {
+              decision = hooked.decision;
+            } else {
+              try {
+                decision = await approve(tc);
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                process.stderr.write(`[penguin] approve callback threw: ${message}; denying.\n`);
+                decision = "deny";
+              }
             }
             if (signal?.aborted) continue;
             // approve is a callback; context_engine emits its decision as an approval_decision
@@ -1191,12 +1313,15 @@ export class ContextEngine {
               // Denied: feed back an aborted output immediately, so the already-committed
               // tool_use never dangles. One fixed line either way — the wording names the
               // decider ("forbidden" is the command policy's answer, via the Session
-              // wrapper), and the approval_decision event above carries the decision itself.
+              // wrapper; a hook deny names the hook and carries its reason), and the
+              // approval_decision event above carries the decision itself.
               const denied = toolCallOutput({
                 output:
-                  decision === "forbidden"
-                    ? "Tool call denied by policy."
-                    : "Tool call denied by user.",
+                  hooked?.decision === "deny"
+                    ? `Tool call denied by the ${hooked.name ?? "pre_tool_use"} hook${hooked.reason ? `: ${hooked.reason}` : ""}.`
+                    : decision === "forbidden"
+                      ? "Tool call denied by policy."
+                      : "Tool call denied by user.",
                 toolCallId,
                 stopReason: "aborted",
               });
@@ -1243,7 +1368,7 @@ export class ContextEngine {
       const out = byId.get(id);
       if (out) orderedOutputs.push(out);
     }
-    return { toolOutputs: orderedOutputs, toolCalls, assistantSegments, outcome };
+    return { toolOutputs: orderedOutputs, toolCalls, assistantSegments, receivedContent, outcome };
   }
 
   /**
@@ -1307,7 +1432,7 @@ export class ContextEngine {
       const failed = toolCallOutput({
         output: `[tool error] ${message}`,
         toolCallId: toolCall.payload.tool_call_id,
-        stopReason: "failed",
+        stopReason: "fatal",
       });
       queue.push(failed);
       await this.write(failed);
@@ -1322,13 +1447,13 @@ export class ContextEngine {
     const partials = [
       partialText("start"),
       partialText("delta", text),
-      partialText("stop", "", "failed"),
+      partialText("stop", "", "fatal"),
     ];
     for (const partial of partials) {
       yield partial;
       await this.write(partial);
     }
-    const note = assistantText(text, "failed");
+    const note = assistantText(text, "fatal");
     yield note;
     await this.write(note);
   }
@@ -1336,6 +1461,32 @@ export class ContextEngine {
   // -------------------------------------------------------------------------
   // Context compaction
   // -------------------------------------------------------------------------
+
+  /**
+   * Re-reads the live compaction settings, if the host supplies a provider. Called at every
+   * point the engine is about to decide something from them — the post-request checkpoint and
+   * the two entries into a compaction — so a threshold, turn count, mode or prompt edited on
+   * disk applies to the conversation that is running.
+   *
+   * Only refreshes an existing baseline: a Session with no `compaction` in its deps has no
+   * compaction capability, and a provider must not conjure one mid-run (see
+   * ContextEngineDeps.readCompaction). A read that throws keeps the settings already in force
+   * and warns once — the alternative, failing the run because a config file was momentarily
+   * unreadable, is worse than compacting at the previous threshold.
+   */
+  private async refreshCompaction(): Promise<void> {
+    if (!this.compaction || !this.deps.readCompaction) return;
+    try {
+      this.compaction = await this.deps.readCompaction();
+    } catch (e) {
+      if (this.compactionReadWarned) return;
+      this.compactionReadWarned = true;
+      const message = e instanceof Error ? e.message : String(e);
+      process.stderr.write(
+        `[penguin] compaction settings could not be re-read: ${message}; keeping the settings in force.\n`,
+      );
+    }
+  }
 
   /**
    * Checks the compaction threshold: triggers once context usage (the most recent
@@ -1346,8 +1497,8 @@ export class ContextEngine {
    * Docs: /docs/agent-loop § "Compaction".
    */
   private compactionTrigger(): CompactionReason | null {
-    const settings = this.deps.compaction;
-    if (!settings || !this.deps.createLLM) return null;
+    const settings = this.compaction;
+    if (!settings || !this.deps.openNextContext) return null;
     if (settings.maxContextLength > 0 && this.lastRequestTotal >= settings.maxContextLength) {
       return "context";
     }
@@ -1357,13 +1508,23 @@ export class ContextEngine {
     return null;
   }
 
-  /** Records context usage and Session cumulative counts from a token_usage event; returns whether the message is a token_usage. */
+  /**
+   * Records context usage from a token_usage event and stamps the engine-authored session
+   * series onto it; returns whether the message is a token_usage. The engine is the single
+   * author of `token_usage.session`: the LLM reports per-request usage only (its lifetime is
+   * one model context), and this method — on the turn path and the compaction path alike —
+   * accumulates the request counts and overwrites the payload's `session` before the
+   * message is yielded or written.
+   */
   private observeTokenUsage(msg: OmniMessage): boolean {
     if (msg.type !== "event_msg") return false;
     const payload = msg.payload as Partial<TokenUsagePayload>;
     if (payload.type !== "token_usage") return false;
-    if (payload.request) this.lastRequestTotal = payload.request.total;
-    if (payload.session) this.lastSessionTokens = payload.session;
+    if (payload.request) {
+      this.lastRequestTotal = payload.request.total;
+      this.lastSessionTokens = addTokenCounts(this.lastSessionTokens, payload.request);
+      (payload as TokenUsagePayload).session = this.lastSessionTokens;
+    }
     return true;
   }
 
@@ -1376,7 +1537,7 @@ export class ContextEngine {
   private async *discardContext(reason: CompactionReason): AsyncGenerator<OmniMessage> {
     yield* this.emitCompactionBegin(reason, "discard");
     yield* this.emitCompactionEnd(reason, "discard", "completed");
-    await this.startNewContext();
+    yield* this.startNewContext();
   }
 
   /**
@@ -1391,15 +1552,16 @@ export class ContextEngine {
    * compaction request's raw messages are not pushed to the Human output stream, with two
    * exceptions between the paired compaction events: every attempt's `token_usage` (so the
    * frontend stats and the server's usage records count the compaction's true spend,
-   * rejected attempts included), and the summary text being generated, as ordinary
-   * `partial_text`/`text` messages (issue #290 — see runCompactionRequest); everything is
-   * written to the old Trace as before. Compaction succeeds only with a **valid summary** — non-empty extracted
+   * rejected attempts included), and the thinking and summary text being generated, as
+   * ordinary `partial_thinking`/`thinking` and `partial_text`/`text` messages (issue #290 —
+   * see runCompactionRequest); everything is written to the old Trace as before. Compaction
+   * succeeds only with a **valid summary** — non-empty extracted
    * text and no tool calls in the response. Everything short of that is one kind of failure,
    * handled exactly like an ordinary LLM request's (issue #170): an unusable committed
    * response (empty summary, or tool calls — answered with synthesized failed outputs and
-   * retried behind a corrective note, see the loop body) and the transport failures
-   * (failed/timeout/malformed) all reconnect under the one `compactionMaxReconnects` budget
-   * (defaulting to the turn loop's budget and ladder — see RETRY_STATUSES); only `auth` stops
+   * retried behind a corrective note, see the loop body) and the retryable failures all
+   * reconnect under the one `compactionMaxReconnects` budget
+   * (defaulting to the turn loop's budget and ladder — see RETRY_STATUSES); only `fatal` stops
    * without retrying. Once the budget is exhausted the compaction fails; on failure/abort, the original
    * context and Trace index are kept — it does not fall back to discard. The first **committed**
    * attempt absorbs `pendingToolOutputs` into the old context's history (issue #85): later
@@ -1412,7 +1574,10 @@ export class ContextEngine {
     pendingToolOutputs: OmniMessage[],
     signal?: AbortSignal,
   ): AsyncGenerator<OmniMessage, CompactionResult> {
-    const settings = this.deps.compaction!;
+    // Already refreshed: both entries into a compaction — the post-request checkpoint and
+    // `compact()` — re-read the live settings before choosing the mode that lands here, so the
+    // prompt below comes from the same read as that decision rather than a second one.
+    const settings = this.compaction!;
     yield* this.emitCompactionBegin(reason, "summarize");
 
     // Compaction request input: this turn's tool results (mid-Task) or leftover interruption
@@ -1432,9 +1597,9 @@ export class ContextEngine {
     await this.write(prompt);
 
     // Whether the folded input was absorbed into the old object's history — true once any
-    // attempt was committed by AgentHub (only `completed` commits: timeout and
-    // malformed end an incomplete stream, and failed/auth/aborted throw or cut off before a
-    // clean end — none of those reach the stateful commit). Returned as
+    // attempt was committed by AgentHub (only `completed` commits: a retryable failure ends
+    // an incomplete stream, and fatal/aborted throw or cut off before a clean end — none of
+    // those reach the stateful commit). Returned as
     // `committed`: the callers' two-case carry rule branches on it.
     let committed = false;
     // Synthesized outputs answering the latest unusable attempt's tool calls, not yet carried
@@ -1442,13 +1607,14 @@ export class ContextEngine {
     // the compaction be abandoned first (see stashRepairs).
     let pendingRepairs: OmniMessage[] = [];
     // One retry budget for every failure: an unusable committed response (empty summary /
-    // tool calls) counts exactly like a transport failure (issue #170) — same counter, same
-    // exponential ladder — and only `auth` stops without retrying.
+    // tool calls) counts exactly like a retryable failure (issue #170) — same counter, same
+    // exponential ladder — and only `fatal` stops without retrying.
     let reconnects = 0;
     // The compaction_end event's share of the RetryDetail block (also what the server's
     // error record carries): the final attempt ordinal, and the last failure's detail.
     let attempts = 0;
     let lastError: string | undefined;
+    let lastErrorCode: ErrorCode | undefined;
     for (;;) {
       if (signal?.aborted) {
         this.stashRepairs(pendingRepairs);
@@ -1490,7 +1656,7 @@ export class ContextEngine {
         if (summaryText !== "" && attempt.toolCalls.length === 0) {
           const summary = userText(buildContextSummaryText(summaryText));
           yield* this.emitCompactionEnd(reason, "summarize", "completed", { attempt: attempts });
-          await this.startNewContext();
+          yield* this.startNewContext();
           return { status: "completed", summary, committed };
         }
         // Not a summary — one more failed attempt, sharing the reconnect budget below. Tool
@@ -1504,6 +1670,8 @@ export class ContextEngine {
         // that committed turn is plain assistant text/thinking, and re-sending the compaction
         // Prompt on top of it is structurally sound.
         unusable = true;
+        // An unusable summary is a malformed response for this request's purpose.
+        lastErrorCode = "malformed";
         lastError =
           attempt.toolCalls.length > 0
             ? "the response called tools instead of writing a summary"
@@ -1512,7 +1680,7 @@ export class ContextEngine {
           toolCallOutput({
             output: "[tool error] the compaction request expects a summary, not tool calls",
             toolCallId: tc.payload.tool_call_id,
-            stopReason: "failed",
+            stopReason: "fatal",
           }),
         );
         for (const repair of pendingRepairs) await this.write(repair);
@@ -1520,35 +1688,50 @@ export class ContextEngine {
         this.stashRepairs(pendingRepairs);
         yield* this.emitCompactionEnd(reason, "summarize", "aborted", { attempt: attempts });
         return { status: "aborted", committed };
-      } else if (attempt.status === "auth") {
-        // `auth` is the one status that never retries: credentials don't heal on a ladder.
-        // It folds into `failed` here: the compaction event pair keeps its
-        // completed/failed/aborted set, the original context is kept, and the host learns
-        // about the credential problem from the request's own terminal status (a turn-loop
-        // request will surface it; the compaction request_end is Trace-only).
+      } else if (attempt.status === "fatal") {
+        // `fatal` never retries: a definitive rejection or a dead credential doesn't heal
+        // on a ladder. The compaction ends `fatal` too — the next trigger will hit the
+        // same wall until a config or credential change; the original context is kept and
+        // the error detail rides the compaction_end for the host to surface.
         this.stashRepairs(pendingRepairs);
-        yield* this.emitCompactionEnd(reason, "summarize", "failed", {
+        yield* this.emitCompactionEnd(reason, "summarize", "fatal", {
           attempt: attempts,
+          ...(attempt.errorCode !== undefined ? { errorCode: attempt.errorCode } : {}),
           ...(attempt.errorMessage !== undefined ? { errorMessage: attempt.errorMessage } : {}),
         });
-        return { status: "failed", committed };
+        return {
+          status: "fatal",
+          committed,
+          ...(attempt.errorCode !== undefined ? { errorCode: attempt.errorCode } : {}),
+          ...(attempt.errorMessage !== undefined ? { errorMessage: attempt.errorMessage } : {}),
+        };
       } else {
-        // Transport failure: keep its detail as the last error of record.
+        // Retryable failure: keep its cause and detail as the last error of record.
         lastError = attempt.errorMessage;
+        lastErrorCode = attempt.errorCode;
       }
-      // One failure path for everything else — unusable summaries and the transport statuses
-      // (failed / timeout / malformed, never committed by AgentHub) — treated like an
+      // One failure path for everything else — unusable summaries and retryable failures
+      // (never committed by AgentHub) — treated like an
       // ordinary LLM request's failures: the same budget (defaulting to the shared
       // maxReconnects, issue #170) and the same exponential ladder. An unusable attempt's
       // request_end carries status completed, for which no retry_in_ms is announced — the
       // backoff wait still happens.
       if (reconnects >= this.compactionMaxReconnects) {
+        // Retries exhausted on retryable failures (transport faults and unusable
+        // summaries alike): the compaction ends `retryable` — abandoned this time, and
+        // the standing trigger makes it up at the next opportunity.
         this.stashRepairs(pendingRepairs);
-        yield* this.emitCompactionEnd(reason, "summarize", "failed", {
+        yield* this.emitCompactionEnd(reason, "summarize", "retryable", {
           attempt: attempts,
+          ...(lastErrorCode !== undefined ? { errorCode: lastErrorCode } : {}),
           ...(lastError !== undefined ? { errorMessage: lastError } : {}),
         });
-        return { status: "failed", committed };
+        return {
+          status: "retryable",
+          committed,
+          ...(lastErrorCode !== undefined ? { errorCode: lastErrorCode } : {}),
+          ...(lastError !== undefined ? { errorMessage: lastError } : {}),
+        };
       }
       reconnects += 1;
       const ok = await this.backoff(reconnects, signal);
@@ -1565,7 +1748,7 @@ export class ContextEngine {
         // breaks the copy-my-own-mistake loop: the model's freshest example is its committed
         // bad output, and rewriting history to hide it would invalidate the provider's
         // prompt cache (issue #84) — correcting forward is the one cache-safe option
-        // (issue #170). Transport failures skip this: nothing was committed, so their input
+        // (issue #170). Retryable failures skip this: nothing was committed, so their input
         // is resent unchanged (any pending repairs included).
         const guidance = userText(SUMMARY_RETRY_GUIDANCE);
         await this.write(guidance);
@@ -1595,17 +1778,18 @@ export class ContextEngine {
    * the moment the context is largest, issue #84). Consumes the old LLM object's streamed
    * output; raw model messages are **not pushed to the Human output stream** (`token_usage`
    * is captured and handed back via the return value for summarizeContext to yield), with
-   * one exception: the text being generated rides the stream as its own ordinary
-   * `partial_text`/`text` messages (issue #290) so the frontend can show the summary while
-   * it is written — readers already treat model messages between the paired compaction
-   * events as compaction-internal, and history rebuild reads the identical text back from
-   * the span's complete assistant messages. Complete
+   * one exception: the thinking and the text being generated ride the stream as their own
+   * ordinary `partial_thinking`/`thinking` and `partial_text`/`text` messages (issue #290)
+   * so the frontend can show the compaction request working while it runs — readers already
+   * treat model messages between the paired compaction events as compaction-internal, and
+   * history rebuild reads the identical content back from the span's complete assistant
+   * messages. Complete
    * messages and events are written to the old Trace; complete text segments are collected as
    * the compaction output, and `toolCalls` collects the response's real tool requests (never
    * dispatched — summarizeContext rejects such a response as not-a-summary and answers each
    * call with a synthesized failed output).
    * Token usage is counted into the Session
-   * cumulative totals (recorded via observeTokenUsage, for the new object to carry forward).
+   * cumulative totals (accumulated and stamped onto every token_usage via observeTokenUsage).
    */
   private async *runCompactionRequest(
     input: OmniMessage[],
@@ -1619,7 +1803,8 @@ export class ContextEngine {
       text: string;
       toolCalls: OmniMessage<ToolCallPayload>[];
       usage: OmniMessage | null;
-      /** Error detail (LLMOutcome.errorMessage) on non-completed statuses — becomes compaction_end.error_message when this failure ends the compaction. */
+      /** Classified cause and error detail (LLMOutcome) on non-completed statuses — become compaction_end.error_code / error_message when this failure ends the compaction. */
+      errorCode?: ErrorCode;
       errorMessage?: string;
     }
   > {
@@ -1634,11 +1819,14 @@ export class ContextEngine {
     let text = "";
     const toolCalls: OmniMessage<ToolCallPayload>[] = [];
     let usage: OmniMessage | null = null;
-    // Whether this attempt streamed any partial_text content: real LLM objects stream the
-    // summary as partial fragments (forwarded verbatim), and the complete text message that
-    // follows must then stay off the stream or consumers would see the content twice; an
-    // implementation that yields only complete messages streams those instead.
+    // Whether this attempt streamed any partial_text / partial_thinking content: real LLM
+    // objects stream the summary (and the thinking ahead of it) as partial fragments
+    // (forwarded verbatim), and the complete message that follows must then stay off the
+    // stream or consumers would see the content twice; an implementation that yields only
+    // complete messages streams those instead. Tracked per kind, so a model that streams its
+    // thinking but delivers its text whole still gets that text forwarded once.
     let sawPartialText = false;
+    let sawPartialThinking = false;
     for (;;) {
       const res = await gen.next();
       if (res.done) {
@@ -1673,26 +1861,32 @@ export class ContextEngine {
           text,
           toolCalls,
           usage,
+          ...(res.value.errorCode !== undefined ? { errorCode: res.value.errorCode } : {}),
           ...(res.value.errorMessage !== undefined ? { errorMessage: res.value.errorMessage } : {}),
         };
       }
       const msg = res.value;
-      await this.write(msg);
+      // Stamped with the Session series before the write, exactly like a turn's (runTurn).
       if (this.observeTokenUsage(msg)) usage = msg;
-      // Streamed compaction progress (issue #290): the summary's own text rides the output
-      // stream between the paired compaction events — partial_text fragments verbatim (all
-      // three phases, so the server's live tail opens and closes its fragment and a join
-      // mid-compaction is seeded with the accumulated prefix), or the complete text when no
-      // partial carried content (implementations that yield only complete messages) — never
-      // both, so consumers see each character once. The request's other raw messages
-      // (thinking, the compaction Prompt, request events) stay Trace-only as before.
-      // Rejected attempts stream too: the frontend shows whatever the compaction request is
-      // really producing, and history rebuild reads the same text back from the span's
-      // complete assistant messages.
+      await this.write(msg);
+      // Streamed compaction progress (issue #290): the request's thinking and the summary's
+      // own text ride the output stream between the paired compaction events —
+      // partial_thinking / partial_text fragments verbatim (all three phases, so the server's
+      // live tail opens and closes its fragment and a join mid-compaction is seeded with the
+      // accumulated prefix), or the complete thinking / text when no partial of that kind
+      // carried content (implementations that yield only complete messages) — never both,
+      // so consumers see each character once. The request's other raw messages (the
+      // compaction Prompt, request events) stay Trace-only as before. Rejected attempts
+      // stream too: the frontend shows whatever the compaction request is really producing,
+      // and history rebuild reads the same content back from the span's complete assistant
+      // messages.
       {
-        const p = msg.payload as { type?: string; text?: string };
+        const p = msg.payload as { type?: string; text?: string; thinking?: string };
         if (p.type === "partial_text") {
           if (typeof p.text === "string" && p.text !== "") sawPartialText = true;
+          yield msg;
+        } else if (p.type === "partial_thinking") {
+          if (typeof p.thinking === "string" && p.thinking !== "") sawPartialThinking = true;
           yield msg;
         }
       }
@@ -1701,6 +1895,12 @@ export class ContextEngine {
           const body = (msg.payload as TextPayload).text;
           text += body;
           if (!sawPartialText && body !== "") yield msg;
+        } else if (msg.payload.type === "thinking") {
+          // Forwarded for the banner only — the thinking is never summary material (the
+          // extraction reads `text` alone) — and a fidelity-only blank body has nothing to
+          // show.
+          const body = (msg.payload as ThinkingPayload).thinking;
+          if (!sawPartialThinking && body !== "") yield msg;
         } else if (msg.payload.type === "tool_call") {
           // Same filter as the turn loop: a tool_call synthesized to close out an interruption
           // carries a non-completed stop_reason — it is structural closure, not a real request,
@@ -1713,15 +1913,40 @@ export class ContextEngine {
   }
 
   /**
-   * Opens a new model context after successful compaction: swaps in a new LLM object (carrying
-   * forward the Session cumulative token counts), resets the Session turn count and context
-   * usage counter. Trace **does not** split files immediately — that's deferred until the next
-   * message that needs writing, when it rotates and opens with a session_meta (see `write`),
-   * avoiding an empty file if no further messages follow the compaction.
+   * Opens a new model context after successful compaction: swaps in the LLM object
+   * `openNextContext` returns (seeding it with the Session cumulative token counts), adopts
+   * whatever the opened context brings — its session_meta and toolset records for the rotated
+   * Trace file's head, its engine settings — and resets the Session turn count and context
+   * usage counter. The records the opener emits while opening (its MCP connect pair, its
+   * tool_list_ready) are yielded live as they come, so a slow connect is never a silent gap.
+   * Trace **does not** split files immediately — that's deferred until the next message that
+   * needs writing, when it rotates and opens with the context's session_meta and records (see
+   * `write`), avoiding an empty file if no further messages follow the compaction.
    */
-  private async startNewContext(): Promise<void> {
+  private async *startNewContext(): AsyncGenerator<OmniMessage> {
+    // The opener publishes records through a callback; a merge queue turns them into this
+    // generator's live yields while the opener is still running.
+    const { queue, result: opening } = pumpOpener((emit) => this.deps.openNextContext!({ emit }));
+    const records: OmniMessage[] = [];
+    for (;;) {
+      const msg = await queue.next();
+      if (msg === null) break;
+      records.push(msg);
+      yield msg;
+    }
+    // An opener that throws (the Agent State could not be assembled) propagates out of the
+    // run with the engine untouched: the old context stays current and no rotation is
+    // pending, so the next trigger compacts again from a consistent state.
+    const opened = await opening;
     this.pendingTraceRotation = true;
-    this.llm = this.deps.createLLM!(this.lastSessionTokens);
+    this.llm = opened.llm;
+    if (opened.sessionMeta) this.contextMeta = opened.sessionMeta;
+    if (records.length > 0) this.contextRecords = records;
+    if (opened.maxTurns !== undefined) this.maxTurns = opened.maxTurns;
+    // The new context's baseline. A `readCompaction` provider re-reads the same file at the
+    // next checkpoint and agrees with it; what this settles is the Session that has no
+    // provider, where the rotation is still the only way compaction settings change.
+    if (opened.compaction) this.compaction = opened.compaction;
     this.sessionTurns = 0;
     this.lastRequestTotal = 0;
     // Lets compactability() distinguish "just compacted" from "hasn't chatted yet" — both have
@@ -1750,16 +1975,18 @@ export class ContextEngine {
     reason: CompactionReason,
     mode: CompactionMode,
     status: StopReason,
-    detail?: { attempt?: number; errorMessage?: string },
+    detail?: { attempt?: number; errorCode?: ErrorCode; errorMessage?: string },
   ): AsyncGenerator<OmniMessage> {
     const msg = compactionEnd({ reason, mode, status, ...detail });
     yield msg;
     await this.write(msg);
   }
 
-  /** Interruption: emits an abort event. Cleanup/resending is managed centrally by `run` via carry-over; the LLM history is never touched again. */
-  private async *emitAbort(reason: string): AsyncGenerator<OmniMessage> {
-    const msg = abortEvent(reason);
+  /** User interruption: emits an abort event carrying the machine-readable cause. Cleanup/resending is managed centrally by `run` via carry-over; the LLM history is never touched again. */
+  private async *emitAbort(
+    errorCode: "user_abort" | "backoff_interrupted" | "compaction_interrupted",
+  ): AsyncGenerator<OmniMessage> {
+    const msg = abortEvent(errorCode);
     yield msg;
     await this.write(msg);
   }
@@ -1767,7 +1994,7 @@ export class ContextEngine {
   /**
    * Builds the interruption resend content (carry-over, interruption cleanup)
    * based on the LLM's terminal state. Used only for the **exit** cleanup of the statuses that
-   * end the run: `aborted` and `auth` (a retried `failed` does not reach here, and neither
+   * end the run: `aborted` and `fatal` (a retried `retryable` does not reach here, and neither
    * does reconnect retry: retry input is assembled by withRetriedTurns, appending
    * `[turn_retried]` with the failed attempt's output, distinct from the user-interruption
    * `[turn_aborted]`):
@@ -1863,7 +2090,7 @@ export class ContextEngine {
       if (inner !== null) {
         if (inner) lines.push(inner);
       } else {
-        lines.push(transcribeUserInput(downgradeGoalInput(t)));
+        lines.push(transcribeUserInput(t));
       }
     }
     lines.push(...transcribeTurnLines(assistantSegments, toolCalls, toolOutputs));
@@ -1889,7 +2116,8 @@ export class ContextEngine {
   /**
    * Trace writes are **best-effort**: observability should never interrupt the ReAct
    * loop, so write failures only warn rather than throw. The first write after compaction first
-   * performs the deferred Trace rotation: splitting the file and opening it with session_meta.
+   * performs the deferred Trace rotation: splitting the file and opening it with the current
+   * context's session_meta and records (its MCP connect pair, if any, and its toolset).
    */
   private async write(msg: OmniMessage): Promise<void> {
     if (!this.deps.trace) return;
@@ -1897,8 +2125,8 @@ export class ContextEngine {
       this.pendingTraceRotation = false;
       try {
         if (this.deps.trace.rotate) await this.deps.trace.rotate();
-        if (this.deps.sessionMeta) await this.deps.trace.write(this.deps.sessionMeta);
-        if (this.deps.toolList) await this.deps.trace.write(this.deps.toolList);
+        if (this.contextMeta) await this.deps.trace.write(this.contextMeta);
+        for (const record of this.contextRecords) await this.deps.trace.write(record);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         process.stderr.write(`[trace] rotate failed: ${message}\n`);

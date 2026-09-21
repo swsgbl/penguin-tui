@@ -70,13 +70,12 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
-import type { Instance, Json } from "@prismshadow/penguin-core/kernel";
+import type { Instance, Json, AnyIface, AnyImpl } from "@prismshadow/penguin-core/kernel";
 import { boot, initialDoc, upgrade } from "@prismshadow/penguin-core/kernel";
 import { HotResources } from "./resources.js";
 import type { Manifest } from "./manifest.js";
-import type { PlatformApi } from "../platform/platform.js";
-import { packagedPlatform } from "../platform/platform.js";
-import type { AnyIface, AnyImpl } from "@prismshadow/penguin-core/kernel";
+import type { PlatformApi } from "../hmr/platform.js";
+import { packagedPlatform } from "../hmr/platform.js";
 
 /**
  * The contract every platform bundle must satisfy — packaged or pushed. `context` is the
@@ -98,12 +97,6 @@ export interface GitSource {
 }
 
 /**
- * One atomic push: the platform bundle and the cli bundle (each inline ESM source,
- * independent single-file artifacts) plus the web dist as a { relPath: base64 }
- * manifest. All three travel in the SAME request — there is no partial-target
- * upgrade.
- */
-/**
  * Files a push needs on DISK rather than in memory. The web dist is only ever served as
  * bytes, so it stays in RAM; an asset is something the platform hands to the OS — a
  * native `.node` whose loader resolves it by path, a helper binary it execs — and a
@@ -118,6 +111,12 @@ export interface UpgradeAssets {
   exec?: string[];
 }
 
+/**
+ * One atomic push: the platform bundle and the cli bundle (each inline ESM source,
+ * independent single-file artifacts) plus the web dist as a { relPath: base64 }
+ * manifest. All three travel in the SAME request — there is no partial-target
+ * upgrade.
+ */
 export interface UpgradeAllTarget {
   platform: string;
   cli: string;
@@ -127,19 +126,11 @@ export interface UpgradeAllTarget {
 }
 
 /**
- * Where the runtime publishes the unpacked assets directory for the booting platform.
- * The resource registry is the only runtime→platform channel the kernel offers (ctx
- * carries `resources`, nothing else), and it is kind-agnostic by design — see
- * ./resources.ts.
- */
-export const ASSETS_RESOURCE_ID = "runtime:assets-dir";
-
-/**
  * Written into an assets directory once every file in it is on disk. Its absence marks a
  * directory whose materialization was interrupted; no asset path can collide with it
  * (assets arrive as `node_modules/...` paths).
  */
-const MATERIALIZED = ".materialized";
+export const MATERIALIZED = ".materialized";
 
 export type UpgradeOutcome =
   | {
@@ -160,14 +151,30 @@ export type UpgradeOutcome =
     }
   | { status: "blocked"; dropped: string[]; missing: string[]; invalid: string[] };
 
-/** How many past versions (platform bundle / cli bundle / web dist, each independently) the store keeps (current + one rollback). */
+/**
+ * How many versions of each artifact (platform bundle / cli bundle / web dist / assets
+ * dir, each independently) the store keeps by recency — a rollback copy behind the newest.
+ * The version harness.json references is kept on top of these, so a store holds three
+ * entries whenever the committed version is not among the two most recently written.
+ */
 const STORE_KEEP = 2;
 
 export class HmrHost {
   readonly resources = new HotResources();
 
   private instance: Instance<PlatformApi> | null = null;
-  private implId = packagedPlatform.id;
+  /**
+   * The bundle behind the RUNNING instance, held as the loaded object rather than a
+   * pointer to re-read: it is what boot-failure recovery re-boots (see recoverPrevious).
+   * A bundle's `id` cannot stand in for this — the packaged export IS what a push
+   * delivers (hmr/entry.ts re-exports `packagedPlatform` as `hotPlatform`), so every
+   * pushed bundle carries the packaged id and comparing ids cannot tell a pushed version
+   * from the compiled-in default. Nor can the manifest: a push whose disk commit failed
+   * (`persisted: false`) is running a version harness.json does not name.
+   */
+  private current: PlatformBundle = packagedPlatform;
+  /** Current version's materialized native assets dir (see assetsDir()). */
+  private assets: string | null = null;
   private readonly hmrDir: string;
   private readonly storeDir: string;
   private readonly manifestPath: string;
@@ -191,8 +198,9 @@ export class HmrHost {
     process.stderr.write(`[hmr] ${msg}\n`);
   }
 
+  /** The running version's id — derived from the running bundle, never tracked alongside it. */
   currentImplId(): string {
-    return this.implId;
+    return this.current.id;
   }
 
   /**
@@ -231,6 +239,7 @@ export class HmrHost {
           initialDoc(bundle.iface, bundle.context),
           this.resources,
         )) as Instance<PlatformApi>;
+        this.current = bundle;
       }
       return this.instance;
     } catch (err) {
@@ -294,6 +303,13 @@ export class HmrHost {
       const bundle = await this.importBundleFile(path.join(this.hmrDir, manifest.platform.bundle));
       const gz = await fsp.readFile(path.join(this.hmrDir, manifest.web.manifest));
       const webMem = filesMapFromGzip(gz);
+      // The same floor a push is held to (doUpgradeAll): a web version without its entry
+      // page would be committed as "restored" and then answer 404 to every navigation,
+      // with nothing in the log to say why. Failing here lands on the packaged default
+      // instead, and names the reason.
+      if (!webMem.has("index.html")) {
+        throw new Error(`web dist '${manifest.web.manifest}' has no index.html`);
+      }
       // Everything validated: commit together. boot() runs last so a boot failure
       // leaves nothing partially applied either.
       const instance = (await boot(
@@ -303,7 +319,7 @@ export class HmrHost {
         this.resources,
       )) as Instance<PlatformApi>;
       this.instance = instance;
-      this.implId = bundle.id;
+      this.current = bundle;
       this.webMem = webMem;
     } catch (err) {
       this.warn(
@@ -336,14 +352,16 @@ export class HmrHost {
       webMem.set(rel, Buffer.from(b64, "base64"));
     }
 
-    const platformPath = await this.writeInlinePlatformBundle(target.platform);
+    const { file: platformPath, sha: platformSha } = await this.storePlatformBundle(
+      target.platform,
+    );
     const bundle = await this.importBundleFile(platformPath);
     const source = target.source ?? null;
 
     // Assets land BEFORE the boot: the platform's create() may load a native module out of
     // them. A failed boot puts the pointer back, so the surviving old platform keeps
     // claiming the assets it booted with.
-    const previousAssets = this.resources.claim<string>(ASSETS_RESOURCE_ID) ?? null;
+    const previousAssets = this.assets;
     const assetsDir = target.assets ? await this.materializeAssets(target.assets) : null;
     if (assetsDir !== null) this.publishAssets(assetsDir);
 
@@ -370,23 +388,39 @@ export class HmrHost {
         invalid: result.invalid,
       };
     }
+    if (result.status === "failed") {
+      // The pushed platform's boot threw AFTER the old tree was disposed
+      // (validate-then-swap disposes first so the new tree can adopt what the old one
+      // delivered). Without recovery the process is half-dead: `this.instance` still
+      // answers HTTP out of closures, but its manager is closed and the current-App
+      // pointer is released — until a restart. So re-boot the PREVIOUS platform from the
+      // parked document the kernel handed back. The park-by-inventory contract is what
+      // makes this an ordinary load: the old App's dispose suspended and detached
+      // everything, so the recovered App adopts the delivered resources and restarts the
+      // suspended machinery like any successor. The pusher still gets an error — the
+      // push DID fail — but the machine it failed on keeps working.
+      this.publishAssets(previousAssets);
+      await this.recoverPrevious(result.doc);
+      throw new Error(`the pushed platform failed to boot: ${errMsg(result.error)}`);
+    }
 
     // Boot succeeded: commit web to memory too, then persist platform + cli + web
     // as one atomic version — never a platform that's newer (or older) than the
     // web or cli it's paired with. `result.doc` (the swap's parked+migrated state)
     // is never written to disk — see the module doc: code persists, state does not.
     this.instance = result.instance as Instance<PlatformApi>;
-    this.implId = bundle.id;
+    this.current = bundle;
     this.webMem = webMem;
 
     const digest = filesDigest(target.web);
     const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ files: target.web })));
     const persisted = await this.persistVersion(
-      target.platform,
+      platformSha,
       target.cli,
       gz,
       digest.slice(0, 16),
       assetsDir,
+      source,
     );
 
     return {
@@ -397,6 +431,35 @@ export class HmrHost {
       web: { rev: digest.slice(0, 12) },
       persisted,
     };
+  }
+
+  /**
+   * Boot-failure recovery: re-boot the version that was running before the failed
+   * upgrade, from its own parked document. The bundle is `this.current` — the object
+   * that was running, still loaded — rather than anything re-read from disk: the
+   * manifest names the last DURABLE version, which is a different version whenever the
+   * running one could not be persisted, and a bundle's `id` cannot distinguish pushed
+   * from packaged at all (see the field's doc). Best-effort by design: a double fault
+   * only warns and leaves the disposed instance in place, because /api/hmr is
+   * runtime-owned and therefore still reachable for a follow-up push, and a process
+   * restart restores the committed version regardless.
+   */
+  private async recoverPrevious(doc: Json): Promise<void> {
+    try {
+      const bundle = this.current;
+      this.instance = (await boot(
+        bundle.impl,
+        bundle.iface,
+        doc,
+        this.resources,
+      )) as Instance<PlatformApi>;
+      // `current` unchanged: the previous version is the running version again.
+    } catch (err) {
+      this.warn(
+        `boot-failure recovery failed too — the process serves a half-stopped App until ` +
+          `a successful push or a restart: ${errMsg(err)}`,
+      );
+    }
   }
 
   /** Layer (a) core: import one JS file, cache-busted so re-imports load fresh code. */
@@ -420,20 +483,33 @@ export class HmrHost {
 
   /**
    * Materializes the inline platform bundle (the single-file ESM sent in the
-   * request body) to disk and returns its path — how a push reaches a runtime
-   * over HTTP alone: the bytes travel in the request, the server writes them,
-   * then loads them via importBundleFile. Only the platform artifact needs
-   * this treatment: it is the only one of the three this process ever
-   * imports and boots. The cli artifact is never imported here (see
-   * persistVersion) — it goes straight from request body to content-addressed
-   * store.
+   * request body) to disk and returns its path and sha — how a push reaches a
+   * runtime over HTTP alone: the bytes travel in the request, the server writes
+   * them, then loads them via importBundleFile. Only the platform artifact needs
+   * this treatment: it is the only one of the three this process ever imports
+   * and boots. The cli artifact is never imported here (see persistVersion) — it
+   * goes straight from request body to content-addressed store.
+   *
+   * It lands at its FINAL content-addressed path, before the boot that decides
+   * whether it will be committed, so the bytes exist on disk exactly once: an
+   * upload area separate from the store would hold a second copy of every bundle
+   * ever pushed, under no sweep (pruneStore only knows the store). The cost is
+   * that a push which fails to boot leaves an unreferenced file behind; the next
+   * successful push's prune collects it, and the committed version is force-kept
+   * regardless of how many failures sit between them.
+   *
+   * The write goes through writeStoreFile, which matters more here than for the other
+   * two artifacts: this path is taken before the commit, so an idempotent re-push aims
+   * at the exact file the current manifest points at — and the running version boots
+   * from it.
    */
-  private async writeInlinePlatformBundle(content: string): Promise<string> {
-    const dir = path.join(this.hmrDir, "uploads");
+  private async storePlatformBundle(content: string): Promise<{ file: string; sha: string }> {
+    const sha = sha1(content).slice(0, 16);
+    const dir = path.join(this.storeDir, "platform");
     await fsp.mkdir(dir, { recursive: true });
-    const file = path.join(dir, `platform-${sha1(content).slice(0, 16)}.mjs`);
-    await fsp.writeFile(file, content, "utf8");
-    return file;
+    const file = path.join(dir, `${sha}.mjs`);
+    await writeStoreFile(file, Buffer.from(content, "utf8"));
+    return { file, sha };
   }
 
   // -- Web platform (the frontend package's built dist) ---------------------
@@ -453,20 +529,6 @@ export class HmrHost {
 
   // -- Persistence ----------------------------------------------------------
 
-  /**
-   * Content-addresses the platform bundle (its CODE only — see the module doc: state
-   * is never persisted), the cli bundle (never imported — just stored, for
-   * packages/cli's own loader to pick up), and the web gzip artifact, then flips
-   * harness.json ONCE — `platform`, `cli`, and `web` all land in the SAME atomic
-   * rename, never three separate commits that could leave one pointer ahead of the
-   * others. `platform.bundle` and `cli.bundle` are genuinely independent files
-   * (distinct content, distinct sha) rather than the same physical bundle under two
-   * manifest keys.
-   *
-   * Returns whether the commit succeeded — the caller surfaces this to clients
-   * (`persisted` in UpgradeOutcome) so a live swap that could not be written to disk
-   * is visibly at risk of reverting on the next restart, rather than silently ok.
-   */
   /**
    * Unpacks a push's assets under store/assets/<sha>/, content-addressed like every other
    * artifact so an unchanged set reuses its directory. Modes are restored from the push's
@@ -505,31 +567,53 @@ export class HmrHost {
 
   /** Points the registry at this version's assets (or clears it when a push has none). */
   private publishAssets(dir: string | null): void {
-    if (dir === null) this.resources.release(ASSETS_RESOURCE_ID);
-    else this.resources.register(ASSETS_RESOURCE_ID, dir);
+    this.assets = dir;
   }
 
+  /**
+   * Where the current version's native-module assets live, or null when none were
+   * pushed. A declared member of the hmr capability (see RUNTIME_INTERFACES), read by
+   * the bundle's pty loader — not a registry key: the host is already the claimed
+   * object, so its per-push state belongs on it.
+   */
+  assetsDir(): string | null {
+    return this.assets;
+  }
+
+  /**
+   * Content-addresses the cli bundle (never imported — just stored, for packages/cli's
+   * own loader to pick up) and the web gzip artifact next to the platform bundle the
+   * boot already stored (its CODE only — see the module doc: state is never
+   * persisted), then flips harness.json ONCE — `platform`, `cli`, and `web` all land in the SAME atomic
+   * rename, never three separate commits that could leave one pointer ahead of the
+   * others. `platform.bundle` and `cli.bundle` are genuinely independent files
+   * (distinct content, distinct sha) rather than the same physical bundle under two
+   * manifest keys.
+   *
+   * Returns whether the commit succeeded — the caller surfaces this to clients
+   * (`persisted` in UpgradeOutcome) so a live swap that could not be written to disk
+   * is visibly at risk of reverting on the next restart, rather than silently ok.
+   */
   private async persistVersion(
-    platformContent: string,
+    platformSha: string,
     cliContent: string,
     webGz: Buffer,
     webSha: string,
     assetsDir: string | null,
+    source: GitSource | null,
   ): Promise<boolean> {
     try {
-      const platformSha = sha1(platformContent).slice(0, 16);
-      const platformDir = path.join(this.storeDir, "platform");
-      await fsp.mkdir(platformDir, { recursive: true });
-      await fsp.writeFile(path.join(platformDir, `${platformSha}.mjs`), platformContent, "utf8");
-
+      // The platform bundle is already in the store: storePlatformBundle put it at its
+      // content-addressed path so the boot could import it from there, through the same
+      // writeStoreFile the other two artifacts go through.
       const cliSha = sha1(cliContent).slice(0, 16);
       const cliDir = path.join(this.storeDir, "cli");
       await fsp.mkdir(cliDir, { recursive: true });
-      await fsp.writeFile(path.join(cliDir, `${cliSha}.mjs`), cliContent, "utf8");
+      await writeStoreFile(path.join(cliDir, `${cliSha}.mjs`), Buffer.from(cliContent, "utf8"));
 
       const webDir = path.join(this.storeDir, "web");
       await fsp.mkdir(webDir, { recursive: true });
-      await fsp.writeFile(path.join(webDir, `${webSha}.webz`), webGz);
+      await writeStoreFile(path.join(webDir, `${webSha}.webz`), webGz);
 
       await this.commitManifest(() => ({
         platform: { bundle: `store/platform/${platformSha}.mjs` },
@@ -538,6 +622,11 @@ export class HmrHost {
         ...(assetsDir === null
           ? {}
           : { assets: { dir: path.relative(this.hmrDir, assetsDir).split(path.sep).join("/") } }),
+        // Provenance travels with the version it describes, so `penguin version` on this
+        // machine can name the revision a pushed harness came from — the bundles are
+        // content-addressed and say nothing about their origin on their own.
+        ...(source === null ? {} : { source }),
+        pushedAt: new Date().toISOString(),
       }));
       return true;
     } catch (err) {
@@ -559,11 +648,11 @@ export class HmrHost {
   }
 
   /**
-   * Store GC: keep at most STORE_KEEP versions — the committed one is always
-   * kept, the rest by recency. Best-effort; ordered after the manifest flip so
-   * nothing referenced can be pruned. `platform`, `cli`, and `web` are three
-   * independent subtrees now (no shared file to piggyback a sweep on), so each
-   * gets its own pass.
+   * Store GC: keep the STORE_KEEP most recently written of each artifact, plus the one
+   * harness.json references, which is kept whether or not recency would have. Best-effort;
+   * ordered after the manifest flip so nothing referenced can be pruned. `platform`, `cli`,
+   * `web` and the assets directories are independent subtrees (no shared file to piggyback a
+   * sweep on), so each gets its own pass.
    */
   private async pruneStore(manifest: Manifest): Promise<void> {
     const keepNewest = async (
@@ -624,6 +713,14 @@ export class HmrHost {
       (sha) => fsp.rm(path.join(webDir, `${sha}.webz`), { force: true }),
     );
 
+    // Pre-store pushes staged the platform bundle in `hmr/uploads/` before importing it
+    // and then wrote a second copy into the store; nothing ever read the staged copy
+    // again and no sweep covered that directory. Removing it here is one line in the
+    // sweep that already owns disk reclamation, rather than a migration step.
+    await fsp
+      .rm(path.join(this.hmrDir, "uploads"), { recursive: true, force: true })
+      .catch(() => undefined);
+
     // Assets are directories, not single files; otherwise the same keep-newest rule.
     const assetsRoot = path.join(this.storeDir, "assets");
     const assetsRef = manifest.assets?.dir.match(/([0-9a-f]+)$/)?.[1] ?? null;
@@ -658,7 +755,27 @@ function filesDigest(files: Record<string, string>): string {
   return hash.digest("hex");
 }
 
-/** No absolute paths, no `..` segments — the map is looked up by exact key, but a malformed key must never be stored. */
+/**
+ * Writes one content-addressed artifact. A file that already holds these exact bytes is left
+ * untouched — the store is keyed by content hash, so re-pushing a version (an idempotent push, a
+ * rollback to something installed before) otherwise rewrites the very file the committed manifest
+ * points at, and a crash during that rewrite truncates a bundle the runtime still needs to boot.
+ * Anything else is written to a temp file and renamed into place, so an interrupted write leaves
+ * the store's previous state rather than a half-written artifact under a hash that promises
+ * complete content.
+ */
+async function writeStoreFile(file: string, content: Buffer): Promise<void> {
+  if (await sameFileContent(file, content)) return;
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    await fsp.writeFile(tmp, content, { flush: true });
+    await fsp.rename(tmp, file);
+  } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
 /** Whether `file` already holds exactly these bytes (missing/unreadable counts as no). */
 async function sameFileContent(file: string, content: Buffer): Promise<boolean> {
   try {
@@ -670,6 +787,7 @@ async function sameFileContent(file: string, content: Buffer): Promise<boolean> 
   }
 }
 
+/** No absolute paths, no `..` segments — the map is looked up by exact key, but a malformed key must never be stored. */
 function isSafeRelPath(rel: string): boolean {
   if (rel === "" || rel.startsWith("/") || rel.includes("\\")) return false;
   return rel.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");

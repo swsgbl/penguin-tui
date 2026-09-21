@@ -25,10 +25,16 @@ import type {
   UsageGroupBy,
   UsageGroupRow,
   UsageModelSeries,
+  UsageModelTotals,
   UsageResponse,
   UsageSeriesPoint,
 } from "../api/types.js";
 import type { ErrorFilter, ErrorsRepo } from "../db/repos/errors.js";
+import {
+  catalogEntryFor,
+  offPeakAt,
+  offPeakScheduledRefs,
+} from "@prismshadow/penguin-core/model-catalog";
 import type {
   UsageRepo,
   UsageModelSums,
@@ -36,6 +42,7 @@ import type {
   UsageSeriesModelSums,
   UsageAgentBucketCount,
   UsageFilter,
+  PeakTier,
 } from "../db/repos/usage.js";
 import {
   enumerateBuckets,
@@ -60,11 +67,24 @@ export interface PricingRates {
   output: number;
 }
 
+/**
+ * What one Model costs, in the tiers it can be billed in.
+ *
+ * `offPeak` differs from `peak` only for a catalog row on a time-based schedule whose stored
+ * price is still the catalog's own. Both are returned together because a query spans time: a
+ * week that straddles the boundary contains Tokens of both kinds, and each half is priced at
+ * the rate it actually ran at rather than at whichever tier is in force when it is read.
+ */
+export interface TieredRates {
+  peak: PricingRates;
+  offPeak: PricingRates;
+}
+
 export type PricingLookup = (
   projectId: string,
   provider: string,
   modelId: string,
-) => Promise<PricingRates | undefined>;
+) => Promise<TieredRates | undefined>;
 
 export interface UsageQuery {
   from?: string;
@@ -95,19 +115,69 @@ export interface UsageErrorsQuery {
   limit: number;
   from?: string;
   to?: string;
+  /** The trailing window narrowing those dates (see {@link UsageQuery}); both or neither. */
+  fromTs?: string;
+  toTs?: string;
   agentId?: string;
+  /** Narrow to one category — `unexpected` (500s / runtime exceptions) or `expected`; absent counts both. */
+  kind?: string;
   /** Admin only: include errors with no Project attribution (see the ErrorsRepo file header). */
   includeGlobalErrors?: boolean;
 }
 
-/** Cost formula: sum of the three buckets, in USD per million Tokens. */
-function costOf(sums: UsageModelSums, rates: PricingRates): number {
+/**
+ * What a clear removes (see {@link UsageService.clearErrors}): the panel's own range — dates,
+ * and the trailing window when one is on — and Agent, read with the same admin visibility the
+ * panel has. No `kind`: the panel offers no such control, so a clear has no narrowing the
+ * reader could have seen.
+ */
+export interface UsageErrorsClearQuery {
+  from?: string;
+  to?: string;
+  fromTs?: string;
+  toTs?: string;
+  agentId?: string;
+  /** Admin only, the value the caller's reads carry: an admin's clear takes the unattributed rows an admin's panel shows. */
+  includeGlobalErrors?: boolean;
+}
+
+/** The "model price" formula: the three buckets at the given rates (USD per million Tokens), in USD. */
+export function requestCostUsd(
+  counts: { cacheRead: number; cacheWrite: number; output: number },
+  rates: PricingRates,
+): number {
   return (
-    (sums.cacheRead * rates.cacheRead +
-      sums.cacheWrite * rates.cacheWrite +
-      sums.output * rates.output) /
+    (counts.cacheRead * rates.cacheRead +
+      counts.cacheWrite * rates.cacheWrite +
+      counts.output * rates.output) /
     1e6
   );
+}
+
+/**
+ * The rates one usage record is billed at, decided from the record's own timestamp: the
+ * off-peak tier when the reference carries a catalog schedule and `at` falls outside its peak
+ * windows, the peak tier otherwise. For a reference with no schedule, or whose stored price is
+ * no longer the catalog's, the two tiers are the same figure (see project-config-service's
+ * `tieredRates`), so the decision changes nothing there. `peakExpr` in the usage repo is this
+ * rule written in SQL for the aggregations; the two must agree record for record, which is why
+ * an unreadable timestamp — which the repo never stores — takes the peak tier rather than
+ * inventing a discount.
+ */
+export function ratesAt(
+  tiered: TieredRates,
+  provider: string,
+  modelId: string,
+  at: Date,
+): PricingRates {
+  const schedule = catalogEntryFor(provider, modelId)?.offPeakDiscount;
+  if (schedule === undefined || Number.isNaN(at.getTime())) return tiered.peak;
+  return offPeakAt(schedule, at) ? tiered.offPeak : tiered.peak;
+}
+
+/** Cost formula: sum of the three buckets at the tier these Tokens ran in, USD per million. */
+function costOf(sums: UsageModelSums, tiered: TieredRates): number {
+  return requestCostUsd(sums, sums.peak ? tiered.peak : tiered.offPeak);
 }
 
 /** In-process Map key for a paired reference (\0-separated, the same style as session-manager's agentKey; never persisted). */
@@ -122,6 +192,23 @@ export class UsageService {
     private readonly lookupPricing: PricingLookup,
     private readonly now: () => Date = () => new Date(),
   ) {}
+
+  /**
+   * The catalog's time-based schedules, as the aggregations want them.
+   *
+   * Split by the SCHEDULE, not by whether this Project is on the catalog's price: a Project
+   * that edited the price gets one rate for both halves from {@link lookupPricing}, so the extra
+   * dimension costs a row and changes no number. Doing it the other way round would need the
+   * config read before the query that discovers which references occur.
+   */
+  private tiers(): PeakTier[] {
+    return offPeakScheduledRefs().map(({ schedule, refs }) => ({
+      refs,
+      utcOffsetMinutes: schedule.utcOffsetMinutes,
+      peakDays: schedule.peakDays,
+      peakHours: schedule.peakHours,
+    }));
+  }
 
   async query(projectId: string, q: UsageQuery): Promise<UsageResponse> {
     const today = formatLocalDate(this.now());
@@ -144,13 +231,20 @@ export class UsageService {
       ...(q.fromTs !== undefined ? { fromTs: q.fromTs } : {}),
       ...(q.toTs !== undefined ? { toTs: q.toTs } : {}),
     };
-    const todayRows = this.usage.bucketByModel(projectId, win(today, today));
-    const last7dRows = this.usage.bucketByModel(projectId, win(localDateMinusDays(this.now(), 6)));
-    const totalRows = this.usage.bucketByModel(projectId, { ...win(q.from, q.to), ...ts });
-    const groupRows = this.usage.groupsByModel(projectId, q.groupBy, {
-      ...win(q.from, q.to),
-      ...ts,
-    });
+    const tiers = this.tiers();
+    const todayRows = this.usage.bucketByModel(projectId, win(today, today), tiers);
+    const last7dRows = this.usage.bucketByModel(
+      projectId,
+      win(localDateMinusDays(this.now(), 6)),
+      tiers,
+    );
+    const totalRows = this.usage.bucketByModel(projectId, { ...win(q.from, q.to), ...ts }, tiers);
+    const groupRows = this.usage.groupsByModel(
+      projectId,
+      q.groupBy,
+      { ...win(q.from, q.to), ...ts },
+      tiers,
+    );
     // Time series at the requested precision, zero-filled over the requested
     // range, defaulting to the last 30 days when no range is given.
     const granularity = q.granularity ?? "day";
@@ -178,10 +272,12 @@ export class UsageService {
         "Date range too wide for this granularity; narrow the range or coarsen the granularity.",
       );
     }
-    const seriesRows = this.usage.seriesByModel(projectId, granularity, {
-      ...win(seriesFrom, seriesTo),
-      ...ts,
-    });
+    const seriesRows = this.usage.seriesByModel(
+      projectId,
+      granularity,
+      { ...win(seriesFrom, seriesTo), ...ts },
+      tiers,
+    );
     // Per-Agent and per-Model series: each drops its own dimension's filter (its
     // chart draws that dimension's whole breakdown) but honors the other
     // dimension plus the selected range.
@@ -209,17 +305,19 @@ export class UsageService {
           ...ts,
         })
       : seriesRows;
-    // Error statistics: likewise not affected by the model filter (HTTP / process errors have no Model dimension), but still affected by the date + agent filter.
+    // Error statistics: likewise not affected by the model filter (HTTP / process errors have no Model dimension), but still affected by the date + agent filter — and by the trailing window, like every other range-scoped aggregate.
     const errorFilter: ErrorFilter = {
       ...(q.agentId !== undefined ? { agentId: q.agentId } : {}),
       ...(q.from !== undefined ? { from: q.from } : {}),
       ...(q.to !== undefined ? { to: q.to } : {}),
+      ...(q.fromTs !== undefined ? { fromTs: q.fromTs } : {}),
+      ...(q.toTs !== undefined ? { toTs: q.toTs } : {}),
       // Unattributed errors are visible only to admins (regular members only see errors within their own Project, see the ErrorsRepo file header).
       ...(q.includeGlobalErrors === true ? { includeGlobal: true } : {}),
     };
 
     // Each paired reference that occurs is looked up for its current price only once.
-    const rates = new Map<string, PricingRates | undefined>();
+    const rates = new Map<string, TieredRates | undefined>();
     const allRefs = new Map<string, { provider: string; modelId: string }>();
     for (const r of [...todayRows, ...last7dRows, ...totalRows, ...groupRows, ...seriesRows]) {
       allRefs.set(refKey(r.provider, r.modelId), { provider: r.provider, modelId: r.modelId });
@@ -266,12 +364,36 @@ export class UsageService {
       ...(q.agentId !== undefined ? { agentId: q.agentId } : {}),
       ...(q.from !== undefined ? { from: q.from } : {}),
       ...(q.to !== undefined ? { to: q.to } : {}),
+      ...(q.fromTs !== undefined ? { fromTs: q.fromTs } : {}),
+      ...(q.toTs !== undefined ? { toTs: q.toTs } : {}),
+      ...(q.kind !== undefined ? { kind: q.kind } : {}),
       ...(q.includeGlobalErrors === true ? { includeGlobal: true } : {}),
     };
     return {
       items: this.errors.recent(projectId, f, q.limit, q.offset),
       total: this.errors.summary(projectId, f).total,
     };
+  }
+
+  /**
+   * Empties the error table for the filter the panel is showing, and answers how many rows went.
+   *
+   * The filter is the same range (dates, and the trailing window when one is on) and Agent
+   * the dashboard and the paged route take, read with the same admin visibility, so a clear
+   * removes exactly the set the caller was looking at and never a row outside it: a reader
+   * who has narrowed to one Agent and one week does not lose the rest of the year to a button
+   * that said "clear", and an admin whose panel showed unattributed rows is not left holding
+   * them after clearing it (see ErrorsRepo.deleteFiltered).
+   */
+  clearErrors(projectId: string, q: UsageErrorsClearQuery): number {
+    return this.errors.deleteFiltered(projectId, {
+      ...(q.agentId !== undefined ? { agentId: q.agentId } : {}),
+      ...(q.from !== undefined ? { from: q.from } : {}),
+      ...(q.to !== undefined ? { to: q.to } : {}),
+      ...(q.fromTs !== undefined ? { fromTs: q.fromTs } : {}),
+      ...(q.toTs !== undefined ? { toTs: q.toTs } : {}),
+      ...(q.includeGlobalErrors === true ? { includeGlobal: true } : {}),
+    });
   }
 
   /** Error statistics: summary info (total / unexpected / most common error code) + the last N entries, all filtered by the selected range. */
@@ -285,9 +407,26 @@ export class UsageService {
     };
   }
 
+  /**
+   * Lifetime Token totals per Model — one grouped scan of `usage_records`, no filters. The
+   * models page shows each configured model what it has actually spent, and that figure is not
+   * scoped to a range the way the cost center's is; a model with no records is simply absent,
+   * so the caller renders nothing rather than a zero.
+   */
+  modelTotals(projectId: string): UsageModelTotals {
+    return {
+      totals: this.usage.bucketByModel(projectId).map((r) => ({
+        provider: r.provider,
+        modelId: r.modelId,
+        tokens: r.total,
+        requests: r.requests,
+      })),
+    };
+  }
+
   private foldBucket(
     rows: UsageModelSums[],
-    rates: Map<string, PricingRates | undefined>,
+    rates: Map<string, TieredRates | undefined>,
   ): UsageBucket {
     let total = 0;
     let requests = 0;
@@ -305,7 +444,7 @@ export class UsageService {
 
   private foldGroups(
     rows: UsageGroupModelSums[],
-    rates: Map<string, PricingRates | undefined>,
+    rates: Map<string, TieredRates | undefined>,
     groupBy: UsageGroupBy,
   ): UsageGroupRow[] {
     // The model dimension folds by paired reference (a shared model_id name across providers is split into separate rows); other dimensions fold by their group key.
@@ -353,7 +492,7 @@ export class UsageService {
   private foldSeries(
     keys: string[],
     rows: UsageSeriesModelSums[],
-    rates: Map<string, PricingRates | undefined>,
+    rates: Map<string, TieredRates | undefined>,
   ): UsageSeriesPoint[] {
     const byKey = new Map<string, UsageSeriesPoint>(
       keys.map((bucket) => [

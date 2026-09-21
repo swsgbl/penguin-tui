@@ -39,6 +39,7 @@ describe("protocolPathForModel", () => {
       "openrouter",
       "fireworks",
       "siliconflow",
+      "tokendance",
       "qwen-token-plan",
       "qwen-pay-as-you-go",
     ]) {
@@ -52,6 +53,14 @@ describe("protocolPathForModel", () => {
     expect(protocolPathForModel("custom", "openai")).toBe("/chat/completions");
     // Legacy TOML entries in a user-defined group may lack client_type; the group still means the OpenAI protocol.
     expect(protocolPathForModel("myproxy", "")).toBe("/chat/completions");
+  });
+
+  it("openai-chat-vllm-adapter is chat completions, whatever the model id looks like", () => {
+    // It contains "openai" and reaches the same branch, which is the right answer: the vLLM
+    // client subclasses openai-chat and POSTs the same path. The DeepSeek id is the one that
+    // would go wrong if the group implied the path — the vendor's own client uses /responses.
+    expect(protocolPathForModel("vllm", "openai-chat-vllm-adapter")).toBe("/chat/completions");
+    expect(protocolPathForModel("custom", "openai-chat-vllm-adapter")).toBe("/chat/completions");
   });
 
   it("an explicit openai-chat client type wins over vendor-group membership", () => {

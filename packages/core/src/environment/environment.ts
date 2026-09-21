@@ -12,12 +12,14 @@
  * The **framing and finalization** of the tool stream is handled uniformly by Environment:
  * - Entering execution immediately emits `start`; the tool only needs to yield output deltas
  *   (its own start/stop are ignored);
- * - Output is truncated online **front-to-back** by maxOutputLength (head is kept, forwarding
- *   stops once exceeded); the truncation marker, the tool's self-reported end marker
- *   (`ToolResult.note`, e.g. exit code — appended outside the truncation, never lost even when
- *   long output is truncated), and timeout/interruption/error markers are all emitted as part
- *   of the stream — **the content produced by concatenating streamed chunks matches the full
- *   message exactly**;
+ * - Output is bounded online by maxOutputLength as **head and tail windows**: the budget splits
+ *   in half, the head window streams live, and text past it is withheld into a fixed-capacity
+ *   rolling tail flushed at finalization — verbatim when the total stayed within budget, or as
+ *   a truncation marker carrying kept/total counts followed by the last tail window when it did
+ *   not. The marker, the tool's self-reported end marker (`ToolResult.note`, e.g. exit code —
+ *   appended outside the budget, never lost even when long output is truncated), and
+ *   timeout/interruption/error markers are all emitted as part of the stream — **the content
+ *   produced by concatenating streamed chunks matches the full message exactly**;
  * - Nested session messages carrying an origin marker (e.g. forwarded from run_subagent) pass
  *   through unchanged, taking no part in this tool's output or finalization;
  * - Argument parsing failures, unknown tool names, tool throws, and other exceptions all
@@ -26,23 +28,30 @@
  * Docs: /docs/tools § "Execution contract".
  */
 import path from "node:path";
-import { partialToolCallOutput, toolCallOutput } from "../omnimessage/index.js";
+import { partialToolCallOutput, toolCallOutput, userText } from "../omnimessage/index.js";
 import type { McpServerConnectResult, OmniMessage, StopReason } from "../omnimessage/index.js";
 import type {
+  ApproveFn,
   BackgroundCommandInfo,
+  BackgroundSubagentInfo,
   BackgroundTaskDoneEvent,
   EnvironmentConfig,
   EnvironmentInterface,
+  EnvironmentServices,
+  SubagentMessageOptions,
+  SubagentMessageOutcome,
+  SubagentRunner,
+  ThinkingLevelName,
   ToolConfig,
   ToolDefinition,
   ToolExecutionRequest,
   ToolPermission,
-} from "../interfaces.js";
+} from "../interfaces/index.js";
 import type { BuiltinTool, ToolResult } from "./tools/types.js";
 import { BUILTIN_TOOL_FACTORIES } from "./tools/registry.js";
 import { McpToolProvider } from "./mcp/provider.js";
 import { CommandSessionManager } from "./tools/command/index.js";
-import { SubagentSessionManager } from "./tools/subagent/index.js";
+import { ManagedSubagentSession, SubagentSessionManager } from "./tools/subagent/index.js";
 import {
   TRUNCATED_TOOL_OUTPUT_FILE_LIMIT_BYTES,
   TruncatedToolOutputArchive,
@@ -88,32 +97,75 @@ function noteSuffix(base: string, note: string): string {
   return base ? `\n${note}` : note;
 }
 
+/** UTF-16 surrogate probes for budget cuts: the visible windows must not end or start mid-pair. */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** The truncation marker placed between the kept head and tail windows; the total lets the model judge whether the recovery file is worth reading. */
+function truncationMarker(headLen: number, tailLen: number, totalLen: number): string {
+  return `[output truncated: kept first ${headLen} and last ${tailLen} of ${totalLen} chars]`;
+}
+
+/** Joins visible windows around the marker; empty sides drop out so a zero head budget does not lead with a blank line. */
+function joinVisibleParts(head: string, marker: string, tail: string): string {
+  return [head, marker, tail].filter((part) => part !== "").join("\n");
+}
+
+/**
+ * Bounds one complete string (the compatibility full-message basis) to the visible budget:
+ * head and tail windows around a counting marker, with surrogate pairs kept whole at both cuts.
+ */
+function boundVisible(
+  text: string,
+  headBudget: number,
+  tailBudget: number,
+): { visible: string; truncated: boolean } {
+  const cap = headBudget + tailBudget;
+  if (text.length <= cap) return { visible: text, truncated: false };
+  let head = text.slice(0, headBudget);
+  if (head !== "" && isHighSurrogate(head.charCodeAt(head.length - 1))) head = head.slice(0, -1);
+  let tail = text.slice(text.length - tailBudget);
+  if (tail !== "" && isLowSurrogate(tail.charCodeAt(0))) tail = tail.slice(1);
+  return {
+    visible: joinVisibleParts(head, truncationMarker(head.length, tail.length, text.length), tail),
+    truncated: true,
+  };
+}
+
 export class Environment implements EnvironmentInterface {
   private readonly workspaceDir: string;
-  private readonly toolConfig: ToolConfig;
+  /** The running model context's tool configuration; replaced as a whole by `reconfigure`. */
+  private toolConfig!: ToolConfig;
   /**
    * Truncated-output recovery, derived from the generic `sessionScratchpadDir` config; null for
    * standalone embedders without a Session directory (legacy truncation-only behavior).
    */
   private readonly truncatedToolOutputArchive: TruncatedToolOutputArchive | null;
-  /** Assembled built-in tools: tool name -> BuiltinTool. Only tools supported by the registry and present in config. */
-  private readonly tools: Map<string, BuiltinTool>;
-  /** MCP Server bridge (null when config lists no servers): lazily connects and exposes `mcp__<server>__<tool>` entries. */
-  private readonly mcp: McpToolProvider | null;
+  /** Assembled built-in tools of the running context: tool name -> BuiltinTool. Only tools supported by the registry and present in config. */
+  private tools!: Map<string, BuiltinTool>;
+  /** MCP Server bridge of the running context (null when its config lists no servers): lazily connects and exposes `mcp__<server>__<tool>` entries. */
+  private mcp!: McpToolProvider | null;
   /** Long-running command session registry: constructed within this Environment and shared between exec_command / input_command. */
   private readonly commandSessions: CommandSessionManager;
   /** Background subagent session registry: constructed within this Environment and shared between run_subagent / input_subagent. */
   private readonly subagentSessions: SubagentSessionManager;
+  /** The injected child-agent runner (null for embedders without one): the host resume fallback needs it outside any tool call. */
+  private readonly subagentRunner: SubagentRunner | null;
+  /** The runtime services every tool factory receives — Session-lifetime registries and sinks, so each context's toolset is assembled onto the same ones. */
+  private readonly services: EnvironmentServices;
 
   constructor(config: EnvironmentConfig) {
     this.workspaceDir = config.workspaceDir;
-    this.toolConfig = config.toolConfig;
     this.truncatedToolOutputArchive = config.sessionScratchpadDir
       ? new TruncatedToolOutputArchive({
           rootDir: path.join(config.sessionScratchpadDir, "truncated-tool-output"),
         })
       : null;
-    this.tools = new Map();
     // The background session registry is created alongside Environment (one per Session) and
     // injected into whichever tools need it; all sessions are finalized together on dispose.
     // The vault environment variables are injected into child processes by the command session
@@ -121,9 +173,22 @@ export class Environment implements EnvironmentInterface {
     this.commandSessions = new CommandSessionManager({
       ...(config.vault !== undefined ? { vault: config.vault } : {}),
       ...(config.proxyEnv !== undefined ? { proxyEnv: config.proxyEnv } : {}),
+      ...(config.controlEnv !== undefined ? { controlEnv: config.controlEnv } : {}),
+      ...(config.pathPrepend !== undefined ? { pathPrepend: config.pathPrepend } : {}),
     });
     this.subagentSessions = new SubagentSessionManager();
-    const services = {
+    // Background-task liveness fans in from both registries and from the subagent run-state
+    // pings: the host's background-state listener hears every change of "what is still
+    // running in the background", while its run-state listener hears only the rounds.
+    this.commandSessions.onChange(() => this.emitBackgroundState());
+    this.subagentSessions.onChange(() => this.emitBackgroundState());
+    this.subagentSessions.setStateListener(() => {
+      if (this.bgDisposed) return;
+      this.subagentStateListener?.();
+      this.emitBackgroundState();
+    });
+    this.subagentRunner = config.services?.subagentRunner ?? null;
+    this.services = {
       ...config.services,
       commandSessions: this.commandSessions,
       subagentSessions: this.subagentSessions,
@@ -133,22 +198,65 @@ export class Environment implements EnvironmentInterface {
       // Live-forwarded background-subagent messages, same single-consumer pattern.
       backgroundForward: (msg: OmniMessage) => this.emitBackgroundForward(msg),
     };
-    // Assemble the tools supported by config into BuiltinTool instances; unrecognized tool
-    // names are skipped (neither exposed to the LLM nor executable).
-    for (const def of config.toolConfig.customTools) {
+    this.equip(config.toolConfig);
+    this.mcp = this.newMcpProvider(config.toolConfig.mcpServers);
+  }
+
+  /**
+   * Assembles the builtin half of a model context's toolset from its configuration: the
+   * tools supported by the registry become BuiltinTool instances (unrecognized tool names
+   * are skipped — neither exposed to the LLM nor executable). The MCP half is the provider:
+   * `newMcpProvider` at construction, `reconfigure`'s reconciliation of the live one later.
+   */
+  private equip(toolConfig: ToolConfig): void {
+    this.toolConfig = toolConfig;
+    this.tools = new Map();
+    for (const def of toolConfig.customTools) {
       const factory = BUILTIN_TOOL_FACTORIES[def.name];
-      if (factory) this.tools.set(def.name, factory(def, services));
+      if (factory) this.tools.set(def.name, factory(def, this.services));
     }
-    // MCP Servers bridge in lazily: construction only records the config; connecting and
-    // tool discovery happen on the first listTools()/executeTool() (see McpToolProvider).
-    // The vault is deliberately not handed over: MCP server processes see only the SDK's
-    // safe env defaults plus the entry's own env.
-    this.mcp =
-      config.toolConfig.mcpServers.length > 0
-        ? new McpToolProvider(config.toolConfig.mcpServers, {
-            workspaceDir: config.workspaceDir,
-          })
-        : null;
+  }
+
+  /**
+   * The MCP bridge for a server list (null without servers). MCP Servers bridge in lazily —
+   * construction only records the config; connecting and tool discovery happen on the first
+   * listTools()/executeTool() (see McpToolProvider). The vault is deliberately not handed to
+   * it: server processes see only the SDK's safe env defaults plus the entry's own env.
+   */
+  private newMcpProvider(servers: ToolConfig["mcpServers"]): McpToolProvider | null {
+    return servers.length > 0
+      ? new McpToolProvider(servers, { workspaceDir: this.workspaceDir })
+      : null;
+  }
+
+  /**
+   * Re-equips the Environment for a new model context (the composition layer calls it when a
+   * compaction opens one): the toolset — builtin entries and MCP Servers — and the vault are
+   * replaced as a whole with what the Agent State says now. MCP connections are cached by
+   * config: a server whose entry is unchanged keeps its live connection and discovered tools
+   * (a Session that compacts every turn must not respawn its servers every turn), a removed
+   * or changed one is closed, and a new or changed one connects lazily on the next
+   * listTools() — `pendingMcpServerNames()` names those. The vault reaches every command
+   * spawned from now on, while processes already running keep the environment they were
+   * started with. The Session-lifetime parts — background command processes, subagent child
+   * sessions, the listeners, the Workspace and the scratchpad — are untouched. Concrete-class
+   * surface, not part of EnvironmentInterface.
+   */
+  reconfigure(config: { toolConfig: ToolConfig; vault: Record<string, string> }): void {
+    const servers = config.toolConfig.mcpServers;
+    if (this.mcp && servers.length > 0) {
+      this.mcp.reconfigure(servers);
+    } else {
+      this.mcp?.closeQuietly();
+      this.mcp = this.newMcpProvider(servers);
+    }
+    this.equip(config.toolConfig);
+    this.commandSessions.setVault(config.vault);
+  }
+
+  /** Configured MCP servers the next listTools() will contact — those without a live connection (never connected, failed, or changed by `reconfigure`); empty once every configured server is connected. Concrete-class surface for the composition layer's connect events. */
+  pendingMcpServerNames(): string[] {
+    return this.mcp?.pendingServerNames() ?? [];
   }
 
   /** Releases runtime resources held by Environment: finalizes all managed background sessions (command and subagent) and closes MCP clients (stdio server processes included). Idempotent. */
@@ -168,6 +276,15 @@ export class Environment implements EnvironmentInterface {
   private bgListener: ((event: BackgroundTaskDoneEvent) => void) | null = null;
   private bgBuffer: BackgroundTaskDoneEvent[] = [];
   private bgDisposed = false;
+  /** Host subagent run-state listener (see setSubagentStateListener); null until a host subscribes. */
+  private subagentStateListener: (() => void) | null = null;
+  /** Host background-task state listener (see setBackgroundStateListener); null until a host subscribes. */
+  private bgStateListener: (() => void) | null = null;
+
+  private emitBackgroundState(): void {
+    if (this.bgDisposed) return;
+    this.bgStateListener?.();
+  }
 
   private emitBackgroundDone(event: BackgroundTaskDoneEvent): void {
     if (this.bgDisposed) return;
@@ -227,6 +344,124 @@ export class Environment implements EnvironmentInterface {
     return this.subagentSessions.hasRunning();
   }
 
+  /** All live subagent child sessions, foreground-window ones included (see EnvironmentInterface.listBackgroundSubagents). */
+  listBackgroundSubagents(): BackgroundSubagentInfo[] {
+    return this.subagentSessions.listLive();
+  }
+
+  /**
+   * Host-initiated message to one child session — a user's input on the child, whatever its
+   * state: steering mid-run, a follow-up run when idle, a revival through the runner when the
+   * session is no longer live (see EnvironmentInterface.sendToBackgroundSubagent). Converges
+   * on the same managed-session channel input_subagent uses, taking the same OmniMessage list;
+   * the caller's messages carry no sender (human origin), unlike the model path's
+   * "parent_agent" — and they reach both branches unchanged, so a steered round and a started
+   * round record the same author. The child runs every round at its own context's thinking
+   * level (pinned on the child Session, or inherited at spawn) — a message never changes it.
+   */
+  async sendToBackgroundSubagent(
+    childSessionId: string,
+    messages: OmniMessage[],
+    opts?: SubagentMessageOptions,
+  ): Promise<SubagentMessageOutcome> {
+    const session = this.subagentSessions.bySessionId(childSessionId);
+    if (!session) return this.resumeAndRun(childSessionId, messages, opts);
+    this.attachHostTap(session);
+    if (session.steer(messages)) return "steered";
+    if (session.running) return "busy";
+    try {
+      // A host round is the user's own conversation with the child, not work the model
+      // dispatched: it must not fire a background completion notice at the parent.
+      session.startRun(messages, { suppressDoneReport: true });
+    } catch {
+      return "gone";
+    }
+    return "started";
+  }
+
+  /**
+   * The resume fallback of sendToBackgroundSubagent: revives the released child Session
+   * (resumeSession semantics via SubagentRunner.resume), re-manages it — live index,
+   * background registration (so the model can address it again by subagent_id), forwarding
+   * tap, and the host approval fallback via track — and starts its next round with the messages.
+   */
+  private async resumeAndRun(
+    childSessionId: string,
+    messages: OmniMessage[],
+    opts?: SubagentMessageOptions,
+  ): Promise<SubagentMessageOutcome> {
+    const agentId = opts?.resume?.agentId;
+    const runner = this.subagentRunner;
+    if (agentId === undefined || !runner?.resume || this.subagentSessions.isDisposed) {
+      return "gone";
+    }
+    // Same admission rule as a spawn: never evict a running child to make room.
+    if (!this.subagentSessions.makeRoom()) return "busy";
+    let session: ManagedSubagentSession;
+    try {
+      session = new ManagedSubagentSession(
+        await runner.resume({ agentId, sessionId: childSessionId }),
+        { resumeAgentId: agentId },
+      );
+    } catch {
+      return "gone"; // No trace to resume from, or the agent is gone: nothing to revive.
+    }
+    this.subagentSessions.track(session);
+    this.subagentSessions.register(session);
+    this.attachHostTap(session);
+    try {
+      // Host-initiated like the started path: no completion notice at the parent.
+      session.startRun(messages, { suppressDoneReport: true });
+    } catch {
+      return "gone";
+    }
+    return "resumed";
+  }
+
+  /** Host-initiated abort of one child session's current run (see EnvironmentInterface.abortBackgroundSubagentRun). */
+  abortBackgroundSubagentRun(childSessionId: string): boolean {
+    const session = this.subagentSessions.bySessionId(childSessionId);
+    if (!session) return false;
+    this.attachHostTap(session);
+    return session.abortRun();
+  }
+
+  /** Host-initiated pin of one live child session's thinking level (see EnvironmentInterface.setBackgroundSubagentThinkingLevel). */
+  setBackgroundSubagentThinkingLevel(childSessionId: string, level: ThinkingLevelName): boolean {
+    return this.subagentSessions.bySessionId(childSessionId)?.setThinkingLevel(level) ?? false;
+  }
+
+  /** Attaches the single subagent run-state listener (see EnvironmentInterface.setSubagentStateListener); the manager's own listener is installed at construction and fans out to it. */
+  setSubagentStateListener(listener: () => void): void {
+    this.subagentStateListener = listener;
+  }
+
+  /** Attaches the single background-task state listener (see EnvironmentInterface.setBackgroundStateListener). Not buffered: the ping carries nothing, and a host reads the registries when it attaches. */
+  setBackgroundStateListener(listener: () => void): void {
+    this.bgStateListener = listener;
+  }
+
+  /** Attaches the host's session-lifetime fallback approval sink for child sessions (see EnvironmentInterface.setSubagentApprovalFallback). */
+  setSubagentApprovalFallback(approve: ApproveFn): void {
+    this.subagentSessions.setApprovalFallback((toolCall) =>
+      this.bgDisposed ? Promise.resolve("deny") : approve(toolCall),
+    );
+  }
+
+  /**
+   * A host touching a child proves a live-forwarding consumer exists, so attach the message
+   * tap on first touch: the child's messages then reach the frontend the moment they are
+   * produced instead of waiting for the model's next poll. Model-facing text buffering and
+   * poll semantics are unchanged; background launches already attached this tap at launch.
+   */
+  private attachHostTap(session: {
+    hasMessageTap: boolean;
+    setMessageTap(tap: (msg: OmniMessage) => void): void;
+  }): void {
+    if (session.hasMessageTap) return;
+    session.setMessageTap((msg) => this.emitBackgroundForward(msg));
+  }
+
   /** Kills one background command process (whole process group) and drops it from the registry; false when the id is unknown. */
   killBackgroundCommand(processId: string): boolean {
     return this.commandSessions.kill(processId);
@@ -237,9 +472,10 @@ export class Environment implements EnvironmentInterface {
    * Only lists tools that have been assembled (i.e. supported by the registry) — tool names
    * unrecognized in config are not exposed to the LLM (consistent with the constructor);
    * the definition (description/parameters) treats **the config entry as the single source of
-   * truth** — factories must not rewrite the definition at runtime; where a differentiated
-   * implementation is needed, use a separate explicit tool-name entry with a `forModel`
-   * annotation (e.g. read_image / describe_image).
+   * truth** — factories must not rewrite the definition at runtime; a tool whose behavior
+   * depends on the session model reads the injected services instead (read_file consults
+   * `services.visionDescriber`), and a config that wants separate entries per model class
+   * annotates them with `forModel`.
    * Only exposes `{name, description, parameters}`, dropping permission/maxOutputLength.
    * MCP Server tools follow the builtin list: the first call connects the configured
    * servers and appends their discovered tools as `mcp__<server>__<tool>` entries
@@ -255,11 +491,6 @@ export class Environment implements EnvironmentInterface {
       }));
     if (!this.mcp) return builtin;
     return [...builtin, ...(await this.mcp.listTools())];
-  }
-
-  /** Names of the validly configured MCP servers (config order; empty without MCP). Concrete-class surface for the composition layer's connect events — not part of EnvironmentInterface. */
-  mcpServerNames(): string[] {
-    return this.mcp?.serverNames() ?? [];
   }
 
   /** Per-server MCP connect outcomes, populated by the first listTools(); empty before it or without MCP. Feeds the mcp_connect_end event. */
@@ -346,18 +577,31 @@ export class Environment implements EnvironmentInterface {
         : null;
     timer?.unref?.();
 
-    // Consume the tool stream: content deltas are forwarded after online front-truncation;
-    // nested messages pass through; manual iteration to capture the generator's return value.
-    let streamed = ""; // Content forwarded so far (<= maxOutputLength)
-    let contentLen = 0; // Total length of content produced by the tool (including truncated/discarded parts)
+    // Consume the tool stream: the head window is forwarded live, text past it is withheld into
+    // a bounded rolling tail; nested messages pass through; manual iteration to capture the
+    // generator's return value.
+    // maxOutputLength <= 0 disables the budget entirely (same semantics as timeoutMs).
+    const truncationEnabled = maxOutputLength > 0;
+    const headBudget = truncationEnabled
+      ? Math.floor(maxOutputLength / 2)
+      : Number.POSITIVE_INFINITY;
+    const tailBudget = truncationEnabled ? maxOutputLength - headBudget : 0;
+    // Tail window plus slack: one char for the head's surrogate retraction and one more so a
+    // run that ends exactly on the budget boundary never evicts — a within-budget run must
+    // flush its withheld text verbatim.
+    const withheldCapacity = tailBudget + 2;
+    let streamed = ""; // Head window forwarded so far (<= headBudget)
+    let headClosed = false; // Once true, nothing more streams live; all further text is withheld
+    let withheld = ""; // Rolling buffer of text past the head window (<= withheldCapacity)
+    let contentLen = 0; // Total length of content produced by the tool (including evicted parts)
     let toolOutput: string | null = null; // Fallback: content basis when the tool produces a full message itself
     let selfReported: StopReason | undefined; // Tool's self-reported stop reason (return value takes priority over the full message)
     let selfNote: string | null = null; // Tool's self-reported end marker (e.g. exit code), appended outside truncation
     let selfImages: string[] | undefined; // Tool's self-reported images (data URL), carried via a single streamed delta and the full message
     let thrown: unknown = null;
-    // Created lazily on the first over-limit text delta when this Environment has a Session
-    // scratchpad. It captures the tool's complete text before Environment drops the overflow,
-    // but does not alter the model/frontend stream.
+    // Created lazily on the first delta that takes the total past the budget when this
+    // Environment has a Session scratchpad. It captures the tool's complete text before the
+    // rolling tail evicts the middle, but does not alter the model/frontend stream.
     let archiveCapture: TruncatedToolOutputCapture | null = null;
     const gen = tool.execute(args, {
       workspaceDir: this.workspaceDir,
@@ -392,29 +636,60 @@ export class Environment implements EnvironmentInterface {
           // Only takes delta content; start/stop are ignored (framing is uniformly handled by Environment).
           if (p.event_type !== "delta" || !p.output) continue;
           contentLen += p.output.length;
-          const exceedsVisibleLimit = maxOutputLength > 0 && contentLen > maxOutputLength;
-          if (exceedsVisibleLimit && this.truncatedToolOutputArchive) {
+          if (
+            truncationEnabled &&
+            contentLen > maxOutputLength &&
+            this.truncatedToolOutputArchive
+          ) {
             if (!archiveCapture) {
               archiveCapture = this.truncatedToolOutputArchive.startCapture();
-              // `streamed` is the exact prefix already accepted before this delta. Appending it
-              // once, then every complete current/future delta, reconstructs the pre-truncation
-              // tool text without changing what is forwarded.
+              // `streamed` then `withheld` is exactly the tool text accepted before this delta:
+              // forwarding stops for good once the head window closes, so the two segments are
+              // contiguous. Appending them once, then every complete current/future delta,
+              // reconstructs the pre-truncation tool text without changing what is forwarded.
               archiveCapture.append(streamed);
+              archiveCapture.append(withheld);
             }
             archiveCapture.append(p.output);
           }
-          // maxOutputLength <= 0 means truncation is disabled (same semantics as timeoutMs).
-          const room =
-            maxOutputLength > 0 ? maxOutputLength - streamed.length : Number.POSITIVE_INFINITY;
-          if (room > 0) {
-            const chunk = p.output.length > room ? p.output.slice(0, room) : p.output;
-            streamed += chunk;
-            // Rebuild the delta: tool_call_id is uniformly enforced by Environment, never trusting the tool's own value.
-            yield partialToolCallOutput({
-              eventType: "delta",
-              output: chunk,
-              toolCallId,
-            });
+          let rest = p.output;
+          if (!headClosed) {
+            const room = headBudget - streamed.length;
+            if (rest.length < room) {
+              streamed += rest;
+              // Rebuild the delta: tool_call_id is uniformly enforced by Environment, never trusting the tool's own value.
+              yield partialToolCallOutput({
+                eventType: "delta",
+                output: rest,
+                toolCallId,
+              });
+              rest = "";
+            } else {
+              headClosed = true;
+              let chunk = rest.slice(0, room);
+              // The closed head must not end on a pairable high surrogate: its low half would
+              // otherwise sit across the marker or in the dropped middle. Withholding it keeps
+              // the pair whole — the finalization flush reunites the two halves whenever the
+              // boundary region survives.
+              if (chunk !== "" && isHighSurrogate(chunk.charCodeAt(chunk.length - 1))) {
+                chunk = chunk.slice(0, -1);
+              }
+              if (chunk !== "") {
+                streamed += chunk;
+                yield partialToolCallOutput({
+                  eventType: "delta",
+                  output: chunk,
+                  toolCallId,
+                });
+              }
+              rest = rest.slice(chunk.length);
+            }
+          }
+          if (rest !== "") {
+            withheld += rest;
+            if (withheld.length > withheldCapacity) {
+              withheld = withheld.slice(withheld.length - withheldCapacity);
+            }
           }
         } else if (p.type === "tool_call_output") {
           // Fallback: if the tool still produces a full message, use it as the basis for content and stop reason (not needed under the new contract).
@@ -450,15 +725,28 @@ export class Environment implements EnvironmentInterface {
     }
 
     // Uniform finalization. Content basis = the tool's self-produced full message (fallback
-    // path) or the already-forwarded delta; after front-truncating to the cap, the truncation
-    // marker and interruption/timeout/error markers are appended in turn, all made up via
-    // streamed deltas — streamed concatenation == the full message.
-    const contentBase = toolOutput ?? streamed;
-    const capped =
-      maxOutputLength > 0 && contentBase.length > maxOutputLength
-        ? contentBase.slice(0, maxOutputLength)
-        : contentBase;
-    const truncated = capped.length < contentBase.length || contentLen > streamed.length;
+    // path) or the forwarded head plus the withheld tail. A within-budget run flushes the
+    // withheld text verbatim; an over-budget run keeps the head and tail windows around a
+    // counting marker. Markers and notes are then appended in turn, all made up via streamed
+    // deltas — streamed concatenation == the full message.
+    let visible: string;
+    let truncated: boolean;
+    if (toolOutput !== null) {
+      ({ visible, truncated } = boundVisible(toolOutput, headBudget, tailBudget));
+    } else if (!truncationEnabled || contentLen <= maxOutputLength) {
+      // The rolling buffer never evicts within budget, so this is the complete tool text.
+      visible = streamed + withheld;
+      truncated = false;
+    } else {
+      let tail = withheld.slice(withheld.length - tailBudget);
+      if (tail !== "" && isLowSurrogate(tail.charCodeAt(0))) tail = tail.slice(1);
+      visible = joinVisibleParts(
+        streamed,
+        truncationMarker(streamed.length, tail.length, contentLen),
+        tail,
+      );
+      truncated = true;
+    }
     // Freeze the tool's terminal facts before auxiliary archive I/O. A user abort arriving
     // while the file is being written must not reclassify an already-finished tool.
     const aborted =
@@ -479,7 +767,6 @@ export class Environment implements EnvironmentInterface {
     let stopReason: StopReason;
     const notes: string[] = [];
     if (truncated) {
-      notes.push(`[output truncated: exceeded ${maxOutputLength} chars]`);
       if (archiveResult?.status === "saved") {
         const archivePath = modelVisiblePath(archiveResult.path);
         if (archiveResult.archiveTruncated) {
@@ -494,9 +781,9 @@ export class Environment implements EnvironmentInterface {
         notes.push(`[output archive failed: ${archiveResult.code}]`);
       }
     }
-    // The tool's self-reported end marker (e.g. exit code): appended outside the truncation —
-    // if treated as a content delta it would get cut off once long output hits the cap, and the
-    // model would misread a command that failed after printing lots of output as successful.
+    // The tool's self-reported end marker (e.g. exit code): appended outside the budget — as a
+    // content delta it could be evicted from the tail window by trailing output, and the model
+    // would misread a command that failed after printing lots of output as successful.
     if (selfNote) {
       notes.push(selfNote);
     }
@@ -504,10 +791,12 @@ export class Environment implements EnvironmentInterface {
       stopReason = "aborted";
       notes.push(TOOL_ABORTED_NOTE);
     } else if (timedOut) {
-      stopReason = "failed";
+      // A tool timeout or error is definitive for this call — nothing in the harness
+      // retries a tool, so the result is fed back to the model as fatal.
+      stopReason = "fatal";
       notes.push(`[tool timeout: exceeded ${timeoutMs}ms]`);
     } else if (thrown != null) {
-      stopReason = "failed";
+      stopReason = "fatal";
       notes.push(`[tool error] ${thrown instanceof Error ? thrown.message : String(thrown)}`);
     } else {
       stopReason = selfReported ?? "completed";
@@ -515,20 +804,16 @@ export class Environment implements EnvironmentInterface {
     // The tool's reply must never be empty: an empty tool_result leaves the model unable to
     // tell "silent success" apart from "call failed", and some Providers outright reject empty
     // content blocks.
-    if (capped === "" && notes.length === 0) {
+    if (visible === "" && notes.length === 0) {
       notes.push(TOOL_EMPTY_NOTE);
     }
     const noteText = notes.join("\n");
-    const fullOutput = noteText ? appendNote(capped, noteText) : capped;
+    const fullOutput = noteText ? appendNote(visible, noteText) : visible;
 
-    // Compensating content delta: if nothing was streamed, emit the whole thing at once; on the
-    // fallback path, emit the portion of the full message beyond the already-streamed prefix
-    // (if the tool is internally inconsistent, the full message wins — no further reconciliation).
-    let compensation = "";
-    if (streamed === "") compensation = capped;
-    else if (toolOutput !== null && capped.startsWith(streamed)) {
-      compensation = capped.slice(streamed.length);
-    }
+    // Compensating content delta: everything in the visible content beyond the already-forwarded
+    // head — the withheld flush, the marker plus the tail window, or a fallback full message (if
+    // the tool is internally inconsistent, the full message wins — no further reconciliation).
+    const compensation = visible.startsWith(streamed) ? visible.slice(streamed.length) : "";
     if (compensation) {
       yield partialToolCallOutput({
         eventType: "delta",
@@ -539,7 +824,7 @@ export class Environment implements EnvironmentInterface {
     if (noteText) {
       yield partialToolCallOutput({
         eventType: "delta",
-        output: noteSuffix(capped, noteText),
+        output: noteSuffix(visible, noteText),
         toolCallId,
       });
     }
@@ -565,6 +850,6 @@ export class Environment implements EnvironmentInterface {
 /** Upfront failure (unknown tool/argument parse failure): delta(explanation) -> stop -> full failed output (start already emitted by the caller). */
 function* emitFailure(toolCallId: string, message: string): Generator<OmniMessage> {
   yield partialToolCallOutput({ eventType: "delta", output: message, toolCallId });
-  yield partialToolCallOutput({ eventType: "stop", toolCallId, stopReason: "failed" });
-  yield toolCallOutput({ output: message, toolCallId, stopReason: "failed" });
+  yield partialToolCallOutput({ eventType: "stop", toolCallId, stopReason: "fatal" });
+  yield toolCallOutput({ output: message, toolCallId, stopReason: "fatal" });
 }

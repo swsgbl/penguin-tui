@@ -8,7 +8,8 @@
  * always did — ask the approval boundary, record the decision, feed a denied call its
  * terminal output.
  *
- * Both tools that reach a shell are checked: `exec_command`'s `cmd` (the launch) and
+ * Both tools that reach a shell are checked: `exec_command`'s `cmd` (the launch, read through
+ * the tool's own argument list so its `command` alias is screened the same) and
  * `input_command`'s `chars` (what gets typed into an already-running one). Guarding only the
  * first would have made the guardrail exactly one interpreter launch deep — start `bash`,
  * which matches nothing, then type. The one exemption is a lone `\u0003`, which the tool
@@ -16,8 +17,11 @@
  *
  * The config lives in `.project_config.toml` (`[command_policy]`) — Project-owned on purpose:
  * security policy belongs to the Project, not to Agent State the Agent itself can rewrite.
- * The Session receives a parsed snapshot at creation, so the running Session's policy cannot
- * be edited from inside the Session.
+ * The Session receives a policy SOURCE — a getter answering with the policy of the model
+ * context it is running, read from disk once when each context opens: command policy is
+ * strict-tier, so an edit applies when the next context opens (rotation), never mid-file.
+ * The getter is still consulted per decision, which is what hands the tool calls after a
+ * mid-run rotation the new context's policy without any reload machinery.
  *
  * The rules are **data, not code**: every rule (name / pattern / description / enabled) is
  * project-editable, and the factory set (state/command-policy-defaults.ts) is *seeded* into
@@ -42,10 +46,14 @@
  * it and no substitute.
  * Docs: /docs/configuration § "Command policy".
  */
-import type { ApproveFn, CommandPolicyConfig, CommandPolicyRule } from "../interfaces.js";
+import type { ApproveFn, CommandPolicyConfig, CommandPolicyRule } from "../interfaces/index.js";
 import { effectiveCommandPolicyRules } from "../state/command-policy-defaults.js";
-import { EXEC_COMMAND_NAME } from "../environment/tools/exec-command.js";
+import {
+  EXEC_COMMAND_NAME,
+  EXEC_COMMAND_TEXT_ARGUMENTS,
+} from "../environment/tools/exec-command.js";
 import { INPUT_COMMAND_NAME, INTERRUPT } from "../environment/tools/input-command.js";
+import { stringArgument } from "../environment/tools/tool-arguments.js";
 
 /** A command-policy hit: the matched rule's name. */
 export interface CommandPolicyVeto {
@@ -111,13 +119,15 @@ export function evaluateCommandPolicy(
 }
 
 /**
- * The argument that carries shell text, per tool: `exec_command` launches one (`cmd`) and
- * `input_command` types into one already running (`chars`). Every other tool — MCP included —
- * is not the policy's business.
+ * The arguments that carry shell text, per tool, in the order the tool itself reads them:
+ * `exec_command` launches one (`cmd`, or its alias `command`) and `input_command` types into
+ * one already running (`chars`). Sharing the tool's own list is what keeps the screened text
+ * and the executed text one value. Every other tool — MCP included — is not the policy's
+ * business.
  */
-const SHELL_TEXT_ARGUMENT: Readonly<Record<string, string>> = {
-  [EXEC_COMMAND_NAME]: "cmd",
-  [INPUT_COMMAND_NAME]: "chars",
+const SHELL_TEXT_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
+  [EXEC_COMMAND_NAME]: EXEC_COMMAND_TEXT_ARGUMENTS,
+  [INPUT_COMMAND_NAME]: ["chars"],
 };
 
 /**
@@ -132,8 +142,8 @@ export function vetoForToolCall(
   argsJson: string,
   policy?: CommandPolicyConfig,
 ): CommandPolicyVeto | null {
-  const key = SHELL_TEXT_ARGUMENT[toolName];
-  if (key === undefined) return null;
+  const names = SHELL_TEXT_ARGUMENTS[toolName];
+  if (names === undefined) return null;
   let args: unknown;
   try {
     args = JSON.parse(argsJson) as unknown;
@@ -141,11 +151,14 @@ export function vetoForToolCall(
     return null;
   }
   if (args === null || typeof args !== "object" || Array.isArray(args)) return null;
-  const text = (args as Record<string, unknown>)[key];
-  if (typeof text !== "string") return null;
+  const text = stringArgument(args as Record<string, unknown>, names)?.value;
+  if (text === undefined) return null;
   if (text === INTERRUPT) return null;
   return evaluateCommandPolicy(text, policy);
 }
+
+/** Where the policy comes from at decision time: a getter answering with the running context's policy (see SessionConfig.commandPolicy) — consulted per approval, so a mid-run rotation swaps what later calls see. */
+export type CommandPolicySource = () => CommandPolicyConfig | undefined;
 
 /**
  * Wraps an approval callback with the policy: a vetoed call answers `"forbidden"` here and
@@ -153,10 +166,18 @@ export function vetoForToolCall(
  * it through. `"forbidden"` is the decision's own third value: the engine renders it as
  * the fixed aborted line "Tool call denied by policy." (a person's denial reads "by
  * user."), and the `approval_decision` event carries it — the model's text and the Trace
- * both name the decider.
+ * both name the decider. The `source` getter is consulted at every decision (no source, or
+ * a source yielding nothing, applies the factory rule set); a source that cannot be read
+ * fails toward the factory rules rather than waving the call through.
  */
-export function withCommandPolicy(approve: ApproveFn, policy?: CommandPolicyConfig): ApproveFn {
+export function withCommandPolicy(approve: ApproveFn, source?: CommandPolicySource): ApproveFn {
   return async (toolCall) => {
+    let policy: CommandPolicyConfig | undefined;
+    try {
+      policy = source?.();
+    } catch {
+      policy = undefined;
+    }
     const veto = vetoForToolCall(toolCall.payload.name, toolCall.payload.arguments, policy);
     if (veto) return "forbidden";
     return approve(toolCall);

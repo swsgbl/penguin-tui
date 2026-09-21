@@ -5,35 +5,49 @@
  * if the directory is empty, otherwise loads by agentId.
  * An Agent has exactly one Agent State and can run multiple times; the
  * Workspace is determined when a Session is created.
+ *
+ * A Session runs on **model contexts**, each assembled from the Agent State as it is on disk
+ * the moment the context opens — Session creation, the context a completed compaction opens,
+ * a resume that finds its context closed — and fixed until the context closes (see
+ * `assembleContext`). The Agent object's own `state` is the load-time snapshot, used for
+ * identity and initialization; no Session runs on it.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 import {
   assertValidId,
   assembleSystemPrompt,
   buildToolConfig,
   selectBuiltinToolsForModel,
   DEFAULT_COMPACTION_PROMPT,
-  DEFAULT_MAX_CONTEXT_LENGTH,
   formatModelRef,
   getModel,
   listInstalledSkills,
   listScheduleNames,
+  loadAgentState,
   loadAgentVault,
-  loadOrInitAgentState,
   loadProjectConfig,
+  listInstalledHooks,
   projectDir,
-  goalFilePath,
   resolveSessionMemory,
   resolveModelRef,
   sessionScratchpadDir,
   systemConfigPath,
   tracesDir,
   type AgentState,
+  type CompactionConfig,
   type ModelRef,
+  type ModelEntry,
   type ProjectConfig,
+  type SystemConfig,
 } from "./state/index.js";
-import { GenerativeModel, ToolCallIdAllocator, effectiveMaxContextLength } from "./llm/index.js";
+import {
+  DEFAULT_MAX_CONTEXT_LENGTH,
+  GenerativeModel,
+  ToolCallIdAllocator,
+  effectiveMaxContextLength,
+} from "./llm/index.js";
 import { Environment } from "./environment/index.js";
 import {
   Writer,
@@ -43,32 +57,49 @@ import {
   resumeTrace,
 } from "./trace/index.js";
 import { Session } from "./session.js";
+import { scriptPreToolUseHook, scriptStopHook, scriptUserPromptHook } from "./hooks/script-hook.js";
+import type { HookSubagentRequest, SessionHooks } from "./hooks/stop-hook.js";
+import type { SessionConfig } from "./session.js";
 import {
   createTempWorkspace,
   formatSessionId,
+  mcpConnectOutcome,
   sessionEnvironment,
 } from "./internal/session-support.js";
-import { compactionEnd, userText, withOrigin } from "./omnimessage/index.js";
+import {
+  compactionEnd,
+  mcpConnectBegin,
+  mcpConnectEnd,
+  sessionMeta,
+  toolListReady,
+  userText,
+  withOrigin,
+} from "./omnimessage/index.js";
 import type {
-  McpServerConnectResult,
   MessageOrigin,
   OmniMessage,
-  TokenCounts,
+  SessionMetaPayload,
   ToolCallPayload,
 } from "./omnimessage/index.js";
 import { SUBAGENT_NAME } from "./environment/tools/run-subagent.js";
 import { INPUT_SUBAGENT_NAME } from "./environment/tools/input-subagent.js";
-import { KILL_SUBAGENT_NAME } from "./environment/tools/kill-subagent.js";
-import type { CompactionSettings } from "./engine/context-engine.js";
 import type {
+  CompactionSettings,
+  OpenContextOptions,
+  OpenedContext,
+} from "./engine/context-engine.js";
+import type {
+  ApproveFn,
+  CommandPolicyConfig,
   GenerativeModelConfig,
   ProxyEnvPolicy,
+  SubagentHandle,
   SubagentRunner,
   ThinkingLevelName,
+  ToolConfig,
   ToolDefinition,
   VisionDescriberService,
-} from "./interfaces.js";
-import type { ModelEntry } from "./state/index.js";
+} from "./interfaces/index.js";
 
 /**
  * Maximum subagent spawn depth. Currently capped at 1 level (a subagent cannot spawn
@@ -92,6 +123,32 @@ export interface CreateAgentOptions {
    * user's own shell environment).
    */
   proxyEnv?: () => ProxyEnvPolicy | null;
+  /**
+   * Harness-control variables for the command subprocesses of every Session this Agent
+   * creates or resumes. The hosting server passes a policy getter here; core evaluates it
+   * with each Session's own coordinates (subagent Sessions get their own agent/session
+   * ids — a child Agent inherits the getter like `proxyEnv`, and its Sessions call it with
+   * their own context). The returned entries override vault entries of the same name (see
+   * {@link EnvironmentConfig.controlEnv}). Absent = nothing is injected (SDK/CLI
+   * standalone use).
+   */
+  controlEnv?: (ctx: ControlEnvContext) => Record<string, string>;
+  /**
+   * Directories put at the FRONT of PATH for the command subprocesses — and the hook
+   * scripts — of every Session this Agent creates or resumes, and of its subagents'
+   * Sessions, which inherit the getter like `proxyEnv`. The Web server points it at the
+   * shim directory holding its own `penguin`, so a command an Agent runs reaches the CLI
+   * of the harness that is running it rather than whatever is installed globally. Re-read
+   * at every spawn. Absent = PATH is untouched (SDK/CLI standalone use).
+   */
+  pathPrepend?: () => string[];
+}
+
+/** The Session coordinates a {@link CreateAgentOptions.controlEnv} policy is evaluated with. */
+export interface ControlEnvContext {
+  projectId: string;
+  agentId: string;
+  sessionId: string;
 }
 
 export interface CreateSessionOptions {
@@ -112,9 +169,10 @@ export interface CreateSessionOptions {
    * - a `ThinkingLevelName` pins the level;
    * - `undefined` (omitted) falls back to the config chain: the Agent's explicit
    *   `model.thinking_level` > the Project's `default_chat.thinking_level` > the built-in
-   *   `"medium"` (see `configuredThinkingLevel`);
+   *   `"medium"` (see `configuredThinkingLevel`), read again for every model context the
+   *   Session opens;
    * - `null` means "no thinking level": the config fallback is suppressed entirely
-   *   (nothing goes into the LLM config; session_meta echoes `"default"`).
+   *   (nothing goes into the LLM config).
    * Subagent spawning passes the parent Session's effective level (its level, or `null`
    * when the parent has none) unless the spawn requests an explicit level (`run_subagent`'s
    * `thinking_level`) — either way a child Session never falls back to the child Agent's
@@ -138,8 +196,110 @@ export interface ResumeSessionOptions {
   baseUrl?: string;
 }
 
+/**
+ * The facts fixed for a Session's lifetime — every model context of the Session is opened
+ * against them. Everything else a context runs with comes from the Agent State as it is on
+ * disk when the context opens (see `Agent.assembleContext`).
+ */
+interface SessionSpec {
+  sessionId: string;
+  workspaceDir: string;
+  /** The Session's model entry as resolved from the Project config at creation (or recorded at resume): reference, credentials, window and per-model annotations. */
+  modelEntry: ModelEntry;
+  apiKey: string | undefined;
+  baseUrl: string | undefined;
+  /**
+   * The Session's thinking-level pin, the tri-state of {@link CreateSessionOptions.thinkingLevel}:
+   * a value pins every context opened from now on; `null` runs them without a level;
+   * `undefined` reads the Agent config's default when each context opens. Fixed at
+   * creation: a mid-session change (`Session.thinkingLevel`) is engine state — it rides
+   * requests but reshapes no context and never lands here.
+   */
+  thinkingLevel: ThinkingLevelName | null | undefined;
+  subagentDepth: number;
+  source?: "subagent" | "schedule";
+}
+
+/**
+ * A Session's runtime components, assembled once by `buildRuntime` (shared by createSession
+ * and resumeSession) around the context the Session starts in.
+ */
+interface SessionRuntime {
+  /** Session-lifetime Environment, equipped with the initial context's toolset and vault (a later context re-equips it — see openNextContext). */
+  environment: Environment;
+  /**
+   * Opens the Session's FIRST context, lazily at the start of the first run: resolves the
+   * toolset (the Environment's first listTools connects any configured MCP Servers,
+   * published through `opts.emit` as the connect pair, then the toolset record) and builds
+   * that context's LLM object. Kept out of createSession on purpose — Session creation
+   * stays instant and the records stream on the run. The same opening procedure as
+   * `openNextContext`: only what is being opened differs.
+   */
+  bootstrap: (opts: OpenContextOptions) => Promise<{ llm: GenerativeModel }>;
+  /**
+   * Opens the context that follows a completed compaction (see ContextEngineDeps.openNextContext):
+   * the whole configuration assembled anew from the Agent State, the Environment re-equipped
+   * with it, then the same opening procedure as `bootstrap` — and the session_meta recording
+   * the context alongside its engine settings.
+   */
+  openNextContext: (opts: OpenContextOptions) => Promise<OpenedContext>;
+  /** The running context's command policy — follows the rotation (see SessionConfig.commandPolicy). */
+  commandPolicy: () => CommandPolicyConfig | undefined;
+
+  createBareLLM: () => GenerativeModel;
+  /** The child-session runner the run_subagent tool uses; sessionHooks' subagent spawner shares it. */
+  subagentRunner: SubagentRunner;
+}
+
+/**
+ * What one model context runs with, assembled from the Agent State as it was on disk at the
+ * moment the context opened; immutable for the context's lifetime.
+ */
+interface AssembledContext {
+  systemPrompt: string;
+  /** The vault's values, for the Environment's command subprocesses; only the key names enter the prompt. */
+  vault: Record<string, string>;
+  toolConfig: ToolConfig;
+  /** The Project's command policy as read when this context opened (`[command_policy]` of `.project_config.toml`) — Project-owned rather than Agent State, rotated on the same strict-tier schedule. */
+  commandPolicy: CommandPolicyConfig | undefined;
+  /** The context's effective thinking level: the Session's pin, or the config default read now. */
+  thinkingLevel: ThinkingLevelName | undefined;
+  maxTokens: number | undefined;
+  requestTimeoutMs: number | undefined;
+  /** `system_config.max_turns`; the engine treats absent as unlimited (-1). */
+  maxTurns: number | undefined;
+  compaction: CompactionSettings;
+  /** The session_meta describing this context: the prompt it runs with, and the Session-fixed facts. */
+  meta: SessionMetaPayload;
+}
+
 // Compaction-threshold derivation (`effectiveMaxContextLength`) lives with the rest of the
 // window arithmetic in llm/context-limits.ts; re-exported by llm/index.js.
+
+/**
+ * The Session's compaction settings as they follow from a `compaction` section: defaults
+ * filled in, the threshold capped by what the model's window leaves room for, and an unknown
+ * mode read as the default `summarize`.
+ *
+ * Stated once because two callers need the same answer from the same input — the context
+ * assembly below, and the live re-reader every checkpoint calls (see `compactionReader`). Two
+ * copies of the rule would let a running Session compact at a threshold no rotation would
+ * have chosen.
+ */
+function resolveCompaction(
+  config: CompactionConfig | undefined,
+  contextWindow: number | undefined,
+): CompactionSettings {
+  return {
+    maxContextLength: effectiveMaxContextLength(
+      config?.max_context_length ?? DEFAULT_MAX_CONTEXT_LENGTH,
+      contextWindow,
+    ),
+    maxSessionTurns: config?.max_session_turns ?? -1,
+    mode: config?.mode === "discard" ? "discard" : "summarize",
+    prompt: config?.prompt ?? DEFAULT_COMPACTION_PROMPT,
+  };
+}
 
 /**
  * Output cap for meta requests (title generation / vision describing): these carry their own
@@ -152,11 +312,16 @@ export function metaMaxTokens(budget: number, modelCap: number | undefined): num
   return modelCap !== undefined && modelCap > 0 ? Math.min(budget, modelCap) : budget;
 }
 
-/** Create or load an Agent. */
+/** Create or load an Agent (the one init-enabled use of `loadAgentState`). */
 export async function createAgent(opts: CreateAgentOptions = {}): Promise<Agent> {
-  const state = await loadOrInitAgentState(opts);
+  const state = await loadAgentState({
+    ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}),
+    ...(opts.projectId !== undefined ? { projectId: opts.projectId } : {}),
+    ...(opts.root !== undefined ? { root: opts.root } : {}),
+    init: {},
+  });
   const projectConfig = await loadProjectConfig(state.root, state.projectId);
-  return new Agent(state, projectConfig, opts.proxyEnv);
+  return new Agent(state, projectConfig, opts.proxyEnv, opts.controlEnv, opts.pathPrepend);
 }
 
 export class Agent {
@@ -165,23 +330,174 @@ export class Agent {
     readonly projectConfig: ProjectConfig,
     /** See {@link CreateAgentOptions.proxyEnv}; forwarded into every Session's Environment. */
     private readonly proxyEnv?: () => ProxyEnvPolicy | null,
+    /** See {@link CreateAgentOptions.controlEnv}; evaluated per Session with that Session's coordinates. */
+    private readonly controlEnv?: (ctx: ControlEnvContext) => Record<string, string>,
+    /** See {@link CreateAgentOptions.pathPrepend}; forwarded into every Session's Environment and hooks. */
+    private readonly pathPrepend?: () => string[],
   ) {}
 
   /**
    * A Session's default thinking level when no explicit per-session level is given — the
    * resolution chain (the single rule, keep both sites on it): the Agent's explicit
    * `model.thinking_level` > the Project's `default_chat.thinking_level` > the built-in
-   * `"medium"` (the documented Agent default). Mirrored by the web draft picker's DISPLAY
-   * (web features/chat/thinking-level.ts `effectiveThinkingLevel`): the picker shows this
-   * effective value, and a pick writes through to the AGENT config — the project default
-   * is only ever a fallback, never overwritten from there.
+   * `"medium"` (the documented Agent default). Read against the Agent State and the Project
+   * config a context is assembled from, so the default follows both files into each new
+   * context. Mirrored by
+   * the web draft picker's DISPLAY (web features/chat/thinking-level.ts
+   * `effectiveThinkingLevel`): the picker shows this effective value, and a pick writes
+   * through to the AGENT config — the project default is only ever a fallback, never
+   * overwritten from there.
    */
-  private configuredThinkingLevel(): ThinkingLevelName {
+  private configuredThinkingLevel(
+    state: AgentState,
+    projectConfig: ProjectConfig,
+  ): ThinkingLevelName {
     return (
-      this.state.systemConfig.model?.thinking_level ??
-      this.projectConfig.default_chat?.thinking_level ??
+      state.systemConfig.model?.thinking_level ??
+      projectConfig.default_chat?.thinking_level ??
       "medium"
     );
+  }
+
+  /**
+   * Assembles what a model context runs with, from the Agent State as it is on disk **now**:
+   * `system_config.yaml` in full — the prompt template with its section prompts and toggles,
+   * the builtin tool entries and MCP Servers, the compaction settings, `max_turns`, the
+   * model defaults — plus `AGENTS.md`, the vault, the installed Skills' metadata, the Memory
+   * indexes, the schedule roster and the Environment values (the date included). Every
+   * context opener goes through here — createSession, the context a completed compaction
+   * opens (buildRuntime's openNextContext) and a resume that finds its context closed — so an
+   * edit made during one context, by the user or by the model working on its own
+   * configuration, lands in the next context and never in the one that is running. What
+   * stays fixed is the Session itself (`spec`): id, Workspace, model entry, origin, depth and
+   * the thinking-level pin.
+   *
+   * The vault's values go to the Environment's command subprocesses and only its **key
+   * names** enter the prompt (so the model knows which API keys are available); Skills only
+   * inject metadata (name and description) and the model reads the body on demand via shell;
+   * Memory likewise injects only its index; Schedules inject only task names.
+   *
+   * `systemPrompt`, when given, is used instead of assembling it: a
+   * resume of an open context keeps the prompt its Trace recorded, since the history
+   * replayed into it was produced under that request prefix.
+   * Docs: /docs/agent-loop § "Compaction".
+   */
+  private async assembleContext(
+    spec: SessionSpec,
+    opts: { systemPrompt?: string } = {},
+  ): Promise<AssembledContext> {
+    const { root, projectId, agentId } = this.state;
+    const state = await loadAgentState({ root, projectId, agentId });
+    const vault = await loadAgentVault(root, projectId, agentId);
+    // Strict-tier alongside the Agent State even though it is Project-owned: the command
+    // policy this context runs under (and the Project half of the thinking-level chain) is
+    // the one on disk at its open.
+    const projectConfig = await loadProjectConfig(root, projectId);
+    const commandPolicy = projectConfig.command_policy;
+    let systemPrompt = opts.systemPrompt;
+    if (systemPrompt === undefined) {
+      const installedSkills = await listInstalledSkills(root, projectId, agentId);
+      // Schedule task names for the {{SCHEDULES}} roster (names only; the files' contents are
+      // the server-side scheduler's concern).
+      const scheduleNames = await listScheduleNames(root, projectId, agentId);
+      // Memory for this Session: null when the Agent has Memory off; a temporary Workspace
+      // gets the user scope only (nothing written against it could ever be read back).
+      const memory = await resolveSessionMemory({
+        root,
+        projectId,
+        agentId,
+        workspaceDir: spec.workspaceDir,
+        enabled: state.systemConfig.memory?.enabled !== false,
+      });
+      systemPrompt = assembleSystemPrompt(
+        state,
+        sessionEnvironment(spec.workspaceDir, spec.sessionId, {
+          agentId,
+          projectDir: projectDir(root, projectId),
+          provider: spec.modelEntry.provider,
+          modelId: spec.modelEntry.model_id,
+        }),
+        Object.keys(vault),
+        installedSkills,
+        memory,
+        scheduleNames,
+      );
+    }
+
+    // Tool exposure is capped by depth: a (leaf) child Agent that has reached the max spawn
+    // depth no longer gets run_subagent or input_subagent (the latter depends on the
+    // subagent_id produced by the former, so exposing it alone is meaningless). Tool entries
+    // are also selected by the session model's type through their forModel annotation
+    // (entries without it are unaffected — the built-in set carries none; read_file decides
+    // per model at runtime through the injected vision describer).
+    const canSpawn = spec.subagentDepth < MAX_SUBAGENT_DEPTH;
+    const baseToolConfig = buildToolConfig(state);
+    const modelVision = spec.modelEntry.vision !== false;
+    let customTools = selectBuiltinToolsForModel(baseToolConfig.customTools, modelVision);
+    if (!canSpawn) {
+      customTools = customTools.filter(
+        (d) =>
+          d.name !== SUBAGENT_NAME &&
+          d.name !== INPUT_SUBAGENT_NAME &&
+          // Legacy entry still present in stale stored configs; the registry no longer
+          // assembles it, this just keeps the leaf filter symmetrical.
+          d.name !== "kill_subagent",
+      );
+    }
+    const toolConfig: ToolConfig = { ...baseToolConfig, customTools };
+
+    // The context's base thinking level — the Session's tri-state pin: a value wins over
+    // every config; `null` — how subagent spawning says "the parent has none" — suppresses
+    // the config fallback entirely; only `undefined` (no pin) reads the config chain,
+    // against this context's State (Agent explicit > Project default_chat > built-in
+    // "medium", see configuredThinkingLevel). A per-request parameter, not part of the
+    // prefix: this is only the base the Session's live pin overrides, and nothing records it.
+    const pin = spec.thinkingLevel;
+    const thinkingLevel =
+      pin === null ? undefined : (pin ?? this.configuredThinkingLevel(state, projectConfig));
+
+    // Compaction config: this context's baseline. It is no longer the last word — the engine
+    // re-reads the section at every compaction checkpoint through `compactionReader` — but a
+    // context still opens on the configuration that was on disk when it opened.
+    const compaction = resolveCompaction(
+      state.systemConfig.compaction,
+      spec.modelEntry.context_window,
+    );
+
+    // session_meta: this context's runtime configuration — the assembled prompt goes both to
+    // the LLM and in here, so the Trace can audit the actual effective value and a resume
+    // rebuilds the same request prefix; the toolset travels as the tool_list_ready event (it
+    // is only known once the context's MCP Servers connected).
+    const meta: SessionMetaPayload = {
+      session_id: spec.sessionId,
+      provider: spec.modelEntry.provider,
+      model_id: spec.modelEntry.model_id,
+      model_context_window: spec.modelEntry.context_window ?? "unknown",
+      system_prompt: systemPrompt,
+      agent_state: state.stateDir,
+      workspace: spec.workspaceDir,
+      ...(spec.source !== undefined ? { source: spec.source } : {}),
+    };
+
+    return {
+      systemPrompt,
+      vault,
+      toolConfig,
+      commandPolicy,
+      thinkingLevel,
+      // Configured output cap: the entry's per-model annotation wins over the Agent's
+      // system_config value; unset inherits the Agent value. This is a ceiling, not the
+      // literal wire value: GenerativeModel clamps each request's effective cap to what the
+      // entry's context window can still fit (see llm/context-limits.ts, issue #218), so the
+      // seeded per-Agent default (32000) no longer needs a manual per-model override to work
+      // against e.g. a 32768-token window — setting the entry's `context_window` is enough.
+      maxTokens: spec.modelEntry.max_tokens ?? state.systemConfig.model?.max_tokens,
+      requestTimeoutMs: state.systemConfig.model?.timeoutMs,
+      // Max turns is an Agent runtime parameter (system_config), not a Session option.
+      maxTurns: state.systemConfig.max_turns,
+      compaction,
+      meta,
+    };
   }
 
   /**
@@ -249,142 +565,48 @@ export class Agent {
       );
     }
     const sessionId = formatSessionId();
-    const subagentDepth = opts.subagentDepth ?? 0;
-    // Effective thinking level (tri-state option): a value wins over every config; `null` —
-    // how subagent spawning says "the parent has none" — suppresses the config fallback
-    // entirely; only `undefined` (no option) reads the config chain (Agent explicit >
-    // Project default_chat > built-in "medium", see configuredThinkingLevel).
-    const thinkingLevel =
-      opts.thinkingLevel === null
-        ? undefined
-        : (opts.thinkingLevel ?? this.configuredThinkingLevel());
-
-    // Agent-level vault (agent_state/.vault.toml) and installed Skills: read the current values each time a Session is created.
-    const vault = await loadAgentVault(this.state.root, this.state.projectId, this.state.agentId);
-    const installedSkills = await listInstalledSkills(
-      this.state.root,
-      this.state.projectId,
-      this.state.agentId,
-    );
-    // Schedule task names for the {{SCHEDULES}} roster: read fresh like the vault and Skills
-    // above (names only; the files' contents are the server-side scheduler's concern).
-    const scheduleNames = await listScheduleNames(
-      this.state.root,
-      this.state.projectId,
-      this.state.agentId,
-    );
-    // Memory for this Session: null when the Agent has Memory off; a temporary Workspace gets
-    // the user scope only (nothing written against it could ever be read back). Reads the
-    // current indexes every time, like the vault and Skills above.
-    const memory = await resolveSessionMemory({
-      root: this.state.root,
-      projectId: this.state.projectId,
-      agentId: this.state.agentId,
-      workspaceDir,
-      enabled: this.state.systemConfig.memory?.enabled !== false,
-    });
-
-    // The assembled system prompt goes both to the LLM and into session_meta (so the
-    // Trace can audit the actual effective value). The vault only injects **key names**
-    // into the prompt (so the model knows which API keys are available); values only
-    // go into the subprocess environment. Skills only inject metadata (name and
-    // description); the model reads the body on demand via shell. Memory likewise injects
-    // only its index; topic bodies are read on demand. Schedules inject only task names.
-    const systemPrompt = assembleSystemPrompt(
-      this.state,
-      sessionEnvironment(workspaceDir, sessionId, {
-        agentId: this.state.agentId,
-        projectDir: projectDir(this.state.root, this.state.projectId),
-        provider: modelEntry.provider,
-        modelId: modelEntry.model_id,
-      }),
-      Object.keys(vault),
-      installedSkills,
-      memory,
-      scheduleNames,
-    );
-
-    const rt = await this.buildRuntime({
+    const spec: SessionSpec = {
       sessionId,
       workspaceDir,
       modelEntry,
       apiKey,
       baseUrl,
-      systemPrompt,
-      thinkingLevel,
-      subagentDepth,
-      vault,
-    });
+      thinkingLevel: opts.thinkingLevel,
+      subagentDepth: opts.subagentDepth ?? 0,
+      ...(opts.source !== undefined ? { source: opts.source } : {}),
+    };
+    // The first context: assembled from the Agent State on disk now (never from this Agent
+    // object's load-time snapshot — a long-lived Agent, a self-spawned subagent's for
+    // instance, would otherwise start Sessions on stale configuration).
+    const context = await this.assembleContext(spec);
+    const rt = this.buildRuntime(spec, context);
+
+    const hooks = await this.sessionHooks(
+      rt.subagentRunner,
+      spec.subagentDepth > 0 || opts.source === "subagent",
+    );
 
     const trace = new Writer({
       tracesDir: tracesDir(this.state.root, this.state.projectId, this.state.agentId),
       sessionId,
     });
 
-    return new Session({
-      // session_meta holds per-session invariants only: the thinking level is a per-turn
-      // run parameter (RunOptions.thinkingLevel) and is deliberately not recorded here;
-      // the toolset travels as the first run's tool_list_ready event (it is only known
-      // after the MCP connect the bootstrap performs).
-      meta: {
-        session_id: sessionId,
-        provider: modelEntry.provider,
-        model_id: modelEntry.model_id,
-        model_context_window: modelEntry.context_window ?? "unknown",
-        system_prompt: systemPrompt,
-        agent_state: this.state.stateDir,
-        workspace: workspaceDir,
-        ...(opts.source !== undefined ? { source: opts.source } : {}),
-      },
-      bootstrap: rt.bootstrap,
-      cancelBootstrap: () => rt.environment.cancelMcpConnect(),
-      mcpServers: rt.environment.mcpServerNames(),
-      environment: rt.environment,
-      trace,
-      createLLM: rt.createLLM,
-      createBareLLM: rt.createBareLLM,
-      compaction: rt.compaction,
-      // Where an input image lands when it becomes a path line (see SessionConfig.imagesDir).
-      imagesDir: sessionScratchpadDir(
-        this.state.root,
-        this.state.projectId,
-        this.state.agentId,
-        sessionId,
-      ),
-      modelHasVision: modelEntry.vision !== false,
-      // Goal mode's control file lives in the session scratchpad; the path is fixed per
-      // Session, so it is wired here rather than passed per-run.
-      goalFilePath: goalFilePath(
-        this.state.root,
-        this.state.projectId,
-        this.state.agentId,
-        sessionId,
-      ),
-      // Max turns comes from the Agent's system_config (runtime parameters belong to the Agent config).
-      ...(this.state.systemConfig.max_turns !== undefined
-        ? { maxTurns: this.state.systemConfig.max_turns }
-        : {}),
-      // Sandbox command policy snapshot: Project-owned (never Agent State), read once per
-      // Session so the running Session's copy cannot be edited from inside it. Absent
-      // config means the factory rule set, on.
-      ...(this.projectConfig.command_policy !== undefined
-        ? { commandPolicy: this.projectConfig.command_policy }
-        : {}),
-    });
+    return this.newSession(spec, context, rt, trace, { ...(hooks ? { hooks } : {}) });
   }
 
   /**
    * Resume an existing Session and continue the conversation.
    *
-   * The resume source is the Session's **latest-index** Trace file: runtime config is
-   * read from its `session_meta` (Model, the original system prompt text, and the
-   * Workspace all carry over from the original Session and cannot be changed), while
-   * tools and Environment are reassembled from the current Agent State. The replayed,
-   * already-committed history is injected once via AgentHub's setHistory (used only on
-   * resume); any leftover input is rebuilt as carry-over (paired fallback placeholders
-   * are synthesized in memory only, never written to the Trace). Messages after resume
-   * continue in the original Trace file (the file follows the context, not the date),
-   * and Token / turn-count stats carry over from their original values.
+   * The resume source is the Session's **latest-index** Trace file: the Session-fixed facts
+   * are read from its `session_meta` (Model and Workspace carry over from the original
+   * Session and cannot be changed), and the context is assembled from the current Agent
+   * State — keeping the recorded system prompt when the file's context is still open (see
+   * below). The replayed, already-committed history is injected once via AgentHub's
+   * setHistory (used only on resume); any leftover input is rebuilt as carry-over (paired
+   * fallback placeholders are synthesized in memory only, never written to the Trace).
+   * Messages after resume continue in the original Trace file (the file follows the
+   * context, not the date), and Token / turn-count stats carry over from their original
+   * values.
    * Docs: /docs/sessions-and-traces § "Session recovery".
    */
   async resumeSession(opts: ResumeSessionOptions): Promise<Session> {
@@ -435,31 +657,37 @@ export class Agent {
     const apiKey = opts.apiKey ?? modelEntry.api_key;
     const baseUrl = opts.baseUrl ?? modelEntry.base_url;
 
-    // Tools and Environment are reassembled from the current Agent State (tool
-    // definitions are passed with every Request and aren't part of the history); the
-    // system prompt uses the original text recorded in the Trace (identical to the
-    // original history); the vault uses current values (it's injected into the
-    // subprocess environment, not the history, so a resumed Session should get the
-    // latest keys too).
-    // The default thinking level comes from the current config chain only (Agent explicit >
-    // Project default_chat > built-in "medium", the same configuredThinkingLevel chain
-    // createSession uses): session_meta no longer records one (it became a per-turn run
-    // parameter), and a `thinking_level` still present in a legacy Trace's meta JSON is
-    // deliberately ignored — a resumed legacy subagent session falls back to this Agent's
-    // configured level instead of keeping the level it inherited at spawn time.
-    const thinkingLevel = this.configuredThinkingLevel();
-
-    const rt = await this.buildRuntime({
+    // No level at resume: the host re-applies its stored value (Session.thinkingLevel) when it holds one,
+    // and contexts opened without a pin read the Agent config's chain (the same chain
+    // createSession uses). The origin carries over from the original session_meta (a
+    // resumed scheduled/subagent Session stays marked); the on-disk value is untrusted: only
+    // the exact known origins pass, junk written by a third party is dropped rather than
+    // cast through.
+    const spec: SessionSpec = {
       sessionId,
       workspaceDir,
       modelEntry,
       apiKey,
       baseUrl,
-      systemPrompt: meta.system_prompt,
-      thinkingLevel,
+      thinkingLevel: undefined,
       subagentDepth: 0,
-      vault: await loadAgentVault(this.state.root, this.state.projectId, this.state.agentId),
-    });
+      ...(meta.source === "subagent" || meta.source === "schedule" ? { source: meta.source } : {}),
+    };
+    // The context follows the Trace. A context a completed compaction closed is opened here
+    // for the first time — nothing was produced under any configuration yet — so it is
+    // assembled from the current Agent State exactly as the compaction would have opened it,
+    // and the rotation deferred to the first write records its meta at the new file's head.
+    // An open context keeps the system prompt its file recorded — the history replayed into
+    // it was produced under that request prefix — while its tools, Environment, vault and
+    // run parameters can only come from the current Agent State: the Trace records no
+    // executable configuration (tool definitions travel with every Request and are not part
+    // of the history). The thinking level is a per-request parameter, not part of the
+    // recorded prefix: it resolves from the pin and the config like on any other open.
+    const context = await this.assembleContext(
+      spec,
+      resumed.contextClosed ? {} : { systemPrompt: meta.system_prompt },
+    );
+    const rt = this.buildRuntime(spec, context);
 
     // History is injected once into the freshly built context object as part of the lazy
     // bootstrap (setHistory is only used on resume); Session cumulative Token counts carry
@@ -469,8 +697,8 @@ export class Agent {
     // history corruption rather than a regular runtime error. With the bootstrap being
     // lazy, that corruption now surfaces on the first run instead of at resume time —
     // the price of a resume that no longer blocks on MCP connects.
-    const bootstrap: typeof rt.bootstrap = async () => {
-      const r = await rt.bootstrap();
+    const bootstrap: typeof rt.bootstrap = async (opts) => {
+      const r = await rt.bootstrap(opts);
       if (resumed.history.length > 0) {
         try {
           r.llm.setHistory(resumed.history);
@@ -481,9 +709,10 @@ export class Agent {
           );
         }
       }
-      r.llm.sessionTokens = resumed.sessionTokens;
       return r;
     };
+
+    const hooks = await this.sessionHooks(rt.subagentRunner, meta.source === "subagent");
 
     // Continue writing to the original Trace file (the Trace only records real messages; synthesized paired placeholders are re-emitted in memory alongside carry-over).
     const trace = new Writer({
@@ -505,62 +734,16 @@ export class Agent {
     // must not block the resume itself.
     if (resumed.danglingCompaction) {
       try {
-        await trace.write(compactionEnd({ ...resumed.danglingCompaction, status: "failed" }));
+        await trace.write(compactionEnd({ ...resumed.danglingCompaction, status: "retryable" }));
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         process.stderr.write(`[trace] interrupted-compaction closure failed: ${detail}\n`);
       }
     }
 
-    return new Session({
-      // Invariants only — meta writes never contain a thinking level.
-      meta: {
-        session_id: sessionId,
-        provider: modelEntry.provider,
-        model_id: modelEntry.model_id,
-        model_context_window: modelEntry.context_window ?? "unknown",
-        system_prompt: meta.system_prompt,
-        agent_state: this.state.stateDir,
-        workspace: workspaceDir,
-        // The origin carries over from the original session_meta (a resumed scheduled/subagent
-        // Session stays marked). The on-disk value is untrusted: only the exact known origins
-        // pass; junk written by a third party is dropped rather than cast through.
-        ...(meta.source === "subagent" || meta.source === "schedule"
-          ? { source: meta.source }
-          : {}),
-      },
+    return this.newSession(spec, context, rt, trace, {
       bootstrap,
-      cancelBootstrap: () => rt.environment.cancelMcpConnect(),
-      mcpServers: rt.environment.mcpServerNames(),
-      environment: rt.environment,
-      trace,
-      createLLM: rt.createLLM,
-      createBareLLM: rt.createBareLLM,
-      compaction: rt.compaction,
-      // Where an input image lands when it becomes a path line (see SessionConfig.imagesDir).
-      imagesDir: sessionScratchpadDir(
-        this.state.root,
-        this.state.projectId,
-        this.state.agentId,
-        sessionId,
-      ),
-      modelHasVision: modelEntry.vision !== false,
-      // Goal mode's control file lives in the session scratchpad; the path is fixed per
-      // Session, so it is wired here rather than passed per-run.
-      goalFilePath: goalFilePath(
-        this.state.root,
-        this.state.projectId,
-        this.state.agentId,
-        sessionId,
-      ),
-      ...(this.state.systemConfig.max_turns !== undefined
-        ? { maxTurns: this.state.systemConfig.max_turns }
-        : {}),
-      // Same policy snapshot as createSession: a resumed Session re-reads the current
-      // Project config, so a policy edit takes effect from the next load.
-      ...(this.projectConfig.command_policy !== undefined
-        ? { commandPolicy: this.projectConfig.command_policy }
-        : {}),
+      ...(hooks ? { hooks } : {}),
       // session_meta is already in the original Trace file, so it isn't rewritten; on the first write after a compaction-triggered rotation, the file is split first.
       metaAlreadyWritten: true,
       initialEngineState: {
@@ -579,6 +762,90 @@ export class Agent {
     });
   }
 
+  /**
+   * The Session's live compaction reader: what takes `compaction` out of the set of settings
+   * a model context freezes when it opens. The engine calls it at every compaction checkpoint,
+   * so a threshold, turn count, mode or prompt saved to the Agent's `system_config.yaml`
+   * reaches the conversation that is running instead of waiting for the next rotation.
+   *
+   * Cached by the file's identity on disk, so an unchanged file costs one `stat` per checkpoint
+   * and nothing else. Three fields, because no one of them is enough: the inode number changes
+   * whenever the config is saved through `atomicWriteFile` (a temp file renamed over the name,
+   * which is also why a reader never sees a half-written config), while an in-place rewrite
+   * keeps the inode and is caught by the nanosecond mtime — `mtimeMs` alone cannot separate two
+   * saves inside the same millisecond, and a threshold dragged in the Web App can produce
+   * exactly that. Size is the cheap third opinion for a filesystem with a coarse clock.
+   *
+   * Only the `compaction` section is honoured here. Everything else in the config is strict
+   * tier and belongs to the context that was assembled from it; reading the file is not
+   * licence to apply the rest of it mid-context.
+   *
+   * The model's context window comes from the Session's own entry, which is fixed at creation
+   * (a mid-conversation model change opens a new Session), so one reader serves every context
+   * the Session opens. A parse that fails throws: the engine keeps the settings in force and
+   * warns once, which is the right answer for a file being rewritten badly.
+   */
+  private compactionReader(spec: SessionSpec): () => Promise<CompactionSettings> {
+    const { root, projectId, agentId } = this.state;
+    const configPath = systemConfigPath(root, projectId, agentId);
+    const contextWindow = spec.modelEntry.context_window;
+    let cachedKey: string | null = null;
+    let cached: CompactionSettings | null = null;
+    return async (): Promise<CompactionSettings> => {
+      const stat = await fs.stat(configPath, { bigint: true });
+      const key = `${stat.mtimeNs}:${stat.size}:${stat.ino}`;
+      if (cached !== null && key === cachedKey) return cached;
+      const parsed = parseYaml(await fs.readFile(configPath, "utf8")) as unknown;
+      if (parsed === null || typeof parsed !== "object") {
+        throw new Error(`Invalid Agent State config: ${configPath} is empty or corrupted.`);
+      }
+      cached = resolveCompaction((parsed as SystemConfig).compaction, contextWindow);
+      cachedKey = key;
+      return cached;
+    };
+  }
+
+  /**
+   * Constructs the Session for `spec` running on `context` — the one assembly behind
+   * createSession and resumeSession, so initialization and resumption cannot drift apart.
+   * `extras` carries the resume-only fields (its history-injecting bootstrap wrapper, the
+   * replay-derived engine state); spread last, so an override there wins.
+   */
+  private newSession(
+    spec: SessionSpec,
+    context: AssembledContext,
+    rt: SessionRuntime,
+    trace: Writer,
+    extras: Partial<SessionConfig> = {},
+  ): Session {
+    const { root, projectId, agentId } = this.state;
+    return new Session({
+      meta: context.meta,
+      bootstrap: rt.bootstrap,
+      cancelBootstrap: () => rt.environment.cancelMcpConnect(),
+      environment: rt.environment,
+      trace,
+      openNextContext: rt.openNextContext,
+
+      createBareLLM: rt.createBareLLM,
+      compaction: context.compaction,
+      // Live tier: the baseline above is what this context opened on, and this is how every
+      // checkpoint after it asks the disk again.
+      readCompaction: this.compactionReader(spec),
+      // Where an input image lands when it becomes a path line (see SessionConfig.imagesDir).
+      imagesDir: sessionScratchpadDir(root, projectId, agentId, spec.sessionId),
+      modelHasVision: spec.modelEntry.vision !== false,
+      ...(context.maxTurns !== undefined ? { maxTurns: context.maxTurns } : {}),
+      // Sandbox command policy, strict-tier like the rest of the context (though
+      // Project-owned, never Agent State): read from disk when each context opens, so an
+      // edit applies at the Session's next rotation. Absent config means the factory rule
+      // set, on. Tool permissions need no seam of their own: Session.toolPermission
+      // answers from the Environment's toolset, which each rotation re-equips.
+      commandPolicy: rt.commandPolicy,
+      ...extras,
+    });
+  }
+
   /** Id of the most recent Session under the current Agent (determined by the timestamp in session_id); returns null if there is no Session. */
   async latestSessionId(): Promise<string | null> {
     return latestTraceSessionId(
@@ -587,51 +854,14 @@ export class Agent {
   }
 
   /**
-   * Assemble a Session's runtime components (shared by createSession and
-   * resumeSession): the child-Agent runner, Environment and tools, the LLM object
-   * and its post-compaction rebuild factory, and the compaction config.
+   * Assembles a Session's runtime components (shared by createSession and resumeSession)
+   * around the context it starts in — see {@link SessionRuntime} for what each part does.
    */
-  private async buildRuntime(args: {
-    sessionId: string;
-    workspaceDir: string;
-    /** This Session's Model entry: the caller (createSession / resumeSession) has already validated it exists in the config. */
-    modelEntry: ModelEntry;
-    apiKey: string | undefined;
-    baseUrl: string | undefined;
-    systemPrompt: string;
-    /** The Session's effective thinking level: the caller resolves the explicit option against the Agent config. */
-    thinkingLevel: ThinkingLevelName | undefined;
-    subagentDepth: number;
-    vault: Record<string, string>;
-  }): Promise<{
-    environment: Environment;
-    /**
-     * Lazy session bootstrap, run by Session at the start of the first run: resolves the
-     * toolset (the Environment's first listTools connects any configured MCP Servers)
-     * and builds the session LLM from it; `mcp` carries the per-server connect outcomes
-     * for the mcp_connect_end event. Kept out of createSession on purpose — Session
-     * creation stays instant and the run streams connect status while this happens.
-     */
-    bootstrap: () => Promise<{
-      tools: ToolDefinition[];
-      llm: GenerativeModel;
-      mcp: McpServerConnectResult[];
-    }>;
-    createLLM: (sessionTokens: TokenCounts) => GenerativeModel;
-    createBareLLM: () => GenerativeModel;
-    compaction: CompactionSettings;
-  }> {
-    const {
-      sessionId,
-      workspaceDir,
-      modelEntry,
-      apiKey,
-      baseUrl,
-      systemPrompt,
-      thinkingLevel,
-      subagentDepth,
-      vault,
-    } = args;
+  private buildRuntime(spec: SessionSpec, initial: AssembledContext): SessionRuntime {
+    const { sessionId, workspaceDir, modelEntry, apiKey, baseUrl, subagentDepth } = spec;
+    // The context the Session is running: the initial one, then whatever `openNextContext` last
+    // assembled.
+    let current = initial;
     // Child-Agent runner: injected into the run_subagent tool so it doesn't need to
     // depend on Agent/Session (breaking a circular dependency). The model can
     // optionally choose agentId (omitted = call the current Agent), the child
@@ -670,10 +900,14 @@ export class Agent {
                 root,
                 projectId,
                 agentId,
-                // A child Agent loads its own vault/config, but the proxy-env policy
-                // getter is host policy, not Agent state: the subagent's commands run in
-                // the same serving process, so they follow the same settings as the parent's.
+                // A child Agent loads its own vault/config, but the proxy-env and
+                // control-env policy getters are host policy, not Agent state: the
+                // subagent's commands run in the same serving process, so they follow the
+                // same settings as the parent's — controlEnv is then evaluated with the
+                // child Session's own coordinates.
                 ...(parentAgent.proxyEnv ? { proxyEnv: parentAgent.proxyEnv } : {}),
+                ...(parentAgent.controlEnv ? { controlEnv: parentAgent.controlEnv } : {}),
+                ...(parentAgent.pathPrepend ? { pathPrepend: parentAgent.pathPrepend } : {}),
               })
             : parentAgent;
         // The child Session follows the PARENT Session, never the Project default: with the
@@ -689,102 +923,128 @@ export class Agent {
                 ...(provider !== undefined ? { provider } : {}),
               };
         // An explicit spawn-time level (run_subagent's `thinking_level`) pins the child;
-        // otherwise the parent Session's effective thinking level (`thinkingLevel` in scope)
-        // is passed down, as a tri-state: `null` when the parent has none, so the child never
-        // falls back to its own Agent config (which would otherwise apply on a cross-agent
-        // spawn).
+        // otherwise the parent Session's creation-time level, else the base its running
+        // context opened with, is passed down as a tri-state: `null` when the parent has
+        // none, so the child never falls back to its own Agent config (which would apply on
+        // a cross-agent spawn). A mid-session `Session.thinkingLevel` assignment is engine
+        // state and is not inherited — the spawn argument exists for explicit control.
+        const parentLevel =
+          spec.thinkingLevel === undefined ? current.thinkingLevel : spec.thinkingLevel;
         const childSession = await childAgent.createSession({
           workspaceDir,
           ...childModel,
-          thinkingLevel: spawnThinkingLevel ?? thinkingLevel ?? null,
+          thinkingLevel: spawnThinkingLevel ?? parentLevel ?? null,
           subagentDepth: subagentDepth + 1,
           source: "subagent",
         });
-        // All child-session messages are tagged with an origin (the child Session id,
-        // prepended as one hop from outer to inner); the first turn forwards the
-        // child's session_meta first (including agent_state and other metadata) so the
-        // parent frontend can recognize the nested session (for rendering, stats,
-        // approval visibility); the parent Trace skips these accordingly (the child
-        // Session has its own Trace, linked by session id).
-        const hop: MessageOrigin = childSession.sessionId;
-        let metaSent = false;
-        return {
-          sessionId: hop,
-          // One-shot upfront meta for background launches (see SubagentHandle.takeMeta):
-          // shares metaSent with run, so the meta reaches the parent stream exactly once
-          // whichever side sends it first.
-          takeMeta() {
-            if (metaSent) return null;
-            metaSent = true;
-            return withOrigin(childSession.metaMessage, hop);
-          },
-          async *run({ prompt, signal, approve }) {
-            if (!metaSent) {
-              metaSent = true;
-              yield withOrigin(childSession.metaMessage, hop);
-            }
-            // Pass through the parent's approval callback: the child Session inherits
-            // the parent Agent's approval mode (with no callback, the child engine
-            // defaults to deny). The tool_call received for approval also carries the
-            // origin, so the approval UI can identify which tool a subagent is calling.
-            const childApprove = approve
-              ? (tc: OmniMessage<ToolCallPayload>) => approve(withOrigin(tc, hop))
-              : undefined;
-            // The engine writes a run's input to the CHILD's own Trace but never replays
-            // it to its consumer (a session's normal caller typed that input itself) —
-            // here the consumer is the PARENT, whose frontend has never seen the child's
-            // prompt. Forward the input message itself (origin-tagged, ahead of the run's
-            // output) so the live nested view shows the child's user side exactly like a
-            // reloaded one (history expansion splices the child Trace, which carries this
-            // same message). The parent engine drops origin messages from the parent
-            // Trace, so replay never duplicates it. Later rounds (input_subagent
-            // follow-up prompts) come through this same generator and are forwarded the
-            // same way.
-            // sender "parent_agent": in the child's Trace this user turn came from the
-            // parent agent (run_subagent's prompt / input_subagent's follow-up), not a human.
-            const input = userText(prompt, "parent_agent");
-            yield withOrigin(input, hop);
-            for await (const msg of childSession.run([input], {
-              ...(signal ? { signal } : {}),
-              ...(childApprove ? { approve: childApprove } : {}),
-            })) {
-              yield withOrigin(msg, hop);
-            }
-          },
-          dispose() {
-            childSession.dispose();
-          },
-        };
+        return subagentHandleFor(childSession);
+      },
+      // Revival: a RELEASED child session resumes with its own history, model and Workspace
+      // (resumeSession semantics) — reached by the panel and by input_subagent on a released
+      // id alike. The owning Agent comes from the caller's record (the host's session
+      // registry, or the spawn-time tombstone); omitted or self-owned reuses the parent
+      // Agent instance.
+      async resume({ agentId, sessionId }) {
+        if (agentId !== undefined) assertValidId("agent_id", agentId);
+        const childAgent =
+          agentId === undefined || agentId === parentAgentId
+            ? parentAgent
+            : await createAgent({
+                root,
+                projectId,
+                agentId,
+                ...(parentAgent.proxyEnv ? { proxyEnv: parentAgent.proxyEnv } : {}),
+                ...(parentAgent.controlEnv ? { controlEnv: parentAgent.controlEnv } : {}),
+                ...(parentAgent.pathPrepend ? { pathPrepend: parentAgent.pathPrepend } : {}),
+              });
+        const childSession = await childAgent.resumeSession({ sessionId });
+        return subagentHandleFor(childSession);
       },
     };
 
-    // Tool exposure is capped by depth: a (leaf) child Agent that has reached the
-    // max spawn depth no longer gets run_subagent, input_subagent or kill_subagent
-    // (the latter two depend on the subagent_id produced by the former, so exposing
-    // them alone is meaningless).
-    const canSpawn = subagentDepth < MAX_SUBAGENT_DEPTH;
-    const baseToolConfig = buildToolConfig(this.state);
-    // Select tool entries by the session model's type (marked via forModel: vision
-    // models use read_image, text-only models use describe_image; entries without
-    // this marker are unaffected).
-    const modelVision = modelEntry.vision !== false;
-    let customTools = selectBuiltinToolsForModel(baseToolConfig.customTools, modelVision);
-    if (!canSpawn) {
-      customTools = customTools.filter(
-        (d) =>
-          d.name !== SUBAGENT_NAME &&
-          d.name !== INPUT_SUBAGENT_NAME &&
-          d.name !== KILL_SUBAGENT_NAME,
-      );
+    /**
+     * Wraps a child Session as a SubagentHandle — shared by spawn and resume. All
+     * child-session messages are tagged with an origin (the child Session id, prepended as
+     * one hop from outer to inner); the first turn forwards the child's session_meta first
+     * (including agent_state and other metadata) so the parent frontend can recognize the
+     * nested session (for rendering, stats, approval visibility); the parent Trace skips
+     * these accordingly (the child Session has its own Trace, linked by session id).
+     */
+    function subagentHandleFor(childSession: Session): SubagentHandle {
+      const hop: MessageOrigin = childSession.sessionId;
+      let metaSent = false;
+      return {
+        sessionId: hop,
+        // One-shot upfront meta for background launches (see SubagentHandle.takeMeta):
+        // shares metaSent with run, so the meta reaches the parent stream exactly once
+        // whichever side sends it first.
+        takeMeta() {
+          if (metaSent) return null;
+          metaSent = true;
+          return withOrigin(childSession.metaMessage, hop);
+        },
+        async *run({ messages, signal, approve }) {
+          if (!metaSent) {
+            metaSent = true;
+            yield withOrigin(childSession.metaMessage, hop);
+          }
+          // Pass through the parent's approval callback: the child Session inherits
+          // the parent Agent's approval mode (with no callback, the child engine
+          // defaults to deny). The tool_call received for approval also carries the
+          // origin, so the approval UI can identify which tool a subagent is calling.
+          const childApprove = approve
+            ? (tc: OmniMessage<ToolCallPayload>) => approve(withOrigin(tc, hop))
+            : undefined;
+          // The engine writes a run's input to the CHILD's own Trace but never replays
+          // it to its consumer (a session's normal caller typed that input itself) —
+          // here the consumer is the PARENT, whose frontend has never seen the child's
+          // prompt. Forward the input messages themselves (origin-tagged, ahead of the
+          // run's output) so the live nested view shows the child's user side exactly
+          // like a reloaded one (history expansion splices the child Trace, which
+          // carries these same messages). The parent engine drops origin messages from
+          // the parent Trace, so replay never duplicates them. Later rounds
+          // (input_subagent follow-up prompts, a host panel's message) come through this
+          // same generator and are forwarded the same way.
+          // The caller owns each message's `sender` — "parent_agent" for the model's own
+          // dispatch, none for a human's message from a host panel — so the child's Trace
+          // records who actually spoke.
+          for (const input of messages) yield withOrigin(input, hop);
+          // Manual iteration so the child run's return value — whether the round was cut
+          // off — propagates to the handle's own return for the parent's round report.
+          const it = childSession.run(messages, {
+            ...(signal ? { signal } : {}),
+            ...(childApprove ? { approve: childApprove } : {}),
+          });
+          for (;;) {
+            const res = await it.next();
+            if (res.done) return res.value;
+            yield withOrigin(res.value, hop);
+          }
+        },
+        // Mid-run steering rides the child Session's own steering queue — the same
+        // mechanism a user steers the main session with. The queued message keeps its
+        // caller-chosen sender ("parent_agent" from input_subagent, none from a human
+        // panel), and the delivered [user_steering] message streams back out through
+        // `run` with the origin hop like every other child message.
+        steer(messages) {
+          return childSession.steer(messages);
+        },
+        setThinkingLevel(level) {
+          childSession.thinkingLevel = level;
+        },
+        dispose() {
+          childSession.dispose();
+        },
+      };
     }
-    const toolConfig = { ...baseToolConfig, customTools };
 
     // When the session model doesn't support images (vision=false): inject a vision
-    // model service for describe_image (forModel: "text-only", selected by the filter
-    // above) — images are described by the Project config's vision_model (a paired
-    // reference), and the tool returns text. Even when unconfigured or invalid, it is
-    // still injected (modelId=null); the tool then finishes with a failed explanation,
-    // and images are never allowed into that session's history.
+    // model service for read_file's image branch — images are described by the Project
+    // config's vision_model (a paired reference), and the tool returns text instead of
+    // image content. Even when unconfigured or invalid, it is still injected (modelId=null):
+    // its presence is what tells read_file the session model cannot view images; the tool
+    // then finishes with a failed explanation, and images are never allowed into that
+    // session's history.
     let visionDescriber: VisionDescriberService | undefined;
     if (modelEntry.vision === false) {
       const visionRef = this.projectConfig.vision_model;
@@ -818,16 +1078,17 @@ export class Agent {
       }
     }
 
-    // Environment binds the Workspace and tool config; the toolset is resolved lazily by
-    // the bootstrap below (Session's first run), not here — its first listTools connects
-    // any configured MCP Servers, and that wait belongs on the run stream (bracketed by
-    // mcp_connect events), not inside createSession. Vault environment variables are
-    // injected into command subprocesses (shared by createSession and resumeSession; the
-    // caller reads the current agent_state/.vault.toml); a child Agent loads **its
-    // own** vault via createAgent rather than inheriting the parent's.
+    // Environment binds the Workspace for the Session's lifetime and is equipped with the
+    // initial context's tool config and vault (a later context re-equips it, see
+    // openNextContext). The toolset is resolved lazily by the bootstrap below (Session's first
+    // run), not here — its first listTools connects any configured MCP Servers, and that
+    // wait belongs on the run stream (bracketed by mcp_connect events), not inside
+    // createSession. Vault environment variables are injected into command subprocesses; a
+    // child Agent loads **its own** vault via createAgent rather than inheriting the
+    // parent's.
     const environment = new Environment({
       workspaceDir,
-      toolConfig,
+      toolConfig: initial.toolConfig,
       // The Session's generic scratchpad root; Environment derives its truncated-tool-output
       // recovery directory from it.
       sessionScratchpadDir: sessionScratchpadDir(
@@ -837,72 +1098,104 @@ export class Agent {
         sessionId,
       ),
       services: { subagentRunner, ...(visionDescriber ? { visionDescriber } : {}) },
-      ...(Object.keys(vault).length > 0 ? { vault } : {}),
+      ...(Object.keys(initial.vault).length > 0 ? { vault: initial.vault } : {}),
       ...(this.proxyEnv ? { proxyEnv: this.proxyEnv } : {}),
+      // The control-env policy is bound to THIS Session's coordinates here (sessionId is
+      // final by now); the getter shape keeps it re-evaluated at every command spawn, so
+      // the host can rotate what it injects (e.g. its API token) without a rebuild.
+      ...(this.controlEnv
+        ? {
+            controlEnv: () =>
+              this.controlEnv!({
+                projectId: this.state.projectId,
+                agentId: this.state.agentId,
+                sessionId,
+              }),
+          }
+        : {}),
+      ...(this.pathPrepend ? { pathPrepend: this.pathPrepend } : {}),
     });
 
-    // Configured output cap: the entry's per-model annotation wins over the Agent's
-    // system_config value; unset inherits the Agent value. This is a ceiling, not the
-    // literal wire value: GenerativeModel clamps each request's effective cap to what the
-    // entry's context window can still fit (see llm/context-limits.ts, issue #218), so the
-    // seeded per-Agent default (32000) no longer needs a manual per-model override to work
-    // against e.g. a 32768-token window — setting the entry's `context_window` is enough.
-    const maxTokens = modelEntry.max_tokens ?? this.state.systemConfig.model?.max_tokens;
-
-    // LLM constructor args are extracted into a shared object so they can be reused as-is
-    // when rebuilding a new LLM object after compaction (with a fresh model context) — the
-    // system prompt and tool definitions aren't part of the compacted history, so the new
-    // object keeps them unchanged. The model id sent to AgentHub is always the entry's
-    // upstream `model_id` (client_type inference/passing follows it); session_meta, Trace,
-    // usage, pricing, and catalog matching all use the (provider, model_id) pair as the
-    // primary key. The tool_call_id uniqueness registry is shared with the new LLM rebuilt
-    // from llmConfig after compaction: its uniqueness scope is the Session's whole render
-    // span, so same-named tool calls after compaction don't collide with earlier cards' ids.
-    //
-    // The config is completed by `bootstrap` once the toolset is known (listTools may
-    // connect MCP Servers); `createLLM` only ever runs after the first run's bootstrap
-    // (compaction happens mid-run), so the assertion cannot fire in a legal sequence.
-    let llmConfig: GenerativeModelConfig | null = null;
-    const bootstrap = async (): Promise<{
-      tools: ToolDefinition[];
-      llm: GenerativeModel;
-      mcp: McpServerConnectResult[];
-    }> => {
-      const tools = await environment.listTools();
-      llmConfig = {
+    // The tool_call_id uniqueness registry is shared by every context's LLM object: its
+    // uniqueness scope is the Session's whole render span, so same-named tool calls after
+    // compaction don't collide with earlier cards' ids.
+    const toolCallIds = new ToolCallIdAllocator();
+    // The LLM object of one context: the Session-fixed model entry and credentials, plus the
+    // context's prompt, toolset and model defaults. The model id sent to AgentHub is always
+    // the entry's upstream `model_id` (client_type inference/passing follows it);
+    // session_meta, Trace, usage, pricing, and catalog matching all use the (provider,
+    // model_id) pair as the primary key.
+    const buildLLM = (context: AssembledContext, tools: ToolDefinition[]): GenerativeModel =>
+      new GenerativeModel({
         modelId: modelEntry.model_id,
-        toolCallIds: new ToolCallIdAllocator(),
+        toolCallIds,
         ...(apiKey !== undefined ? { apiKey } : {}),
         ...(baseUrl !== undefined ? { baseUrl } : {}),
         ...(modelEntry.client_type !== undefined ? { clientType: modelEntry.client_type } : {}),
         tools,
-        systemPrompt,
+        systemPrompt: context.systemPrompt,
         ...(modelEntry.context_window !== undefined
           ? { contextWindow: modelEntry.context_window }
           : {}),
-        ...(maxTokens !== undefined ? { maxTokens } : {}),
-        // Fast mode is a session-request annotation: it rides llmConfig (and therefore the
-        // post-compaction rebuild), while the bare/meta LLM below and the vision describer
-        // deliberately skip it — their background requests gain nothing user-facing from a
-        // premium tier, and skipping keeps them working (titles included) even while the
-        // annotation is enabled on a model that rejects it.
+        ...(context.maxTokens !== undefined ? { maxTokens: context.maxTokens } : {}),
+        // Fast mode is a session-request annotation: it rides every context's LLM object,
+        // while the bare/meta LLM below and the vision describer deliberately skip it — their
+        // background requests gain nothing user-facing from a premium tier, and skipping
+        // keeps them working (titles included) even while the annotation is enabled on a
+        // model that rejects it.
         ...(modelEntry.fast_mode === true ? { fastMode: true } : {}),
-        ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
-        ...(this.state.systemConfig.model?.timeoutMs !== undefined
-          ? { requestTimeoutMs: this.state.systemConfig.model.timeoutMs }
+        ...(context.thinkingLevel !== undefined ? { thinkingLevel: context.thinkingLevel } : {}),
+        ...(context.requestTimeoutMs !== undefined
+          ? { requestTimeoutMs: context.requestTimeoutMs }
           : {}),
-      };
-      return { tools, llm: new GenerativeModel(llmConfig), mcp: environment.mcpConnectResults() };
-    };
-    const createLLM = (sessionTokens: TokenCounts): GenerativeModel => {
-      if (llmConfig === null) {
-        throw new Error("createLLM called before the session bootstrap resolved the toolset");
+      });
+
+    // THE opening procedure — behind the first run's bootstrap and every post-compaction
+    // openNextContext alike, so initialization and rotation cannot drift apart: connects
+    // whatever MCP Servers are still pending on the Environment (publishing the connect
+    // pair around the wait when there are any — at the first open that is every configured
+    // server), resolves the toolset, publishes the toolset record, and builds the context's
+    // LLM object. The caller's `emit` decides where the records go live (the Session's
+    // first-run pump, or the engine's rotation pump).
+    const openAssembled = async (
+      context: AssembledContext,
+      emit: OpenContextOptions["emit"],
+    ): Promise<{ llm: GenerativeModel }> => {
+      const pending = environment.pendingMcpServerNames();
+      if (pending.length > 0) emit(mcpConnectBegin(pending));
+      const tools = await environment.listTools();
+      if (pending.length > 0) {
+        emit(mcpConnectEnd(mcpConnectOutcome(environment.mcpConnectResults())));
       }
-      const next = new GenerativeModel(llmConfig);
-      // Carries over the Session's cumulative Token counts, so token_usage.session stays continuous across compaction.
-      next.sessionTokens = sessionTokens;
-      return next;
+      emit(toolListReady(tools));
+      return { llm: buildLLM(context, tools) };
     };
+
+    // The first context's opener (see SessionRuntime.bootstrap).
+    const bootstrap = async (opts: OpenContextOptions): Promise<{ llm: GenerativeModel }> =>
+      openAssembled(current, opts.emit);
+
+    // The context that follows a completed compaction: assembled anew from the Agent State
+    // as it is now — an edit the model (or the user) made during the old context to
+    // AGENTS.md, system_config.yaml, the vault, the Skills or the MCP Servers lands here.
+    // The Environment is re-equipped with the new toolset and vault, then the context is
+    // opened by the same procedure as the first one — the engine yields the published
+    // records live and writes them at the head of the rotated Trace file. An Agent State
+    // that cannot be assembled (a config that no longer parses) throws: the run fails with
+    // that error and the engine keeps the old context.
+    const openNextContext = async ({ emit }: OpenContextOptions): Promise<OpenedContext> => {
+      const next = await this.assembleContext(spec);
+      current = next;
+      environment.reconfigure({ toolConfig: next.toolConfig, vault: next.vault });
+      const { llm } = await openAssembled(next, emit);
+      return {
+        llm,
+        sessionMeta: sessionMeta(next.meta),
+        maxTurns: next.maxTurns ?? -1,
+        compaction: next.compaction,
+      };
+    };
+
     // Bare LLM for one-off out-of-band requests (meta requests like generateTitle):
     // same Model/credentials, no tools, no system prompt, thinking disabled, a small
     // output cap, and an independent timeout.
@@ -932,18 +1225,96 @@ export class Agent {
     // that throw here; the instance is discarded.
     createBareLLM();
 
-    // Compaction config: defaults are filled in here; an unknown mode falls back to summarize (the default).
-    const compactionConfig = this.state.systemConfig.compaction;
-    const compaction: CompactionSettings = {
-      maxContextLength: effectiveMaxContextLength(
-        compactionConfig?.max_context_length ?? DEFAULT_MAX_CONTEXT_LENGTH,
-        modelEntry.context_window,
-      ),
-      maxSessionTurns: compactionConfig?.max_session_turns ?? -1,
-      mode: compactionConfig?.mode === "discard" ? "discard" : "summarize",
-      prompt: compactionConfig?.prompt ?? DEFAULT_COMPACTION_PROMPT,
-    };
+    return {
+      environment,
+      bootstrap,
+      openNextContext,
+      commandPolicy: () => current.commandPolicy,
 
-    return { environment, bootstrap, createLLM, createBareLLM, compaction };
+      createBareLLM,
+      subagentRunner,
+    };
   }
+
+  /**
+   * The hooks of a top-level Session: every hook package installed in the Agent's
+   * `agent_state/hooks/` (read fresh per Session, like skills), each command run as a script
+   * (hooks/script-hook.ts), plus the spawner that honors a hook's `subagent` answer —
+   * a detached child Session of this Agent (or the one it names) whose stream is dropped (its
+   * own Trace is the record) and which inherits the run's approval callback. Child Sessions —
+   * spawned or revived subagents — carry no hooks: a subagent's work belongs to its parent's
+   * Trace, and a child could not spawn a subagent anyway.
+   *
+   * `hooks.enabled: false` in the Agent's config switches all of them off at once: the
+   * packages stay installed, and this is the one place a Session's hooks are assembled.
+   */
+  private async sessionHooks(
+    runner: SubagentRunner,
+    child: boolean,
+  ): Promise<SessionHooks | undefined> {
+    if (child) return undefined;
+    const { root, projectId, agentId } = this.state;
+    // Read from disk rather than from this Agent object's load-time snapshot: a long-lived
+    // Agent would otherwise keep building Sessions on a config edited since it was loaded
+    // (the same reason assembleContext re-loads the state).
+    const { systemConfig } = await loadAgentState({ root, projectId, agentId });
+    if (systemConfig.hooks?.enabled === false) return undefined;
+    const installed = await listInstalledHooks(root, projectId, agentId);
+    // Hook scripts get the same PATH front as commands do (see
+    // CreateAgentOptions.pathPrepend). Only the environment half applies: a hook is run as
+    // `node <script>` directly, with no shell and so no login profile to re-prepend
+    // anything after it.
+    const pathPrepend = this.pathPrepend;
+    const stop = installed.flatMap((hook) =>
+      hook.stop.map((cmd) =>
+        scriptStopHook(hook.name, hook.dir, cmd.command, cmd.timeout, pathPrepend),
+      ),
+    );
+    const preToolUse = installed.flatMap((hook) =>
+      hook.pre_tool_use.map((cmd) =>
+        scriptPreToolUseHook(hook.name, hook.dir, cmd.command, cmd.timeout, pathPrepend),
+      ),
+    );
+    const userPrompt = installed.flatMap((hook) =>
+      hook.user_prompt.map((cmd) =>
+        scriptUserPromptHook(hook.name, hook.dir, cmd.command, cmd.timeout, pathPrepend),
+      ),
+    );
+    if (stop.length === 0 && preToolUse.length === 0 && userPrompt.length === 0) return undefined;
+    return {
+      ...(stop.length > 0 ? { stop } : {}),
+      ...(preToolUse.length > 0 ? { preToolUse } : {}),
+      ...(userPrompt.length > 0 ? { userPrompt } : {}),
+      spawnSubagent: async (request: HookSubagentRequest, approve?: ApproveFn) => {
+        const handle = await runner.spawn({
+          ...(request.agentId !== undefined ? { agentId: request.agentId } : {}),
+        });
+        // The child's upfront session_meta goes back to the Session, which streams it behind
+        // the hook event so a host registers the child session (a row, a place in the
+        // subagent listing) the way it does a tool-spawned one; the detached run then skips
+        // its own meta forwarding.
+        const meta = handle.takeMeta?.() ?? null;
+        runDetached(handle, [userText(request.prompt, "harness")], approve);
+        return { sessionId: handle.sessionId, meta };
+      },
+    };
+  }
+}
+
+/** Drives a hook-spawned child to completion in the background, dropping its stream (its own Trace is the record), and releases it. */
+function runDetached(handle: SubagentHandle, messages: OmniMessage[], approve?: ApproveFn): void {
+  void (async () => {
+    try {
+      const it = handle.run({ messages, ...(approve ? { approve } : {}) });
+      for (;;) {
+        const res = await it.next();
+        if (res.done) break;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[hooks] subagent ${handle.sessionId} failed: ${message}\n`);
+    } finally {
+      handle.dispose();
+    }
+  })();
 }

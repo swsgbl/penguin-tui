@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { clampYield } from "../src/environment/tools/background/index.js";
+import { DEFAULT_EMPTY_POLL_YIELD_MS } from "../src/environment/tools/command/index.js";
 import {
   AGENT_ID_PLACEHOLDER,
   AGENTS_MD_PLACEHOLDER,
@@ -41,7 +43,7 @@ import {
   resetSystemConfigToDefaults,
   getModel,
   isValidVaultKey,
-  loadOrInitAgentState,
+  loadAgentState,
   loadProjectConfig,
   memoryDir,
   scratchpadDir,
@@ -60,7 +62,7 @@ import {
   type ProjectConfig,
   type SystemConfig,
 } from "../src/state/index.js";
-import { SUBAGENT_THINKING_LEVELS } from "../src/interfaces.js";
+import { SUBAGENT_THINKING_LEVELS } from "../src/interfaces/index.js";
 import { DEFAULT_COMMAND_POLICY_RULES } from "../src/state/command-policy-defaults.js";
 import { sessionEnvironment } from "../src/internal/session-support.js";
 
@@ -100,7 +102,7 @@ describe("paths / resolveRoot", () => {
   });
 });
 
-describe("loadOrInitAgentState", () => {
+describe("loadAgentState", () => {
   // Timeout: initialization writes the full layout — 15 library skills plus the example
   // benchmark, dozens of small files — and this first init test also pays the cold-I/O cost
   // (first-touch reads of the skills package, Defender scans) on Windows runners, where a
@@ -110,7 +112,7 @@ describe("loadOrInitAgentState", () => {
     "initializes an empty agent directory with the full state layout",
     { timeout: 20_000 },
     async () => {
-      const state = await loadOrInitAgentState();
+      const state = await loadAgentState({ init: {} });
       expect(state.root).toBe(tmpRoot);
       expect(state.projectId).toBe(DEFAULT_PROJECT_ID);
       expect(state.agentId).toBe(DEFAULT_AGENT_ID);
@@ -217,7 +219,7 @@ describe("loadOrInitAgentState", () => {
       expect(tpl.indexOf(SCHEDULES_PLACEHOLDER)).toBeLessThan(tpl.indexOf("# Environment"));
       expect(state.systemConfig.model?.max_tokens).toBe(32000);
       expect(state.systemConfig.model?.thinking_level).toBe("medium");
-      expect(state.systemConfig.model?.timeoutMs).toBe(120000);
+      expect(state.systemConfig.model?.timeoutMs).toBe(300000);
       expect(state.systemConfig.tools?.mcpServers).toEqual([]);
       expect(Object.hasOwn(state.systemConfig, "description")).toBe(false);
       expect(Object.hasOwn(state.systemConfig, "subagents")).toBe(false);
@@ -225,8 +227,8 @@ describe("loadOrInitAgentState", () => {
   );
 
   it("loads an existing agent directory and returns the same system prompt", async () => {
-    const first = await loadOrInitAgentState();
-    const second = await loadOrInitAgentState();
+    const first = await loadAgentState({ init: {} });
+    const second = await loadAgentState({ init: {} });
     expect(second.systemConfig.system_prompt).toBe(first.systemConfig.system_prompt);
     expect(second.systemConfig.system_prompt).toContain("PenguinHarness");
     expect(second.agentsMd).toBe(first.agentsMd);
@@ -235,7 +237,7 @@ describe("loadOrInitAgentState", () => {
   });
 
   it("respects custom agentId / projectId", async () => {
-    const state = await loadOrInitAgentState({ agentId: "agent_x", projectId: "proj_y" });
+    const state = await loadAgentState({ init: {}, agentId: "agent_x", projectId: "proj_y" });
     expect(state.agentId).toBe("agent_x");
     expect(state.projectId).toBe("proj_y");
     expect(await exists(systemConfigPath(tmpRoot, "proj_y", "agent_x"))).toBe(true);
@@ -243,8 +245,8 @@ describe("loadOrInitAgentState", () => {
 });
 
 describe("buildToolConfig", () => {
-  it("exposes command, file, subagent (rw) and image (r) tools", async () => {
-    const state = await loadOrInitAgentState();
+  it("exposes the command, file (read_file also reads images) and subagent tools with their default contracts", async () => {
+    const state = await loadAgentState({ init: {} });
     const cfg = buildToolConfig(state);
     expect(cfg.mcpServers).toEqual([]);
     expect(cfg.customTools.map((t) => t.name)).toEqual([
@@ -253,12 +255,8 @@ describe("buildToolConfig", () => {
       "write_file",
       "exec_command",
       "input_command",
-      "kill_command",
       "run_subagent",
       "input_subagent",
-      "kill_subagent",
-      "read_image",
-      "describe_image",
     ]);
     const exec = cfg.customTools.find((t) => t.name === "exec_command")!;
     expect(exec.permission).toBe("rw");
@@ -274,21 +272,30 @@ describe("buildToolConfig", () => {
     const write = cfg.customTools.find((t) => t.name === "input_command")!;
     expect(write.permission).toBe("rw");
     expect(write.call_description).toBe(true);
+    // Same timeout tier as exec_command; the empty-poll default has to fit under it, so a
+    // default-length poll returns on its own before the Environment's timeout fires.
+    expect(write.timeoutMs).toBe(120000);
+    expect(clampYield(undefined, DEFAULT_EMPTY_POLL_YIELD_MS, write.timeoutMs)).toBe(
+      DEFAULT_EMPTY_POLL_YIELD_MS,
+    );
     expect((write.parameters as { required?: string[] }).required).toEqual([
       "description",
       "process_id",
     ]);
-    // File tools: read_file is read-only with a wider output cap; edit/write are rw.
+    // File tools: read_file is read-only with a wider output cap and the image-reading
+    // timeout (one vision request may sit inside a call); edit/write are rw.
     const readFile = cfg.customTools.find((t) => t.name === "read_file")!;
     expect(readFile.permission).toBe("r");
-    expect(readFile.timeoutMs).toBe(30000);
+    expect(readFile.timeoutMs).toBe(60000);
     expect(readFile.maxOutputLength).toBe(64000);
     expect((readFile.parameters as { required?: string[] }).required).toEqual(["file_path"]);
     expect(Object.keys((readFile.parameters as { properties: object }).properties)).toEqual([
       "file_path",
       "offset",
       "limit",
+      "prompt",
     ]);
+    expect(readFile.description).toContain("image");
     const editFile = cfg.customTools.find((t) => t.name === "edit_file")!;
     expect(editFile.permission).toBe("rw");
     expect(editFile.timeoutMs).toBe(30000);
@@ -313,37 +320,24 @@ describe("buildToolConfig", () => {
       "description",
       "subagent_id",
     ]);
-    // Both image-reading tool entries are explicitly in the config, each declaring its
-    // applicable model kind via the forModel annotation.
-    const readImage = cfg.customTools.find((t) => t.name === "read_image")!;
-    expect(readImage.forModel).toBe("vision");
-    expect(readImage.permission).toBe("r");
-    expect(Object.keys((readImage.parameters as { properties: object }).properties)).toEqual([
-      "source",
-    ]);
-    const describeImage = cfg.customTools.find((t) => t.name === "describe_image")!;
-    expect(describeImage.forModel).toBe("text-only");
-    expect(describeImage.permission).toBe("r");
-    expect(Object.keys((describeImage.parameters as { properties: object }).properties)).toEqual([
-      "source",
-      "prompt",
-    ]);
-    expect((describeImage.parameters as { required?: string[] }).required).toEqual(["source"]);
+    // No built-in entry is pinned to a model class: read_file serves both at runtime.
+    expect(cfg.customTools.every((t) => t.forModel === undefined)).toBe(true);
   });
 
-  it("selectBuiltinToolsForModel picks the matching image tool per model kind", async () => {
-    const state = await loadOrInitAgentState();
-    const all = buildToolConfig(state).customTools;
-    // Vision model: read_image is kept, describe_image is filtered out; unannotated tools are unaffected.
-    const forVision = selectBuiltinToolsForModel(all, true);
-    expect(forVision.some((t) => t.name === "read_image")).toBe(true);
-    expect(forVision.some((t) => t.name === "describe_image")).toBe(false);
-    expect(forVision.filter((t) => t.name === "exec_command")).toHaveLength(1);
-    // Text-only model: describe_image is kept.
-    const forText = selectBuiltinToolsForModel(all, false);
-    expect(forText.some((t) => t.name === "read_image")).toBe(false);
-    expect(forText.some((t) => t.name === "describe_image")).toBe(true);
-    expect(forText.filter((t) => t.name === "exec_command")).toHaveLength(1);
+  it("selectBuiltinToolsForModel keeps an entry annotated for the session model's class and every unannotated one", () => {
+    const entries = [
+      { name: "for_vision", description: "v", forModel: "vision" as const },
+      { name: "for_text", description: "t", forModel: "text-only" as const },
+      { name: "read_file", description: "any" },
+    ];
+    expect(selectBuiltinToolsForModel(entries, true).map((t) => t.name)).toEqual([
+      "for_vision",
+      "read_file",
+    ]);
+    expect(selectBuiltinToolsForModel(entries, false).map((t) => t.name)).toEqual([
+      "for_text",
+      "read_file",
+    ]);
   });
 
   it("loads MCP Server config from system_config.yaml", () => {
@@ -383,12 +377,8 @@ describe("buildToolConfig", () => {
       "write_file",
       "exec_command",
       "input_command",
-      "kill_command",
       "run_subagent",
       "input_subagent",
-      "kill_subagent",
-      "read_image",
-      "describe_image",
     ]);
   });
 });
@@ -408,7 +398,7 @@ describe("buildToolConfig — per-tool call_description filter", () => {
     (t.parameters as { required?: string[] }).required;
 
   it("keeps the config-declared description property when call_description is missing or true (defaults)", async () => {
-    const state = await loadOrInitAgentState();
+    const state = await loadAgentState({ init: {} });
     const cfg = buildToolConfig(state);
     for (const name of ["exec_command", "input_command", "run_subagent", "input_subagent"]) {
       const tool = cfg.customTools.find((t) => t.name === name)!;
@@ -420,7 +410,7 @@ describe("buildToolConfig — per-tool call_description filter", () => {
       expect(required(tool)).toContain("description");
     }
     // The file tools' path argument is self-describing: no description parameter in config.
-    for (const name of ["read_file", "edit_file", "write_file", "read_image", "describe_image"]) {
+    for (const name of ["read_file", "edit_file", "write_file"]) {
       const tool = cfg.customTools.find((t) => t.name === name)!;
       expect(properties(tool)["description"]).toBeUndefined();
     }
@@ -494,7 +484,7 @@ describe("buildToolConfig — per-tool call_description filter", () => {
 
 describe("assembleSystemPrompt", () => {
   it("renders default system prompt placeholders", async () => {
-    const state = await loadOrInitAgentState();
+    const state = await loadAgentState({ init: {} });
     const prompt = assembleSystemPrompt(
       state,
       sessionEnvironment("/tmp/penguin-ws", "session-test-1", {
@@ -527,7 +517,7 @@ describe("assembleSystemPrompt", () => {
   });
 
   it("default prompt carries the port and API-key guardrails", async () => {
-    const state = await loadOrInitAgentState();
+    const state = await loadAgentState({ init: {} });
     const prompt = assembleSystemPrompt(state);
     // The wording of these rules is tuned freely; what must not drift is what they never say.
     // Ports: the service numbers are deliberately not listed, so a model cannot read one out
@@ -633,7 +623,9 @@ describe("assembleSystemPrompt", () => {
       modelId: "deepseek-v4-pro",
       platform: "darwin",
       osVersion: "Darwin 25.0.0",
-      shell: "zsh",
+      // The shell a pre-{{SHELL}} template already implies, so the compatibility fallback
+      // stays out of this assertion; its own cases live in their describe block below.
+      shell: "bash",
       date: "2026-06-30",
     });
     expect(prompt).toBe("base prompt");
@@ -681,7 +673,7 @@ describe("assembleSystemPrompt", () => {
   });
 
   it("does not auto-inject other Agent State files", async () => {
-    const state = await loadOrInitAgentState();
+    const state = await loadAgentState({ init: {} });
     await fs.writeFile(
       path.join(memoryDir(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID), "note.md"),
       "MEMORY_SHOULD_NOT_BE_IN_PROMPT",
@@ -693,7 +685,7 @@ describe("assembleSystemPrompt", () => {
       "utf8",
     );
 
-    const reloaded = await loadOrInitAgentState();
+    const reloaded = await loadAgentState({ init: {} });
     const prompt = assembleSystemPrompt(reloaded);
 
     expect(prompt).not.toContain("MEMORY_SHOULD_NOT_BE_IN_PROMPT");
@@ -701,7 +693,7 @@ describe("assembleSystemPrompt", () => {
   });
 
   it("replaces generated Session environment field placeholders when provided", async () => {
-    const state = await loadOrInitAgentState();
+    const state = await loadAgentState({ init: {} });
     const env = sessionEnvironment(
       "/tmp/penguin-ws",
       "session-test-1",
@@ -732,9 +724,10 @@ describe("assembleSystemPrompt", () => {
     expect(prompt.indexOf("Model ID:")).toBeLessThan(prompt.indexOf("Session ID:"));
   });
 
-  // The win32 Shell-line fallback for pre-{{SHELL}} templates (system_config.yaml is baked at
-  // Agent creation and never auto-upgraded). Removable together with `withShellLineFallback`
-  // once pre-{{SHELL}} Agent configs are no longer expected in the wild.
+  // The Shell-line fallback for pre-{{SHELL}} templates (system_config.yaml is baked at Agent
+  // creation and never auto-upgraded), gated on the resolved shell rather than the platform.
+  // Removable together with `withShellLineFallback` once pre-{{SHELL}} Agent configs are no
+  // longer expected in the wild.
   describe("Shell line fallback for templates without {{SHELL}}", () => {
     const stateWithPrompt = (system_prompt: string) => ({
       root: tmpRoot,
@@ -786,19 +779,21 @@ describe("assembleSystemPrompt", () => {
       expect(prompt.split("- Shell: pwsh").length - 1).toBe(1);
     });
 
-    it("keeps POSIX output byte-identical (no injected line)", () => {
-      for (const platform of ["linux", "darwin"]) {
+    // Bash is what a pre-{{SHELL}} template already implies, so a resolved bash needs no line
+    // — on every platform, Windows included.
+    it("keeps the prompt byte-identical wherever bash resolved (no injected line)", () => {
+      for (const platform of ["linux", "darwin", "win32"]) {
         const prompt = assembleSystemPrompt(stateWithPrompt(preShellTemplate), {
           ...envFor(platform),
           shell: "bash",
-          osVersion: "Linux 6.1.0",
+          osVersion: "OS 1.0",
         });
         expect(prompt).toBe(
           [
             "intro",
             "# Environment",
             `- Platform: ${platform}`,
-            "- OS Version: Linux 6.1.0",
+            "- OS Version: OS 1.0",
             "- Date: 2026-07-27",
             "",
             "# Tail section",
@@ -806,6 +801,35 @@ describe("assembleSystemPrompt", () => {
           ].join("\n"),
         );
         expect(prompt).not.toContain("Shell:");
+      }
+    });
+
+    // Shell resolution falls back to zsh / dash / sh on a POSIX box without bash, and a
+    // pre-{{SHELL}} template would otherwise leave the model writing bash syntax into it.
+    it("injects the line on POSIX when the resolved shell is not bash", () => {
+      for (const { platform, shell } of [
+        { platform: "linux", shell: "dash" },
+        { platform: "darwin", shell: "zsh" },
+      ]) {
+        const prompt = assembleSystemPrompt(stateWithPrompt(preShellTemplate), {
+          ...envFor(platform),
+          shell,
+          osVersion: "OS 1.0",
+        });
+        expect(prompt).toBe(
+          [
+            "intro",
+            "# Environment",
+            `- Shell: ${shell}`,
+            `- Platform: ${platform}`,
+            "- OS Version: OS 1.0",
+            "- Date: 2026-07-27",
+            "",
+            "# Tail section",
+            "tail",
+          ].join("\n"),
+        );
+        expect(prompt.split(`- Shell: ${shell}`).length - 1).toBe(1);
       }
     });
 
@@ -843,7 +867,7 @@ describe("assembleSystemPrompt", () => {
 
 describe("resetSystemConfigToDefaults", () => {
   it("replaces everything with the current defaults, keeping only name/description/version", async () => {
-    await loadOrInitAgentState();
+    await loadAgentState({ init: {} });
     const configPath = systemConfigPath(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
     // An old on-disk config: custom prompt/runtime/tools plus a key outside the schema.
     await fs.writeFile(
@@ -885,14 +909,14 @@ describe("resetSystemConfigToDefaults", () => {
     expect(written.tools).toEqual(defaults.tools);
 
     // The file on disk round-trips to the same object; out-of-schema keys are gone.
-    const reloaded = await loadOrInitAgentState();
+    const reloaded = await loadAgentState({ init: {} });
     expect(reloaded.systemConfig).toEqual(written);
     expect("custom_extra_key" in reloaded.systemConfig).toBe(false);
     expect(reloaded.systemConfig.system_prompt).toContain("App Data Dir: {{PROJECT_DIR}}");
   });
 
   it("normalizes an invalid version to 1 and keeps a missing name/description absent", async () => {
-    await loadOrInitAgentState();
+    await loadAgentState({ init: {} });
     const configPath = systemConfigPath(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
     await fs.writeFile(configPath, "system_prompt: old\nversion: nonsense\n", "utf8");
     const written = await resetSystemConfigToDefaults(
@@ -1280,9 +1304,30 @@ describe("project-config round trip", () => {
     expect(entry?.vision).toBeUndefined();
   });
 
-  it("default config presets the full model catalog (default = deepseek deepseek-v4-flash)", () => {
+  it("default config presets the full model catalog (default = deepseek deepseek-flash)", () => {
     const cfg = defaultProjectConfig();
-    expect(cfg.default_model).toEqual({ provider: "deepseek", model_id: "deepseek-v4-flash" });
+    expect(cfg.default_model).toEqual({
+      provider: "deepseek",
+      model_id: "deepseek-flash",
+    });
+    // The default has to be a model that can actually read an image: a new Project's first
+    // pasted screenshot goes to it, and a text-only model would decline one for a reason
+    // nothing on screen explains.
+    const chosen = MODEL_CATALOG.find(
+      (m) =>
+        m.provider === cfg.default_model!.provider && m.modelId === cfg.default_model!.model_id,
+    );
+    expect(chosen?.supportsVision).toBe(true);
+    // And it has to be routable as written. deepseek-flash carries no `deepseek-v4`
+    // substring, which is all AgentHub routes DeepSeek on, so the preset entry for the
+    // default must carry the catalog row's pinned client and endpoint — a default that
+    // resolved to no client would fail every first request.
+    const defaultEntry = cfg.models.find(
+      (m) =>
+        m.provider === cfg.default_model!.provider && m.model_id === cfg.default_model!.model_id,
+    );
+    expect(defaultEntry?.client_type).toBe("deepseek-v4");
+    expect(defaultEntry?.base_url).toBe("https://api.deepseek.com");
     // The catalog is presented in full: provider and model_id are separate columns, model_id
     // being the plain upstream id (vision is only persisted as false for models that don't
     // support images).
@@ -1753,12 +1798,12 @@ describe("defensive config parsing", () => {
   it("throws a clear error when system_config.yaml is empty or corrupt", async () => {
     // First initialize normally, then empty out system_config.yaml; reloading should throw a
     // clear error rather than producing an undefined-laden message.
-    await loadOrInitAgentState();
+    await loadAgentState({ init: {} });
     const cfgPath = systemConfigPath(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
     await fs.writeFile(cfgPath, "", "utf8");
-    await expect(loadOrInitAgentState()).rejects.toThrow(/system_prompt|Invalid|corrupted/);
+    await expect(loadAgentState({ init: {} })).rejects.toThrow(/system_prompt|Invalid|corrupted/);
 
     await fs.writeFile(cfgPath, "just a string, not a mapping", "utf8");
-    await expect(loadOrInitAgentState()).rejects.toThrow(/system_prompt|Invalid|corrupted/);
+    await expect(loadAgentState({ init: {} })).rejects.toThrow(/system_prompt|Invalid|corrupted/);
   });
 });

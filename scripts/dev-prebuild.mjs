@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 /**
- * Serialized dev prestep: ensure dependencies are installed, then build the workspace deps
- * the dev servers consume (skills, core).
+ * Serialized dev prestep: ensure dependencies are installed, then build what the dev
+ * servers consume: packages/core, and packages/cli for the `penguin` a dev server hands the
+ * Agents it runs (it writes a shim at `<root>/bin/penguin` pointing at
+ * `packages/cli/dist/penguin.js`, so that file has to exist and be current when the server
+ * starts — `tsx watch` never rebuilds it).
  *
- * dev:server and dev:web must both build packages/skills and packages/core before starting
+ * dev:server and dev:web must build packages/core before starting
  * (never start on stale deps — see the 2026-07-17 design changelog entry), and every dev
  * command needs `pnpm install` to be current (a fresh clone, or a pulled lockfile change,
  * otherwise starts against missing/stale packages). But when two dev commands launch at the
@@ -25,7 +28,7 @@
  *   re-invocation (from packages/server's dev script) is a no-op. The window is
  *   deliberately tiny so a human edit-then-restart cycle always rebuilds.
  *
- * Usage: `node scripts/dev-prebuild.mjs` (install + build skills/core) or
+ * Usage: `node scripts/dev-prebuild.mjs` (install + build core/cli) or
  * `node scripts/dev-prebuild.mjs --install-only` (dev:docs / dev:landing — no workspace
  * deps to build, but installs must still be current).
  */
@@ -108,7 +111,7 @@ function readText(file) {
 }
 
 /**
- * Content fingerprint of the injected workspace deps' build output (skills + core dist):
+ * Content fingerprint of the injected workspace deps' build output (plugins + core dist):
  * every file's bytes are hashed — chunk renames alone would not do, because tsup's entry
  * outputs keep stable filenames and hold entry-resident code, so an equal-length change
  * there would slip past a path+size check. mtimes are deliberately excluded (tsup runs
@@ -117,7 +120,7 @@ function readText(file) {
  */
 function injectedDistFingerprint() {
   const parts = [];
-  for (const rel of ["packages/skills/dist", "packages/core/dist"]) {
+  for (const rel of ["packages/core/dist"]) {
     const base = path.join(ROOT, rel);
     try {
       for (const entry of readdirSync(base, { recursive: true, withFileTypes: true })) {
@@ -211,16 +214,12 @@ try {
       refreshViteCache();
       exitCode = 0;
     } else {
-      console.log("[dev-prebuild] building skills + core...");
+      console.log("[dev-prebuild] building core and the CLI...");
+      // One pnpm invocation, so the two run in dependency order: the CLI bundle inlines
+      // core, and core has to be rebuilt first for it to inline the current one.
       const res = spawnSync(
         "pnpm",
-        [
-          "--filter",
-          "@prismshadow/penguin-skills",
-          "--filter",
-          "@prismshadow/penguin-core",
-          "build",
-        ],
+        ["--filter", "@prismshadow/penguin-core", "--filter", "@prismshadow/penguin-cli", "build"],
         // shell on Windows: pnpm is a .cmd shim there (see ensureInstalled).
         { cwd: ROOT, stdio: "inherit", shell: process.platform === "win32" },
       );

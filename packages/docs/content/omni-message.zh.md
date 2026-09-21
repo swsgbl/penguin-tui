@@ -26,7 +26,7 @@ interface OmniMessage<P extends OmniPayload = OmniPayload> {
 | --- | --- | --- |
 | `session_meta` | 一个模型上下文的完整运行配置 | 每个上下文恰好一条 |
 | `model_msg` | 模型上下文中的内容消息(文本、思考、工具调用与结果) | 主体 |
-| `event_msg` | 上下文之外的运行事件(审批、用量、压缩、中断) | 伴随 |
+| `event_msg` | 上下文之外的运行事件(审批、用量、压缩、中断、hook 回答) | 伴随 |
 
 ## session_meta
 
@@ -43,9 +43,9 @@ interface SessionMetaPayload {
 }
 ```
 
-session_meta 只承载**会话级不变量**——模型、系统提示词、Workspace 在 Session 生命周期内不可变；恢复 Session 时引擎直接以 Trace 中的这条消息为运行时配置，见 [Session 与 Trace](/sessions-and-traces)。思考等级是逐轮参数（随每次 Task 下发），不记录在此；旧版 Trace 的 meta 里可能仍带 `thinking_level` 字段，恢复时会被忽略——恢复后的 Session 直接读取 Agent 当前配置。
+session_meta 描述**一个模型上下文**：模型与 Workspace 在 Session 生命周期内不可变，系统提示词则按上下文固定——压缩轮转出的新文件以携带新上下文提示词的 `session_meta` 开头——该提示词按当时的 Agent State 装配（见[上下文压缩](/agent-loop)）；恢复 Session 时引擎直接以最新文件中的这条消息为运行时配置，见 [Session 与 Trace](/sessions-and-traces)。思考等级不在此列：它是每请求参数——Session 钉住值（软限制，自下一次请求生效、允许中途更换），未钉住取上下文开启时读到的 Agent 配置缺省——不作任何记录；旧 Trace 中出现的 `thinking_level` 字段仅作展示，不再读取。
 
-工具 schema **不在 meta 里**：工具集要等 MCP Server 连接完成才可知，而 meta 不应等待——完整工具定义在首次 run 时以独立的 `tool_list_ready` 事件下发（见 event_msg）。拆分前的旧版 Trace 在 meta 里内嵌 `tools` 字段，该字段已明确不再读取（旧 Trace 的工具记录不再展示）。
+工具 schema **不在 meta 里**：工具集要等 MCP Server 连接完成才可知，而 meta 不应等待——完整工具定义在首次 run 时以独立的 `tool_list_ready` 事件下发，压缩开启的每个上下文则在其 Trace 文件头部、紧随该上下文的 `session_meta` 之后再发一次（见 event_msg）。拆分前的旧版 Trace 在 meta 里内嵌 `tools` 字段，该字段已明确不再读取（旧 Trace 的工具记录不再展示）。
 
 ## model_msg：完整消息
 
@@ -94,7 +94,7 @@ interface ToolCallOutputPayload {
   type: "tool_call_output";
   role: "user";
   output: string;
-  images?: string[];          // data:<mime>;base64,… 列表(如 read_image 的结果)
+  images?: string[];          // data:<mime>;base64,… 列表(如 read_file 读图的结果)
   tool_call_id: string;
   stop_reason?: StopReason;
 }
@@ -175,7 +175,7 @@ partial_text(start) → partial_text(delta) → … → partial_text(stop) → t
 
 ## event_msg
 
-十一种事件 payload，全部逐字段列出：
+十二种事件 payload，全部逐字段列出：
 
 ```ts
 interface ToolListReadyPayload {
@@ -245,7 +245,7 @@ interface ApprovalDecisionPayload {
 
 interface TokenUsagePayload {
   type: "token_usage";
-  session: TokenCounts;       // Session 累计
+  session: TokenCounts;       // Session 累计——由引擎统一累计盖章(LLM 只报 `request`)
   request: TokenCounts;       // 本次 Request
 }
 
@@ -282,6 +282,19 @@ interface AbortPayload {
 interface SubagentPayload {
   type: "subagent";
   session_id: string;         // 父 Trace 中指向直接子 Session 的指针
+}
+
+interface HookPayload {
+  type: "hook";
+  hook: "stop" | "pre_tool_use";    // 触发的 hook 点（见运行循环的 hook 两节）
+  name: string;               // hook 名："goal"、"continual-learning"……
+  decision?: "continue" | "stop"    // stop 点
+    | "allow" | "deny";             // pre_tool_use 点；只留记录时缺省
+  reason?: string;            // 一行给人看的说明
+  output?: Record<string, string | number | boolean>;
+                              // hook 自己的记录——goal hook 写 status / round /
+                              // tokens_used / budget；continue 注入的输入不在这里，
+                              // 它是紧随其后的那条 user 消息
 }
 ```
 

@@ -6,7 +6,10 @@
 import { describe, expect, it } from "vitest";
 import type { ChatItem } from "../src/lib/omni/stream-model";
 import { handoffMessage } from "../src/features/chat/agent-handoff";
-import { buildScheduledMessage } from "@prismshadow/penguin-core/markers";
+import {
+  buildBackgroundTaskDoneMessage,
+  buildScheduledMessage,
+} from "@prismshadow/penguin-core/markers";
 import {
   OUTLINE_MIN_TURNS,
   OUTLINE_WINDOW_AFTER,
@@ -24,6 +27,13 @@ import {
 
 let nextId = 0;
 const user = (text: string): ChatItem => ({ kind: "user_text", id: nextId++, text });
+// A harness-injected input (a goal round's protocol): opens no entry, separates user runs.
+const harness = (text: string): ChatItem => ({
+  kind: "user_text",
+  id: nextId++,
+  text,
+  sender: "harness",
+});
 const image = (): ChatItem => ({ kind: "user_image", id: nextId++, imageUrl: "blob:x" });
 const steering = (text: string): ChatItem => ({ kind: "user_steering", id: nextId++, text });
 const assistant = (text: string, streaming = false): ChatItem => ({
@@ -77,12 +87,49 @@ describe("buildOutline", () => {
     expect(outline[0]).toMatchObject({ question: "real question", answer: "answer" });
   });
 
-  it("keeps one entry per goal run (later rounds merge into round 1) and includes scheduled turns", () => {
-    const round = (n: number) => `[goal]\nround: ${n}\nobjective: o\n[/goal]\ndo the thing`;
+  it("background notices: the steered item stays inside the turn, the idle-launched turn titles its entry with the report", () => {
+    const report = "Background command finished: `sleep 5` (process_id proc-1) — exit code 0";
+    const steered: ChatItem = {
+      kind: "background_notice",
+      id: nextId++,
+      text: buildBackgroundTaskDoneMessage(
+        {
+          kind: "command",
+          id: "proc-1",
+          status: "completed",
+          detail: "exit code 0",
+          delivery: "steering",
+        },
+        report,
+      ),
+    };
     const items: ChatItem[] = [
-      user(round(1)),
+      user("build it"),
+      steered,
+      assistant("it finished"),
+      stats(),
+      // The idle path: the notice arrives as ordinary user_text and opens its own entry —
+      // titled by the harness report body, not the raw marker block.
+      user(
+        buildBackgroundTaskDoneMessage(
+          { kind: "command", id: "proc-2", status: "completed", detail: "exit code 0" },
+          report,
+        ),
+      ),
+      assistant("reacted"),
+    ];
+    const outline = buildOutline(items);
+    expect(outline).toHaveLength(2);
+    expect(outline[0]).toMatchObject({ question: "build it", answer: "it finished" });
+    expect(outline[1]).toMatchObject({ question: report, answer: "reacted" });
+  });
+
+  it("keeps one entry per goal run (harness rounds merge into the objective) and includes scheduled turns", () => {
+    const items: ChatItem[] = [
+      user("do the thing"),
+      harness("goal round 1 protocol"),
       assistant("round 1 reply"),
-      user(round(2)),
+      harness("goal round 2 protocol"),
       assistant("round 2 reply"),
       user(buildScheduledMessage("nightly", "2026-08-01T00:00:00Z", "scheduled prompt")),
       assistant("scheduled reply"),
