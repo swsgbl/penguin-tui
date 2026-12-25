@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end verification (Playwright + mock LLM): build plugins/core/server/web -> start mock Anthropic SSE ->
-# start server (temp data root) -> run chat.spec.mjs. SKIP_BUILD=1 skips the build.
+# start server (temp data root) -> run Playwright with the requested filters. SKIP_BUILD=1 skips the build.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -24,8 +24,15 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   (cd "$ROOT" \
     && pnpm --filter @prismshadow/penguin-core build \
     && pnpm --filter @prismshadow/penguin-server build \
+    && pnpm --filter @penguinharness/browser-automation build \
+    && pnpm --filter @penguinharness/computer-use build \
+    && pnpm --filter @penguinharness/storage build \
     && pnpm --filter @prismshadow/penguin-web build) || { echo "BUILD FAILED"; exit 1; }
 fi
+
+# The preinstalled plugins' server modules (the agent browser's among them) load from the builtin
+# prefix beside the server's entry, which an installed server ships and this checkout stages.
+node "$ROOT/scripts/stage-dev-plugins.mjs" || { echo "STAGING THE BUILTIN PLUGINS FAILED"; exit 1; }
 
 echo "== start mock LLM =="
 MOCK_PORT=$MOCK_PORT node "$HERE/mock-llm.mjs" &
@@ -48,4 +55,4 @@ done
 
 echo "== run playwright =="
 cd "$ROOT/packages/web"
-npx playwright test -c "$HERE/playwright.config.mjs"
+npx playwright test -c "$HERE/playwright.config.mjs" "$@"

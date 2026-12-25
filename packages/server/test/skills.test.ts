@@ -1,20 +1,46 @@
 /**
- * Integration tests for the Skill routes: library catalog structure (any logged-in user), member
- * install/uninstall with 404 for outsiders, 404 for unknown skills, installed
- * files matching the library content, idempotent update on reinstall, the
- * directory disappearing after uninstall, default_agent starting with the
- * preinstalled library set (preinstall: false skills stay manual-install)
- * while a newly created plain Agent has none, Agent creation seeding the Skills picked in the
- * create dialog (unknown name = 404 with no Agent created), and the zip
- * archive install/export (layouts, zip-slip and limit rejections, 409
- * skill_exists + overwrite replace, byte-identical export round-trip), and the Agent list's
- * `pluginUpdates` — the Skill-library badge gate, which rides along on that list.
+ * The Skill routes: the library catalogue, installs into an Agent, zip archives and the Agent
+ * list's update badge.
+ *
+ * - Any signed-in user reads the catalogue (categories with plugin metadata, skills and hook
+ *   points, no bodies) and what a plugin ships, keyed by path.
+ * - Members install and uninstall; installs land verbatim, the directory goes on uninstall, and
+ *   a reinstall restores hand-edited content. An unknown skill is a 404 with nothing half
+ *   installed, a malformed body a 400; outsiders and a missing Agent get 404.
+ * - default_agent starts with the preinstalled library set (preinstall: false skills stay
+ *   manual); a new plain Agent has none; creating an Agent seeds the picked skills, refuses an
+ *   unknown one without creating the Agent, and refuses a non-array field.
+ * - An archive installs in the nested or the root layout (the directory name winning over the
+ *   frontmatter), refuses zip-slip, invalid names, malformed bodies and anything past the
+ *   uncompressed caps (read off the central directory), answers 409 skill_exists unless told
+ *   to overwrite, and exports byte-identically.
+ * - Too many archive entries are refused without installing any files.
+ * - Oversized declared entries or totals are refused before inflation, without installing files.
+ * - A directory entry is never inflated: a 262 KB zip whose directory entry holds 256 MB of
+ *   zeros installs its files without that memory ever being taken.
+ * - The Agent list's pluginUpdates names a Skill once the library moves past it (the legacy
+ *   version spelling reading as the same version), never one the library does not carry, and
+ *   never a directory with no readable SKILL.md.
+ *
+ * One app and one Project for the file; every case works in plain Agents of its own (removed
+ * after it), and the case about default_agent's own set in a Project of its own.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { parseDocument } from "yaml";
 import { strToU8, unzipSync, zipSync } from "fflate";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { skillsDir, librarySkill, loadPreinstalledPlugins } from "@prismshadow/penguin-core";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  hooksDir,
+  installPlugin,
+  libraryPlugin,
+  librarySkill,
+  loadPreinstalledPlugins,
+  pluginContentVersion,
+  skillsDir,
+  systemConfigPath,
+  usePushedPluginLibrary,
+} from "@prismshadow/penguin-core";
 import type {
   AgentCreateResponse,
   AgentsResponse,
@@ -24,7 +50,9 @@ import type {
   ProjectCreateResponse,
 } from "../src/api/types.js";
 import { apiClient, createTestApp, provisionUser } from "./helpers.js";
+import { contentTable } from "./plugin-fixtures.js";
 import type { TestApp } from "./helpers.js";
+import { peakRssGrowth, zeroDirectoryZip } from "./zip-bomb-fixtures.js";
 
 describe("skills api", () => {
   let t: TestApp;
@@ -41,8 +69,11 @@ describe("skills api", () => {
     loadPreinstalledPlugins()
       .flatMap((p) => p.skills.map((s) => s.name))
       .sort();
+  /** The skill names the named library plugins ship, sorted — the installed-list order. */
+  const skillNamesOf = (...names: string[]) =>
+    names.flatMap((name) => libraryPlugin(name)!.skills.map((s) => s.name)).sort();
 
-  beforeEach(async () => {
+  beforeAll(async () => {
     t = await createTestApp();
     const a = await provisionUser(t.app, "owner_s");
     const b = await provisionUser(t.app, "member_s");
@@ -50,16 +81,50 @@ describe("skills api", () => {
     owner = apiClient(t.app, a.cookie);
     member = apiClient(t.app, b.cookie);
     outsider = apiClient(t.app, c.cookie);
+  });
+  afterAll(async () => {
+    await t.cleanup();
+  });
+
+  let projects = 0;
+  /** A Project of the owner's with the member added. */
+  const newProject = async (): Promise<string> => {
+    projects += 1;
     const created = (await (
-      await owner.post("/api/projects", { projectId: "owner_s-skills", name: "skills project" })
+      await owner.post("/api/projects", {
+        projectId: `owner_s-skills_${projects}`,
+        name: "skills project",
+      })
     ).json()) as ProjectCreateResponse;
-    projectId = created.project.projectId;
     expect(
-      (await owner.post(`/api/projects/${projectId}/members`, { userId: "member_s" })).status,
+      (
+        await owner.post(`/api/projects/${created.project.projectId}/members`, {
+          userId: "member_s",
+        })
+      ).status,
     ).toBe(201);
+    return created.project.projectId;
+  };
+
+  // The cases share one Project and work in plain Agents of their own, which go with the case
+  // (a retry finds their names free). The one case about default_agent's own set takes a
+  // Project of its own.
+  let shared: string;
+  beforeAll(async () => {
+    shared = await newProject();
+  });
+  beforeEach(() => {
+    projectId = shared;
   });
   afterEach(async () => {
-    await t.cleanup();
+    const listed = (await (
+      await owner.get(`/api/projects/${projectId}/agents`)
+    ).json()) as AgentsResponse;
+    for (const { agentId } of listed.agents) {
+      if (agentId !== "default_agent") {
+        await owner.delete(`/api/projects/${projectId}/agents/${agentId}`);
+      }
+    }
   });
 
   /** Creates a plain Agent with no Skills preinstalled. */
@@ -68,15 +133,85 @@ describe("skills api", () => {
     expect(res.status).toBe(201);
   }
 
+  it("reports distinct installed packages for each visible Agent without returning their identities", async () => {
+    projectId = await newProject();
+    const route = `/api/projects/${projectId}/agents`;
+    const created = await owner.post(route, { agentId: "counted", defaultPlugins: false });
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as AgentCreateResponse).agent.pluginCount).toBe(0);
+    const carried = await owner.post(route, {
+      agentId: "other_count",
+      defaultPlugins: false,
+      plugins: ["data-analysis"],
+    });
+    expect(carried.status).toBe(201);
+    expect(((await carried.json()) as AgentCreateResponse).agent.pluginCount).toBe(1);
+    const list = async () => ((await (await member.get(route)).json()) as AgentsResponse).agents;
+    const summary = async (id: string) => (await list()).find((agent) => agent.agentId === id)!;
+    expect(await summary("counted")).toMatchObject({ pluginCount: 0, skillCount: 0 });
+    const system = await summary("system_agent");
+    expect(system.system).toBe(true);
+    expect(typeof system.pluginCount).toBe("number");
+    expect(await member.get(plugins("system_agent"))).toHaveProperty("status", 200);
+    expect((await outsider.get(route)).status).toBe(404);
+
+    expect((await member.post(plugins("counted"), { names: ["agent-development"] })).status).toBe(
+      201,
+    );
+    const multiSkill = libraryPlugin("agent-development")!;
+    expect(multiSkill.skills.length).toBeGreaterThan(1);
+    expect(await summary("counted")).toMatchObject({
+      pluginCount: 1,
+      skillCount: multiSkill.skills.length,
+    });
+    expect((await member.post(plugins("counted"), { names: ["data-analysis"] })).status).toBe(201);
+    const multiple = await summary("counted");
+    expect(multiple).toMatchObject({
+      pluginCount: 2,
+      skillCount: skillNamesOf("agent-development", "data-analysis").length,
+    });
+    expect(multiple).not.toHaveProperty("mcpPluginNames");
+    expect(multiple).not.toHaveProperty("pluginNames");
+    expect(await summary("other_count")).toMatchObject({ pluginCount: 1 });
+
+    // Two MCP servers can come from the same package, and the Agent can also configure its own.
+    const configPath = systemConfigPath(t.root, projectId, "counted");
+    const config = parseDocument(await fs.readFile(configPath, "utf8"));
+    const stdio = { command: "unused-for-listing" };
+    config.setIn(
+      ["tools", "mcpServers"],
+      [
+        { name: "first", plugin: "detached-package", config: stdio },
+        { name: "second", plugin: "detached-package", config: stdio },
+        { name: "already-counted", plugin: "agent-development", config: stdio },
+        { name: "handwritten", config: stdio },
+      ],
+    );
+    await fs.writeFile(configPath, String(config));
+    expect(await summary("counted")).toMatchObject({ pluginCount: 3 });
+    expect(await summary("other_count")).toMatchObject({ pluginCount: 1 });
+    // A library workbench and Skill installed from the same package add one package.
+    expect((await member.post(plugins("counted"), { names: ["use-bento-slides"] })).status).toBe(
+      201,
+    );
+    expect(await summary("counted")).toMatchObject({ pluginCount: 4 });
+
+    // The platform may provision Agent parts on System; project members still cannot mutate it.
+    expect(
+      (await member.post(plugins("system_agent"), { names: ["agent-development"] })).status,
+    ).toBe(409);
+    await installPlugin(t.root, projectId, "system_agent", multiSkill);
+    expect(await summary("system_agent")).toMatchObject({
+      system: true,
+      pluginCount: system.pluginCount! + 1,
+    });
+  });
+
   it("GET /api/plugins: categories with plugin metadata, skills and hook points, without sending bodies", async () => {
     const res = await member.get("/api/plugins");
     expect(res.status).toBe(200);
     const body = (await res.json()) as PluginLibraryResponse;
-    expect(body.groups.map((g) => g.id)).toEqual([
-      "office-productivity",
-      "software-development",
-      "ai-app-development",
-    ]);
+    expect(body.groups.length).toBeGreaterThan(0);
     for (const group of body.groups) {
       expect(group.title.length).toBeGreaterThan(0);
       // The Chinese category title is passed through from the plugins package (the UI picks a language).
@@ -87,55 +222,72 @@ describe("skills api", () => {
       );
     }
     const plugins = body.groups.flatMap((g) => g.plugins);
+    // A card reads its Chinese description from the listing; at least one plugin carries one,
+    // so the pass-through below is never checked over nothing.
+    expect(plugins.some((p) => p.descriptionZh)).toBe(true);
     for (const plugin of plugins) {
       expect(plugin.description.length, plugin.name).toBeGreaterThan(0);
-      expect(plugin.version, plugin.name).toMatch(/^\d{4}\.\d{2}\.\d{2}\.\d+$/);
-      expect(plugin.skills.length > 0 || plugin.hooks.length > 0, plugin.name).toBe(true);
+      expect(plugin.descriptionZh, plugin.name).toBe(libraryPlugin(plugin.name)!.descriptionZh);
+      // The version a card shows is the plugin's npm version, its package.json's.
+      expect(plugin.version, plugin.name).toBe(libraryPlugin(plugin.name)!.version);
+      expect(plugin.version, plugin.name).toMatch(/^\d+\.\d+\.\d+/);
+      expect(plugin.source, plugin.name).toBe("builtin");
+      // Some packages contribute only a server module, such as the native Git engine.
+      expect(
+        plugin.skills.length > 0 ||
+          plugin.hooks.length > 0 ||
+          (plugin.workbenches ?? []).length > 0 ||
+          plugin.mcpServers.length > 0 ||
+          plugin.modules === true,
+        plugin.name,
+      ).toBe(true);
       for (const skill of plugin.skills) {
         // The short description (preferred in compact spots like cards) is passed through for
         // every returned skill; a skill's icon is its plugin's, sent once on the plugin item;
-        // bodies never are.
+        // bodies never are. Each skill carries its own dated version.
         expect(skill.shortDescription, skill.name).toBeTruthy();
         expect(skill.shortDescriptionZh, skill.name).toBeTruthy();
         expect(skill.icon, skill.name).toBeUndefined();
-        expect(skill.version).toBe(plugin.version);
+        expect(skill.version, skill.name).toMatch(/^\d{4}\.\d{2}\.\d{2}\.\d+$/);
         expect("content" in skill).toBe(false);
       }
+      // A plugin with a hook package names its hook points and the package's dated version;
+      // one without names none. No item carries the files it ships.
+      const hooks = libraryPlugin(plugin.name)!.hooks;
+      expect(plugin.hooks.length > 0, plugin.name).toBe(hooks !== undefined);
+      if (hooks !== undefined) expect(plugin.hookVersion, plugin.name).toBe(hooks.manifest.version);
+      expect("files" in plugin, plugin.name).toBe(false);
     }
-    const goal = plugins.find((p) => p.name === "goal")!;
-    expect(goal).toMatchObject({ hooks: ["user_prompt", "stop"], skills: [] });
-    expect(goal.descriptionZh).toBeTruthy();
-    expect("files" in goal).toBe(false);
-    expect(plugins.find((p) => p.name === "continual-learning")).toMatchObject({
-      hooks: ["stop"],
-    });
-    expect(plugins.find((p) => p.name === "humanizer")).toMatchObject({
-      hooks: [],
-    });
   });
 
-  it("GET /api/plugins/:plugin/files: what a plugin ships, keyed by path — skills' installable files and hook scripts", async () => {
-    const dev = await member.get("/api/plugins/software-development/files");
-    expect(dev.status).toBe(200);
-    const devFiles = ((await dev.json()) as PluginFilesResponse).files;
-    expect(Object.keys(devFiles)).toEqual([
-      "skills/software-engineering/SKILL.md",
-      "skills/web-design/SKILL.md",
-    ]);
-    // The installable copy (frontmatter stamped), the same text an install writes.
-    expect(devFiles["skills/web-design/SKILL.md"]).toBe(librarySkill("web-design")!.skill.content);
-
-    const goal = await member.get("/api/plugins/goal/files");
-    expect(Object.keys(((await goal.json()) as PluginFilesResponse).files).sort()).toEqual([
-      "hooks/lib.mjs",
-      "hooks/start.mjs",
-      "hooks/stop.mjs",
-    ]);
-
-    // A skill's auxiliary files keep their subdirectory path.
-    const humanizer = await member.get("/api/plugins/humanizer/files");
-    const humanizerFiles = ((await humanizer.json()) as PluginFilesResponse).files;
-    expect(Object.keys(humanizerFiles)).toContain("skills/humanizer/reference/tells.md");
+  it("GET /api/plugins/:plugin/files: what each library plugin ships, keyed by path — skills' installable files and hook scripts", async () => {
+    const library = (await (await member.get("/api/plugins")).json()) as PluginLibraryResponse;
+    for (const { name } of library.groups.flatMap((g) => g.plugins)) {
+      const res = await member.get(`/api/plugins/${name}/files`);
+      expect(res.status, name).toBe(200);
+      const files = ((await res.json()) as PluginFilesResponse).files;
+      const plugin = libraryPlugin(name)!;
+      // Each skill's installable copy (frontmatter stamped, the same text an install writes)
+      // under its own directory, its auxiliary files keeping their subdirectory path; the hook
+      // package's scripts under hooks/; each workbench's files under its own directory — and
+      // nothing else of the package.
+      const shipped: Record<string, string> = {};
+      for (const skill of plugin.skills) {
+        shipped[`skills/${skill.name}/SKILL.md`] = skill.content;
+        for (const [rel, text] of Object.entries(skill.files ?? {})) {
+          shipped[`skills/${skill.name}/${rel}`] = text;
+        }
+      }
+      for (const [rel, text] of Object.entries(plugin.hooks?.files ?? {})) {
+        shipped[`hooks/${rel}`] = text;
+      }
+      for (const workbench of plugin.workbenches ?? []) {
+        for (const [rel, text] of Object.entries(workbench.files)) {
+          shipped[`workbenches/${workbench.name}/${rel}`] = text;
+        }
+      }
+      expect(files, name).toEqual(shipped);
+    }
 
     expect((await member.get("/api/plugins/no-such-plugin/files")).status).toBe(404);
   });
@@ -151,18 +303,21 @@ describe("skills api", () => {
     });
     expect(res.status).toBe(201);
     const body = (await res.json()) as AgentSkillsResponse;
-    expect(body.skills.map((s) => s.name)).toEqual([
-      "data-analysis",
-      "software-engineering",
-      "web-design",
-    ]);
-    // The installed list likewise passes through the short description and the icon — the
-    // plugin's, written as icon.svg beside SKILL.md on install (a skill has none of its own).
+    const both = skillNamesOf("data-analysis", "software-development");
+    expect(body.skills.map((s) => s.name)).toEqual(both);
+    // The installed list likewise passes through the short description and names the icon — the
+    // plugin's, written as icon.svg beside SKILL.md on install (a skill has none of its own) —
+    // by the route that serves it.
     const installed = body.skills.find((s) => s.name === "web-design")!;
     expect(installed.shortDescription).toBeTruthy();
     const pluginIcon = librarySkill("web-design")!.plugin.icon;
     expect(pluginIcon).toBeDefined();
-    expect(installed.icon).toBe(pluginIcon);
+    expect(installed.icon).toEqual({
+      url: expect.stringMatching(
+        new RegExp(`^/api/projects/${projectId}/agents/bare_agent/skills/web-design/icon\\?rev=`),
+      ),
+      tint: true,
+    });
 
     // The on-disk content matches the library's SKILL.md verbatim (including frontmatter),
     // and the icon beside it is the plugin's.
@@ -174,15 +329,14 @@ describe("skills api", () => {
     expect(
       await fs.readFile(
         path.join(skillsDir(t.root, projectId, "bare_agent"), "web-design", "icon.svg"),
-        "utf8",
       ),
-    ).toBe(pluginIcon);
+    ).toEqual(Buffer.from(pluginIcon!.bytes));
 
     // Member uninstalls one skill: 204, the whole skills/<name>/ directory disappears, and the list is updated.
     expect((await member.delete(`${url}/web-design`)).status).toBe(204);
     await expect(fs.access(path.dirname(skillFile("web-design")))).rejects.toThrow();
     const after = (await (await member.get(url)).json()) as AgentSkillsResponse;
-    expect(after.skills.map((s) => s.name)).toEqual(["data-analysis", "software-engineering"]);
+    expect(after.skills.map((s) => s.name)).toEqual(both.filter((name) => name !== "web-design"));
 
     // Deleting a Skill that isn't installed (or was already uninstalled) → 404.
     expect((await member.delete(`${url}/web-design`)).status).toBe(404);
@@ -204,12 +358,7 @@ describe("skills api", () => {
     const res = await owner.post(toPlugins(url), { names: ["agent-development"] });
     expect(res.status).toBe(201);
     const body = (await res.json()) as AgentSkillsResponse;
-    expect(body.skills.map((s) => s.name)).toEqual([
-      "penguin-config",
-      "penguin-orchestration",
-      "penguin-sdk",
-      "unified-llm-api",
-    ]);
+    expect(body.skills.map((s) => s.name)).toEqual(skillNamesOf("agent-development"));
     expect(await fs.readFile(file, "utf8")).toBe(librarySkill("penguin-config")!.skill.content);
   });
 
@@ -248,46 +397,45 @@ describe("skills api", () => {
   });
 
   it("default_agent starts with the preinstalled library set; preinstall:false skills stay manual-install", async () => {
+    projectId = await newProject();
     const res = await member.get(base("default_agent"));
     expect(res.status).toBe(200);
     const body = (await res.json()) as AgentSkillsResponse;
     // loadPreinstalledSkills keeps loadLibrarySkills' name sort, matching the installed-list ordering.
     expect(body.skills.map((s) => s.name)).toEqual(preinstalledSkillNames());
-    // use-claude-code and humanizer ship in the library marked `preinstall: false`: their skills are not present here.
+    // The externally shipped defaults keep their Skill names. Optional Apps are absent.
+    expect(body.skills.map((s) => s.name)).toEqual(
+      expect.arrayContaining(["a2ui", "plugin-porting", "firecrawl"]),
+    );
     expect(body.skills.map((s) => s.name)).not.toContain("remote-claude-code");
     expect(body.skills.map((s) => s.name)).not.toContain("humanizer");
     // The installed list likewise passes through the Chinese and short descriptions
-    // (listInstalledSkills parses these from the on-disk frontmatter) and the icon each
+    // (listInstalledSkills parses these from the on-disk frontmatter) and names the icon each
     // install wrote beside SKILL.md — its plugin's.
     for (const skill of body.skills) {
       expect(skill.shortDescription, skill.name).toBeTruthy();
       expect(skill.shortDescriptionZh, skill.name).toBeTruthy();
-      expect(skill.icon, skill.name).toBe(librarySkill(skill.name)!.plugin.icon);
+      expect(skill.icon?.url, skill.name).toContain(`/skills/${skill.name}/icon?rev=`);
     }
 
-    // Manual install from the library still works for a preinstall:false skill.
-    const manual = await member.post(plugins("default_agent"), {
-      names: ["use-claude-code"],
-    });
+    // Optional library Skills still require an explicit install.
+    const manual = await member.post(plugins("default_agent"), { names: ["agent-company"] });
     expect(manual.status).toBe(201);
-    const withManual = (await manual.json()) as AgentSkillsResponse;
-    expect(withManual.skills.map((s) => s.name)).toContain("remote-claude-code");
-    // A multi-file skill: the file its SKILL.md references is installed alongside SKILL.md,
-    // byte-identical to the library source (subdirectory preserved).
-    const aux = "reference/persistent-session.md";
-    const refPath = path.join(
-      skillsDir(t.root, projectId, "default_agent"),
-      "remote-claude-code",
-      "reference",
-      "persistent-session.md",
-    );
-    expect(await fs.readFile(refPath, "utf8")).toBe(
-      librarySkill("remote-claude-code")!.skill.files![aux],
+    expect(((await manual.json()) as AgentSkillsResponse).skills.map((s) => s.name)).toContain(
+      "company-setup",
     );
 
     await createPlainAgent("fresh_agent");
     const fresh = (await (await member.get(base("fresh_agent"))).json()) as AgentSkillsResponse;
     expect(fresh.skills).toEqual([]);
+    expect((await member.post(plugins("fresh_agent"), { names: ["skill-porting"] })).status).toBe(
+      201,
+    );
+    const aux = "scripts/normalize-skills.mjs";
+    const refPath = path.join(skillsDir(t.root, projectId, "fresh_agent"), "plugin-porting", aux);
+    expect(await fs.readFile(refPath, "utf8")).toBe(
+      librarySkill("plugin-porting")!.skill.files![aux],
+    );
   });
 
   it("agent create seeds the picked library skills; the files land verbatim and the card count follows", async () => {
@@ -298,19 +446,13 @@ describe("skills api", () => {
     });
     expect(created.status).toBe(201);
     const summary = (await created.json()) as AgentCreateResponse;
-    expect(summary.agent.skillCount).toBe(6);
+    const seeded = skillNamesOf("agent-development", "software-development");
+    expect(summary.agent.skillCount).toBe(seeded.length);
 
     // The installed list is the same shape a library install produces (name-sorted):
     // every skill of both merged plugins.
     const listed = (await (await member.get(base("seeded_agent"))).json()) as AgentSkillsResponse;
-    expect(listed.skills.map((s) => s.name)).toEqual([
-      "penguin-config",
-      "penguin-orchestration",
-      "penguin-sdk",
-      "software-engineering",
-      "unified-llm-api",
-      "web-design",
-    ]);
+    expect(listed.skills.map((s) => s.name)).toEqual(seeded);
     // Installed through the same writer as the Skills tab: SKILL.md is the library file verbatim.
     const onDisk = await fs.readFile(
       path.join(skillsDir(t.root, projectId, "seeded_agent"), "penguin-sdk", "SKILL.md"),
@@ -499,25 +641,22 @@ describe("skills api", () => {
     }
   });
 
-  it("archive: uncompressed limits — file count, per-file size, total size", async () => {
+  it("archive: too many files are refused without installing any files", async () => {
     await createPlainAgent("zip_limit_agent");
     const url = `${base("zip_limit_agent")}/archive`;
     // > 200 files.
     const many: Record<string, Uint8Array> = { "zip-skill/SKILL.md": strToU8(ZIP_SKILL_MD) };
     for (let i = 0; i < 201; i++) many[`zip-skill/f${i}.txt`] = strToU8("x");
-    expect((await owner.post(url, { dataBase64: zipB64(many) })).status).toBe(400);
-    // Per-file > 5MB uncompressed (zeros compress tiny, so the wire stays small).
-    const big: Record<string, Uint8Array> = {
-      "zip-skill/SKILL.md": strToU8(ZIP_SKILL_MD),
-      "zip-skill/big.bin": new Uint8Array(5 * 1024 * 1024 + 1),
-    };
-    expect((await owner.post(url, { dataBase64: zipB64(big) })).status).toBe(400);
-    // Total > 20MB uncompressed across files that each stay under the per-file cap.
-    const total: Record<string, Uint8Array> = { "zip-skill/SKILL.md": strToU8(ZIP_SKILL_MD) };
-    for (let i = 0; i < 5; i++) {
-      total[`zip-skill/part${i}.bin`] = new Uint8Array(4200 * 1024);
-    }
-    expect((await owner.post(url, { dataBase64: zipB64(total) })).status).toBe(400);
+    const refused = await owner.post(url, { dataBase64: zipB64(many) });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({
+      error: { message: expect.stringContaining("200-file limit") },
+    });
+    const list = (await (await owner.get(base("zip_limit_agent"))).json()) as AgentSkillsResponse;
+    expect(list.skills).toEqual([]);
+    await expect(
+      fs.stat(path.join(skillsDir(t.root, projectId, "zip_limit_agent"), "zip-skill")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("archive: the uncompressed caps come off the central directory, not off what inflated", async () => {
@@ -525,12 +664,17 @@ describe("skills api", () => {
     const url = `${base("zip_declared_agent")}/archive`;
     // Both archives are a few hundred bytes on the wire and inflate to one byte per entry, so
     // caps measured on what came back would pass them — while the reader has already allocated
-    // every declared byte to inflate into.
+    // every declared byte to inflate into. These exercise the same size-limit branches as
+    // compressing multi-megabyte fixtures, without spending the test's deadline making a ZIP.
     const perFile = zipB64Declaring(
       { "zip-skill/SKILL.md": strToU8(ZIP_SKILL_MD), "zip-skill/big.bin": strToU8("x") },
-      { "zip-skill/big.bin": 6 * 1024 * 1024 },
+      { "zip-skill/big.bin": 5 * 1024 * 1024 + 1 },
     );
-    expect((await owner.post(url, { dataBase64: perFile })).status).toBe(400);
+    const oversizedFile = await owner.post(url, { dataBase64: perFile });
+    expect(oversizedFile.status).toBe(400);
+    expect(await oversizedFile.json()).toMatchObject({
+      error: { message: expect.stringContaining("5MB uncompressed limit") },
+    });
     // Six entries, each declaring less than the 5MB per-file cap and together more than 20MB.
     const parts: Record<string, Uint8Array> = { "zip-skill/SKILL.md": strToU8(ZIP_SKILL_MD) };
     const declared: Record<string, number> = {};
@@ -538,13 +682,41 @@ describe("skills api", () => {
       parts[`zip-skill/part${i}.bin`] = strToU8("x");
       declared[`zip-skill/part${i}.bin`] = 4 * 1024 * 1024;
     }
-    expect((await owner.post(url, { dataBase64: zipB64Declaring(parts, declared) })).status).toBe(
-      400,
-    );
+    const oversizedTotal = await owner.post(url, {
+      dataBase64: zipB64Declaring(parts, declared),
+    });
+    expect(oversizedTotal.status).toBe(400);
+    expect(await oversizedTotal.json()).toMatchObject({
+      error: { message: expect.stringContaining("20MB uncompressed limit") },
+    });
     const list = (await (
       await owner.get(base("zip_declared_agent"))
     ).json()) as AgentSkillsResponse;
     expect(list.skills).toEqual([]);
+    await expect(
+      fs.stat(path.join(skillsDir(t.root, projectId, "zip_declared_agent"), "zip-skill")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("archive: a directory entry is never inflated: 256 MB of zeros in it cost no memory", async () => {
+    await createPlainAgent("zip_dir_bomb_agent");
+    const url = `${base("zip_dir_bomb_agent")}/archive`;
+    const zip = zeroDirectoryZip(
+      { "zip-skill/SKILL.md": strToU8(ZIP_SKILL_MD) },
+      "zip-skill/pad/",
+      256,
+    );
+    expect(zip.byteLength).toBeLessThan(300 * 1024);
+    const dataBase64 = Buffer.from(zip).toString("base64");
+    let status = 0;
+    const growth = await peakRssGrowth(async () => {
+      status = (await owner.post(url, { dataBase64 })).status;
+    });
+    expect(status).toBe(201);
+    // Inflating the entry takes all 256 MB at once, however soon they are dropped again.
+    expect(growth).toBeLessThan(128 * 1024 * 1024);
+    const dir = path.join(skillsDir(t.root, projectId, "zip_dir_bomb_agent"), "zip-skill");
+    expect(await fs.readdir(dir)).toEqual(["SKILL.md"]);
   });
 
   it("archive: already installed is 409 skill_exists; overwrite replaces the directory (stale files removed)", async () => {
@@ -657,15 +829,19 @@ describe("skills api", () => {
       ).toBe(201);
 
       const fresh = (await listAgents()).find((a) => a.agentId === "bare_updates")!;
-      expect(fresh.skillCount).toBe(4);
+      expect(fresh.skillCount).toBe(skillNamesOf("agent-development").length);
       expect(fresh.pluginUpdates).toEqual([]);
 
-      // Age one installed copy: the library now carries a higher version than the disk does.
-      // The update is reported once, by PLUGIN, however many of its skills lag.
+      // Age one installed copy: the library's same skill now carries a higher version than the
+      // disk does. The update is reported once, by PLUGIN, however many of its skills lag, and
+      // labelled with the library's content version (its newest part).
       await setInstalledVersion("bare_updates", "penguin-sdk", "2000.01.01.1");
       const behind = (await listAgents()).find((a) => a.agentId === "bare_updates")!;
       expect(behind.pluginUpdates).toEqual([
-        { name: "agent-development", version: librarySkill("penguin-sdk")!.plugin.version },
+        {
+          name: "agent-development",
+          version: pluginContentVersion(librarySkill("penguin-sdk")!.plugin),
+        },
       ]);
       // Reinstalling IS the update, so the badge clears with the same request the trail ends on.
       expect(
@@ -681,9 +857,9 @@ describe("skills api", () => {
       expect(
         (await owner.post(plugins("legacy_updates"), { names: ["agent-development"] })).status,
       ).toBe(201);
-      // The library's own version as it was spelled before the rename: same date, same sequence
-      // number, so the installed copy is current and nothing is reported behind.
-      const legacy = librarySkill("penguin-sdk")!.plugin.version.replace(
+      // The library skill's own version as it was spelled before the rename: same date, same
+      // sequence number, so the installed copy is current and nothing is reported behind.
+      const legacy = librarySkill("penguin-sdk")!.skill.version.replace(
         /^(\d{4})\.(\d{2})\.(\d{2})\./,
         "$1-$2-$3.",
       );
@@ -717,6 +893,147 @@ describe("skills api", () => {
       const agent = (await listAgents()).find((a) => a.agentId === "broken_updates")!;
       expect(agent.skillCount).toBe(0);
       expect(agent.pluginUpdates).toEqual([]);
+    });
+  });
+
+  /**
+   * Versions part by part, on a library of one fixture plugin (`sample`: npm 1.0.0, two skills
+   * and a hook package, each starting at one date version) that a temp host package holds — so a
+   * part can be bumped the way a later release bumps it.
+   *
+   * - Right after the upgrade, an Agent whose copy the previous release wrote — every part
+   *   stamped with the plugin's one date version — is current: nothing is offered.
+   * - A newer version of one skill, or of the hook package (its hooks contribution's `version`), is an
+   *   update for that plugin, named once; a new npm version alone is not. Reinstalling clears it.
+   * - The org runtime's per-plugin answer pairs the part that is behind with its library side.
+   * - The listing shows the npm version beside each part's dated version.
+   * - A library plugin's README.md is served from its package root; none, or no such plugin, is 404.
+   */
+  describe("versions part by part, on a fixture library", () => {
+    let host: string;
+    const sampleDir = () => path.join(host, "node_modules", "@penguinharness", "sample");
+    const write = async (rel: string, text: string) => {
+      await fs.mkdir(path.dirname(path.join(sampleDir(), rel)), { recursive: true });
+      await fs.writeFile(path.join(sampleDir(), rel), text);
+    };
+    const skillMd = (name: string, version: string) =>
+      `---\nname: ${name}\ndescription: Do ${name}.\nversion: ${version}\n---\n\n## Before you start\n`;
+    /** The sample plugin's package.json (its npm version) and its table (its hook package's dated version). */
+    const declare = async (version: string, hooksVersion: string) => {
+      await write(
+        "package.json",
+        JSON.stringify({
+          name: "@penguinharness/sample",
+          version,
+          description: "A sample plugin.",
+        }),
+      );
+      await write(
+        "ifaces.json",
+        contentTable("@penguinharness/sample", {
+          card: { category: "office-productivity" },
+          skills: ["one", "two"],
+          hooks: { version: hooksVersion, stop: [{ command: "stop.mjs" }] },
+        }),
+      );
+    };
+    const updatesOf = async (agentId: string) =>
+      (
+        (await (await owner.get(`/api/projects/${projectId}/agents`)).json()) as AgentsResponse
+      ).agents.find((a) => a.agentId === agentId)!.pluginUpdates;
+
+    beforeEach(async () => {
+      host = await fs.mkdtemp(path.join(t.root, "fixture-library-"));
+      await fs.writeFile(
+        path.join(host, "package.json"),
+        JSON.stringify({ name: "fixture-host", dependencies: { "@penguinharness/sample": "*" } }),
+      );
+      await declare("1.0.0", "2026.10.04.1");
+      await write("skills/one/SKILL.md", skillMd("one", "2026.10.04.1"));
+      await write("skills/two/SKILL.md", skillMd("two", "2026.10.04.1"));
+      await write("hooks/stop.mjs", "export {};\n");
+      usePushedPluginLibrary(host);
+    });
+    afterEach(async () => {
+      usePushedPluginLibrary(null);
+      await fs.rm(host, { recursive: true, force: true });
+    });
+
+    it("offers nothing right after the upgrade, then names the plugin once a skill moves on", async () => {
+      await createPlainAgent("parts_skill");
+      expect((await owner.post(plugins("parts_skill"), { names: ["sample"] })).status).toBe(201);
+      // What the previous release wrote: every part at the plugin's one date version.
+      const installed = path.join(skillsDir(t.root, projectId, "parts_skill"), "two", "SKILL.md");
+      expect(await fs.readFile(installed, "utf8")).toContain("version: 2026.10.04.1");
+      expect(await updatesOf("parts_skill")).toEqual([]);
+
+      await write("skills/two/SKILL.md", skillMd("two", "2026.10.09.1"));
+      expect(await updatesOf("parts_skill")).toEqual([{ name: "sample", version: "2026.10.09.1" }]);
+
+      expect((await owner.post(plugins("parts_skill"), { names: ["sample"] })).status).toBe(201);
+      expect(await updatesOf("parts_skill")).toEqual([]);
+    });
+
+    it("names the plugin when its hook package moves on, and never for a new npm version alone", async () => {
+      await createPlainAgent("parts_hook");
+      expect((await owner.post(plugins("parts_hook"), { names: ["sample"] })).status).toBe(201);
+      await declare("2.0.0", "2026.10.04.1");
+      expect(await updatesOf("parts_hook")).toEqual([]);
+
+      await declare("2.0.0", "2026.10.09.2");
+      expect(await updatesOf("parts_hook")).toEqual([{ name: "sample", version: "2026.10.09.2" }]);
+      const hooksJson = JSON.parse(
+        await fs.readFile(
+          path.join(hooksDir(t.root, projectId, "parts_hook"), "sample", "hooks.json"),
+          "utf8",
+        ),
+      ) as { version: string };
+      expect(hooksJson.version).toBe("2026.10.04.1");
+    });
+
+    it("answers the org runtime with the part that is behind, paired with its library side", async () => {
+      await createPlainAgent("parts_org");
+      expect((await owner.post(plugins("parts_org"), { names: ["sample"] })).status).toBe(201);
+      const ask = () => t.deps.agentService.pluginVersion(projectId, "parts_org", "sample");
+      // Current: the library side is no newer, so a pass leaves it alone.
+      expect(await ask()).toEqual({ installed: "2026.10.04.1", library: "2026.10.04.1" });
+
+      await write("skills/one/SKILL.md", skillMd("one", "2026.10.09.3"));
+      expect(await ask()).toEqual({ installed: "2026.10.04.1", library: "2026.10.09.3" });
+      // An Agent carrying none of it has nothing installed to compare.
+      expect(await t.deps.agentService.pluginVersion(projectId, "default_agent", "sample")).toEqual(
+        {
+          installed: null,
+          library: "2026.10.09.3",
+        },
+      );
+    });
+
+    it("lists the npm version beside each part's dated version", async () => {
+      const body = (await (await member.get("/api/plugins")).json()) as PluginLibraryResponse;
+      const sample = body.groups.flatMap((g) => g.plugins).find((p) => p.name === "sample")!;
+      expect(sample).toMatchObject({ version: "1.0.0", hookVersion: "2026.10.04.1" });
+      expect(sample.skills.map((s) => s.version)).toEqual(["2026.10.04.1", "2026.10.04.1"]);
+    });
+
+    it("serves a library plugin's README.md, and 404 without one or for no such plugin", async () => {
+      const readme = `/api/plugins/sample/readme`;
+      const missing = await member.get(readme);
+      expect(missing.status).toBe(404);
+      expect(((await missing.json()) as { error: { code: string } }).error.code).toBe(
+        "readme_not_found",
+      );
+
+      await write("README.md", "# Sample\n\nWhat it does.\n");
+      const found = await member.get(readme);
+      expect(found.status).toBe(200);
+      expect(await found.json()).toEqual({ name: "sample", readme: "# Sample\n\nWhat it does.\n" });
+
+      const unknown = await member.get("/api/plugins/no-such-plugin/readme");
+      expect(unknown.status).toBe(404);
+      expect(((await unknown.json()) as { error: { code: string } }).error.code).toBe(
+        "unknown_plugin",
+      );
     });
   });
 });

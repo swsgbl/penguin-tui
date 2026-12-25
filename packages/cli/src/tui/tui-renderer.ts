@@ -17,10 +17,10 @@
 import {
   isEventMessage,
   isModelMessage,
-  type OmniMessage,
+  type AmspRecord,
 } from "@prismshadow/penguin-core";
 import { StreamRenderer, type RenderOptions } from "../render.js";
-import type { Messages } from "../i18n.js";
+import type { Messages } from "@prismshadow/penguin-server/cli";
 import type { TranscriptBuffer } from "./transcript.js";
 
 export class TuiRenderer extends StreamRenderer {
@@ -59,7 +59,7 @@ export class TuiRenderer extends StreamRenderer {
    * dropped too: they narrate plumbing, not conversation. Everything user-relevant —
    * errors, aborts, approval outcomes, retries, compaction — keeps rendering.
    */
-  override handle(msg: OmniMessage): void {
+  override handle(msg: AmspRecord): void {
     if (isModelMessage(msg)) {
       const type = (msg.payload as { type?: string }).type;
       if (type === "partial_thinking") {

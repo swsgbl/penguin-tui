@@ -3,6 +3,7 @@
  *   GET    /api/projects/:p/agents/:a/hooks               # installed packages (any member)
  *   POST   /api/projects/:p/agents/:a/hooks/archive       # install one package from an uploaded zip (any member)
  *   GET    /api/projects/:p/agents/:a/hooks/:name/archive # export one installed package as a zip (any member)
+ *   GET    /api/projects/:p/agents/:a/hooks/:name/icon    # its icon, as an image (any member; http/icon-response.ts)
  *   DELETE /api/projects/:p/agents/:a/hooks/:name         # uninstall (any member)
  * Whether a Session runs hooks at all is not decided here: that is the Agent-level
  * `hooks.enabled` switch, written through the config route.
@@ -11,9 +12,10 @@
  * routes are the skills routes' pair: POST writes every zip file under hooks/<name>/ (replace
  * semantics with `overwrite`), GET packs the whole directory back under a single top-level
  * <name>/ so the download round-trips through the POST unchanged. Every mutation here
- * invalidates the Agent's cached runtimes: hook packages are bound when a core Session is
- * built (skills are read from disk on demand, hooks are not), so a runtime that outlived the
- * change would keep running the old set until it was evicted.
+ * invalidates the Agent's cached runtimes: core reads hook packages when a model context
+ * opens, so a conversation that is running would otherwise keep the old set until its next
+ * compaction. Rebuilding the runtime re-reads them on the next Task instead — which is what
+ * lets a package installed from this page start a goal in the conversation already open.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -24,22 +26,27 @@ import {
   hooksDir,
   listInstalledHooks,
   parsePluginVersion,
+  readInstalledIcon,
   removeHook,
   replaceSkillDirectory,
+  isWindowsReservedName,
+  WINDOWS_RESERVED_RULE,
 } from "@prismshadow/penguin-core";
 import type { HookCommand, HookManifest } from "@prismshadow/penguin-core";
 import type { AgentHooksResponse, HookItem } from "../../api/types.js";
 import type { AppEnv } from "../../auth/middleware.js";
-import type { AppDeps } from "../../app.js";
+import type { PluginsRouteDeps } from "./plugins.js";
 import { HttpError } from "../errors.js";
 import { badRequest, readJson, requireString, requireValidId } from "../validate.js";
-import { toHookItem } from "../../services/plugin-library.js";
+import { iconResponse } from "../icon-response.js";
+import { agentHookIconRoute, toHookItem } from "../../services/plugin-library.js";
 import {
+  MAX_ARCHIVE_BYTES,
   MAX_ARCHIVE_FILES,
   MAX_FILE_BYTES,
   MAX_TOTAL_BYTES,
-} from "../../services/skill-import-limits.js";
-import { MAX_ARCHIVE_BYTES, assertSafeEntryPath } from "./skills.js";
+  assertSafeEntryPath,
+} from "@prismshadow/penguin-library-http/skill-import-limits";
 
 /** The hook points a manifest lists commands for. */
 const HOOK_POINTS = ["stop", "pre_tool_use", "user_prompt"] as const;
@@ -113,6 +120,9 @@ function normalizeHookManifest(
       }
       if (cmd.timeout !== undefined && !(typeof cmd.timeout === "number" && cmd.timeout > 0)) {
         throw badRequest(`hooks.json ${point} timeout must be a positive number of seconds.`);
+      }
+      if (cmd.trigger !== undefined && cmd.trigger !== "prompt" && cmd.trigger !== "host") {
+        throw badRequest(`hooks.json ${point} trigger must be "prompt" or "host".`);
       }
       commands += 1;
     }
@@ -249,11 +259,13 @@ async function collectHookArchive(dir: string, name: string): Promise<Record<str
 }
 
 /** /api/projects/:p/agents/:a/hooks: read, import/export and uninstall are all Project-member operations. */
-export function agentHooksRoutes(deps: AppDeps): Hono<AppEnv> {
+export function agentHooksRoutes(deps: PluginsRouteDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   const installedItems = async (projectId: string, agentId: string): Promise<HookItem[]> =>
-    (await listInstalledHooks(deps.config.root, projectId, agentId)).map(toHookItem);
+    (await listInstalledHooks(deps.config.root, projectId, agentId)).map((hook) =>
+      toHookItem(hook, agentHookIconRoute(projectId, agentId, hook.name)),
+    );
 
   /** The install criterion every per-package route shares, the one listInstalledHooks uses: hooks/<name>/hooks.json exists. Returns the package directory. */
   const requireInstalled = async (
@@ -274,7 +286,7 @@ export function agentHooksRoutes(deps: AppDeps): Hono<AppEnv> {
     // Defensive id validation happens before any path construction: prevents path traversal for cross-Project privilege escalation.
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     await deps.agentConfigService.requireExists(projectId, agentId);
     return c.json({ hooks: await installedItems(projectId, agentId) } satisfies AgentHooksResponse);
   });
@@ -283,7 +295,7 @@ export function agentHooksRoutes(deps: AppDeps): Hono<AppEnv> {
   app.post("/archive", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     await deps.agentConfigService.requireExists(projectId, agentId);
     const body = await readJson(c);
     const dataBase64 = requireString(body, "dataBase64", { minLen: 1, maxLen: 20 * 1024 * 1024 });
@@ -311,6 +323,12 @@ export function agentHooksRoutes(deps: AppDeps): Hono<AppEnv> {
         throw new HttpError(409, "hook_exists", `Hook package is already installed: ${hook.name}`);
       }
     }
+    // A new package takes no name Windows refuses; one already on disk is replaced as it is.
+    if (isWindowsReservedName(hook.name) && (await fs.lstat(dir).catch(() => null)) === null) {
+      throw badRequest(
+        `Invalid hook package name ${JSON.stringify(hook.name)}: ${WINDOWS_RESERVED_RULE}.`,
+      );
+    }
     // Replace semantics (the same as reinstalling from the library): the archive's files are
     // staged and swapped in, so no stale file survives and an interrupted import leaves no
     // half-written package behind.
@@ -327,7 +345,7 @@ export function agentHooksRoutes(deps: AppDeps): Hono<AppEnv> {
   app.get("/:name/archive", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     const name = requireValidId(c, "name");
     const dir = await requireInstalled(projectId, agentId, name);
     const archiveFiles = await collectHookArchive(dir, name);
@@ -356,10 +374,21 @@ export function agentHooksRoutes(deps: AppDeps): Hono<AppEnv> {
     });
   });
 
+  // The icon beside the manifest, read the way the listing reads it; `?rev=` is only the
+  // listing's cache key.
+  app.get("/:name/icon", async (c) => {
+    const projectId = requireValidId(c, "projectId");
+    const agentId = requireValidId(c, "agentId");
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
+    const name = requireValidId(c, "name");
+    const dir = await requireInstalled(projectId, agentId, name);
+    return iconResponse(await readInstalledIcon(dir));
+  });
+
   app.delete("/:name", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     const name = requireValidId(c, "name");
     await requireInstalled(projectId, agentId, name);
     await removeHook(deps.config.root, projectId, agentId, name);

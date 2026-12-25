@@ -2,71 +2,38 @@
  * Workspace files panel logic, kept DOM-free so it can be unit-tested:
  *   - the directory tree's shape — listings fetched lazily per directory and keyed by its
  *     Workspace-relative path ("" is the root), the set of open directories, and the flat
- *     row list the tree renders from the two;
- *   - the keyboard step over those rows (the WAI-ARIA tree pattern: up/down move, right
- *     opens a directory or steps into it, left closes it or steps out to its parent);
+ *     row list the tree renders from the two (the row's own shape and the keyboard step over
+ *     it are the UI package's `FileTree`'s, shared with the app's other file trees);
  *   - the search box's filter over the rows that are loaded;
  *   - which directory a dropped batch lands in;
  *   - when the panel is too narrow for a tree beside a preview, and how wide the tree pane
  *     may be dragged when it is not;
- *   - how many breadcrumb segments fit on the toolbar's single row;
  *   - which files count as text — by extension, or by looking at their first bytes when
- *     the extension says nothing — and so can be previewed as text and edited in place;
- *   - the persisted preferences (tree visibility, tree width, editor soft wrap) and the
- *     unsaved-changes decision.
+ *     the extension says nothing — and so can be previewed as text and edited in place, and
+ *     how the read-only file browser previews a file by its name;
+ *   - the persisted preferences (tree visibility, tree width, soft wrap) and the
+ *     unsaved-changes decision;
+ *   - what the panel's "add to conversation" puts in the composer — the `@path` reference,
+ *     the fenced block a preview selection becomes, and where each of them may be spliced
+ *     into a draft that is already half typed.
  */
-import type { WorkspaceFileEntry } from "@prismshadow/penguin-server/api";
+import type { FileBrowserPreviewKind, FileTreeRow } from "@prismshadow/penguin-ui";
+import type { WorkspaceFileEntry, WorkspaceSearchHit } from "@prismshadow/penguin-server/api";
 import { joinWorkspacePath } from "./file-path";
 
 // ------------------------------------------------------------------------------- layout
 
-/** Below this panel width the tree and the preview no longer fit side by side. */
-export const TREE_LAYOUT_MIN_WIDTH = 480;
-
-/**
- * Whether the panel falls back to the single-column drill-down (tree or preview, never
- * both). An unmeasured width (0, before the first ResizeObserver callback) keeps the
- * two-pane default rather than flashing the fallback for a frame.
- */
-export function isNarrowLayout(panelWidth: number): boolean {
-  return panelWidth > 0 && panelWidth < TREE_LAYOUT_MIN_WIDTH;
-}
-
-/** Narrowest the tree pane may be dragged: below this a nested name is all ellipsis. */
-export const TREE_MIN_WIDTH = 160;
-
-/**
- * The divider between the tree and the preview, in px — `w-1.5` in the panel. It rides with
- * the tree pane in the sliding container that shows and hides them together, which is why
- * that container's width has to know it.
- */
-export const TREE_DIVIDER_PX = 6;
-
-/** Room the preview keeps whatever the tree is dragged to. */
-export const PREVIEW_MIN_WIDTH = 240;
-
-/**
- * The tree pane's width until the user drags the divider: about a third of the panel,
- * within bounds that keep names readable and leave the preview its room.
- */
-export function defaultTreeWidth(panelWidth: number): number {
-  return Math.max(168, Math.min(256, Math.round(panelWidth * 0.36)));
-}
-
-/** Widest the tree pane may be dragged at this panel width — never below the tree's own minimum, so a panel with no room for both still has a draggable range of zero rather than an inverted one. */
-export function maxTreeWidth(panelWidth: number): number {
-  return Math.max(TREE_MIN_WIDTH, panelWidth - PREVIEW_MIN_WIDTH);
-}
-
-/**
- * A tree-pane width brought within this panel's bounds. An unmeasured panel (0, before the
- * first ResizeObserver callback) has no ceiling to apply: clamping against it would size
- * the pane to the minimum for one frame and then jump.
- */
-export function clampTreeWidth(width: number, panelWidth: number): number {
-  const requested = Math.max(TREE_MIN_WIDTH, Math.round(Number.isFinite(width) ? width : 0));
-  return panelWidth <= 0 ? requested : Math.min(maxTreeWidth(panelWidth), requested);
-}
+// When the panel is one column and how wide its tree may be dragged: shared with the handbook's
+// browser, so they live in the UI package beside the frame that lays the two panes out.
+export {
+  PREVIEW_MIN_WIDTH,
+  TREE_LAYOUT_MIN_WIDTH,
+  TREE_MIN_WIDTH,
+  clampTreeWidth,
+  defaultTreeWidth,
+  isNarrowLayout,
+  maxTreeWidth,
+} from "@prismshadow/penguin-ui";
 
 // -------------------------------------------------------------------------------- paths
 
@@ -79,6 +46,72 @@ export function parentDir(path: string): string {
 export function baseName(path: string): string {
   const i = path.lastIndexOf("/");
   return i >= 0 ? path.slice(i + 1) : path;
+}
+
+/**
+ * A reference written inside a file (a Markdown image's src, a link's href), resolved against the
+ * directory that file sits in: `./` and `../` are walked (clamped at the root when they would go
+ * past it), and a leading "/" is the root itself.
+ */
+export function resolveRelative(baseDir: string, ref: string): string {
+  const out = ref.startsWith("/") || baseDir === "" ? [] : baseDir.split("/");
+  for (const segment of ref.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") out.pop();
+    else out.push(segment);
+  }
+  return out.join("/");
+}
+
+/** Whether `path` is `dir` itself or lies inside it. */
+export function isWithin(path: string, dir: string): boolean {
+  return path === dir || path.startsWith(`${dir}/`);
+}
+
+/**
+ * Where `path` is once `from` has moved to `to`: `to` itself, or the same place under it when
+ * `path` lay inside `from`; null when the move did not touch it. A sibling that merely shares a
+ * prefix (`docs-old` beside `docs`) is untouched.
+ */
+export function movedPath(path: string, from: string, to: string): string | null {
+  return isWithin(path, from) ? `${to}${path.slice(from.length)}` : null;
+}
+
+/** The set with every path the move touched carried to its new place. */
+export function movedSet(set: ReadonlySet<string>, from: string, to: string): Set<string> {
+  return new Set([...set].map((p) => movedPath(p, from, to) ?? p));
+}
+
+/** The loaded listings with every directory the move touched filed under its new path. */
+export function movedListings(
+  listings: Listings,
+  from: string,
+  to: string,
+): Map<string, readonly WorkspaceFileEntry[]> {
+  return new Map([...listings].map(([dir, entries]) => [movedPath(dir, from, to) ?? dir, entries]));
+}
+
+/** What a new text file is called until it is named. */
+export const DEFAULT_TEXT_FILE_NAME = "untitled.txt";
+
+/**
+ * The end of a file name's stem — where its extension starts, or its whole length when it has
+ * none. The name field selects up to here, so typing replaces `untitled` and keeps `.txt`. A
+ * leading dot (`.env`) is part of the stem, not an extension.
+ */
+export function stemEnd(name: string): number {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? dot : name.length;
+}
+
+/**
+ * A typed new-entry name made into the relative path it creates under the chosen directory:
+ * trimmed, with the slashes at either end dropped (a folder named `drafts/` is `drafts`, and a
+ * leading `/` would otherwise read as the Workspace root). A `/` inside stays: it creates the
+ * folders in between.
+ */
+export function newEntryName(raw: string): string {
+  return raw.trim().replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
 /** The directories from the root down to the path's parent, root first: "a/b/c.txt" → ["", "a", "a/b"]. */
@@ -143,23 +176,8 @@ export function withExpanded(
   return next;
 }
 
-/** One rendered tree row: an entry plus where it sits and, for a directory, its open/loaded state. */
-export interface TreeRow {
-  path: string;
-  name: string;
-  kind: "dir" | "file";
-  /** Nesting depth; a root-level entry is 0. */
-  depth: number;
-  /** 1-based position among its own directory's entries, and how many there are: the row list
-   *  is flat, so each row has to state its own set rather than infer it from its container. */
-  posInSet: number;
-  setSize: number;
-  /** Directory rows: whether it is open. */
-  expanded: boolean;
-  /** Directory rows: whether its listing has arrived (an open, unloaded directory is being fetched). */
-  loaded: boolean;
-  /** Directory rows: loaded and holding nothing. */
-  empty: boolean;
+/** One rendered tree row: a shared tree row plus what the Workspace shows beside a file's name. */
+export interface TreeRow extends FileTreeRow {
   sizeBytes: number;
   mtime: string;
 }
@@ -199,132 +217,32 @@ export function flattenTree(listings: Listings, expanded: ReadonlySet<string>): 
 }
 
 /**
- * Where the row at `i` stops owning what follows it: the index of the first later row at its
- * own depth or shallower, or the end of the list. The rows in `(i, end)` are its descendants,
- * which is what lets the flat row list be drawn as nested containers.
- */
-export function subtreeEnd(rows: readonly TreeRow[], i: number): number {
-  const depth = rows[i]?.depth;
-  if (depth === undefined) return rows.length;
-  for (let j = i + 1; j < rows.length; j += 1) if (rows[j]!.depth <= depth) return j;
-  return rows.length;
-}
-
-/**
- * The rows left by the search box, or all of them for an empty query. Matching is a
- * case-insensitive substring of the entry's own name; the panel hands in rows walked with
- * every LISTED directory open, so what can be searched is exactly what has been loaded.
+ * The rows a whole-Workspace search draws: one per hit the server returned, flat, each naming
+ * its full path rather than its base name.
  *
- * A kept row is one of three things: a match; an ancestor of a match, without which the
- * match would have nothing to hang under; or anything inside a directory that matched,
- * since a directory that matched is being shown as a directory, with its contents.
+ * Flat because there is no tree to place them in — a hit can sit in a directory the lazy tree
+ * has never listed, and the hits are already ordered shallowest first, so nesting them would
+ * mean loading every ancestor of every hit to draw scaffolding nobody asked for. The full path
+ * because the base name is the part the reader just typed; where the file *is* is the answer
+ * they are looking for.
+ *
+ * Every row is depth 0 and closed: a directory hit is somewhere to go, not something to unfold
+ * in a list that is not a tree.
  */
-export function filterTreeRows(rows: readonly TreeRow[], query: string): TreeRow[] {
-  const needle = query.trim().toLowerCase();
-  if (needle === "") return [...rows];
-  const matched = new Set<string>();
-  const keep = new Set<string>();
-  for (const row of rows) {
-    if (!row.name.toLowerCase().includes(needle)) continue;
-    matched.add(row.path);
-    keep.add(row.path);
-    for (const dir of ancestorDirs(row.path)) if (dir !== "") keep.add(dir);
-  }
-  if (matched.size === 0) return [];
-  return rows.filter(
-    (row) =>
-      keep.has(row.path) || ancestorDirs(row.path).some((dir) => dir !== "" && matched.has(dir)),
-  );
-}
-
-/** What one navigation key does to the tree: move focus, open a directory, or close one. */
-export interface TreeKeyAction {
-  focus?: string;
-  expand?: string;
-  collapse?: string;
-}
-
-/**
- * The keyboard step for `key` with `focused` as the current row (null: none yet), or null
- * when the key is not a tree key or has nothing to do.
- *   - ArrowDown / ArrowUp move within the rows on screen (clamped at the ends); with no
- *     focused row either lands on the first row.
- *   - ArrowRight opens a closed directory, steps into the first child of an open one.
- *   - ArrowLeft closes an open directory, otherwise steps out to the parent row.
- *   - Home / End jump to the first / last row.
- */
-export function treeKeyStep(
-  rows: readonly TreeRow[],
-  focused: string | null,
-  key: string,
-): TreeKeyAction | null {
-  if (rows.length === 0) return null;
-  const first = rows[0]!;
-  const index = focused === null ? -1 : rows.findIndex((r) => r.path === focused);
-  const row = index >= 0 ? rows[index]! : null;
-  switch (key) {
-    case "ArrowDown":
-      return { focus: rows[Math.min(rows.length - 1, index + 1)]!.path };
-    case "ArrowUp":
-      return { focus: rows[Math.max(0, index - 1)]!.path };
-    case "Home":
-      return { focus: first.path };
-    case "End":
-      return { focus: rows[rows.length - 1]!.path };
-    case "ArrowRight": {
-      if (row === null) return { focus: first.path };
-      if (row.kind !== "dir") return null;
-      if (!row.expanded) return { expand: row.path };
-      const next = rows[index + 1];
-      return next !== undefined && next.depth > row.depth ? { focus: next.path } : null;
-    }
-    case "ArrowLeft": {
-      if (row === null) return null;
-      if (row.kind === "dir" && row.expanded) return { collapse: row.path };
-      return row.path.includes("/") ? { focus: parentDir(row.path) } : null;
-    }
-    default:
-      return null;
-  }
-}
-
-// -------------------------------------------------------------------------- breadcrumbs
-
-/** The single item a run of dropped leading segments collapses into. */
-export const CRUMB_ELLIPSIS = "…";
-
-/** What of a path the toolbar can show: the trailing segments that fit, and whether anything was dropped ahead of them. */
-export interface CrumbLayout {
-  visible: string[];
-  collapsed: boolean;
-}
-
-/**
- * Which breadcrumb segments fit across `availablePx`, tail first. The current directory —
- * the last segment — is always kept, however long it is; leading segments are taken while
- * they fit and the rest collapse into one ellipsis item, so the toolbar's actions never get
- * pushed onto a second row. `measure` gives a rendered item's width in px, ellipsis item
- * included, which is what lets a test state a fixed per-character width.
- */
-export function visibleCrumbSegments(
-  segments: readonly string[],
-  availablePx: number,
-  measure: (text: string) => number,
-): CrumbLayout {
-  if (segments.length === 0) return { visible: [], collapsed: false };
-  const last = segments.length - 1;
-  const visible = [segments[last]!];
-  let used = measure(segments[last]!);
-  for (let i = last - 1; i >= 0; i -= 1) {
-    // Taking this segment still leaves an ellipsis ahead of it unless it is the first one,
-    // so the ellipsis is priced into every step but the last.
-    const ellipsis = i > 0 ? measure(CRUMB_ELLIPSIS) : 0;
-    const width = measure(segments[i]!);
-    if (used + width + ellipsis > availablePx) break;
-    visible.unshift(segments[i]!);
-    used += width;
-  }
-  return { visible, collapsed: visible.length < segments.length };
+export function searchRows(hits: readonly WorkspaceSearchHit[]): TreeRow[] {
+  return hits.map((hit, index) => ({
+    path: hit.path,
+    name: hit.path,
+    kind: hit.kind,
+    depth: 0,
+    posInSet: index + 1,
+    setSize: hits.length,
+    expanded: false,
+    loaded: hit.kind === "file",
+    empty: false,
+    sizeBytes: hit.sizeBytes,
+    mtime: hit.mtime,
+  }));
 }
 
 // --------------------------------------------------------------------------------- drop
@@ -406,6 +324,19 @@ export function previewKindFor(name: string): PreviewKind {
 }
 
 /**
+ * How a file previews in the read-only file browser (the UI package's `FileBrowser`), from its
+ * name: the Workspace panel's own classification, minus the two answers a read-only browser
+ * cannot give. HTML reads as its source, since rendering it would need the panel's sandboxed
+ * frame; a name that says nothing reads as unsupported, since nobody there is reading the first
+ * bytes to find out.
+ */
+export function previewKindOf(name: string): FileBrowserPreviewKind {
+  const kind = previewKindFor(name);
+  if (kind === "html") return "text";
+  return kind === "unknown" ? "unsupported" : kind;
+}
+
+/**
  * `bytes` without a multi-byte UTF-8 sequence cut off at its end: a read chunk can end
  * anywhere, and judging validity on the partial character would call a text file binary.
  */
@@ -450,7 +381,7 @@ export function looksLikeText(bytes: Uint8Array): boolean {
 // ------------------------------------------------------------------------------ editing
 
 /** Bytes a text preview reads before it is cut off; a longer file previews truncated and cannot be edited in place. */
-export const TEXT_PREVIEW_LIMIT = 256 * 1024;
+export const TEXT_PREVIEW_LIMIT = 1024 * 1024;
 
 /** Per-file ceiling of the content write endpoint, in whole MB — the server's `MAX_UPLOAD_BYTES`, mirrored so an oversize save or upload is refused before any bytes travel. */
 export const WORKSPACE_UPLOAD_LIMIT_MB = 14;
@@ -504,6 +435,7 @@ export interface TreePreferenceStorage {
 /** Global preferences, not per Session: whether the tree pane is shown, how wide it is, and whether the editor soft-wraps. */
 export const TREE_VISIBLE_KEY = "penguin.files.treeVisible";
 export const TREE_WIDTH_KEY = "penguin.files.treeWidth";
+/** Soft wrap, shared by the source view and the editor (see parseWrapLines on why one value, and on the key's name). */
 export const EDITOR_WRAP_KEY = "penguin.files.editorWrap";
 
 /** Tolerant parse: only an explicit "off" spelling hides the tree; nothing stored or anything unrecognized shows it (the default). */
@@ -558,25 +490,133 @@ export function writeTreeWidth(width: number, storage?: TreePreferenceStorage): 
   }
 }
 
-/** Tolerant parse of the editor's soft-wrap preference: OFF unless an explicit on spelling is stored — long lines scrolling sideways is the default a code editor has. */
-export function parseEditorWrap(raw: string | null): boolean {
-  if (raw === null) return false;
+/**
+ * Tolerant parse of the soft-wrap preference: ON unless an explicit off spelling is stored.
+ * Wrapping is what a reader wants of a file — a line that runs off the right edge has to be
+ * chased to be read — and the same file being edited should not reflow on the way in.
+ *
+ * One value for both the source view and the editor, deliberately. They are the same file
+ * seen two ways, and Edit swaps them in place: a separate preference would let pressing Edit
+ * reflow the whole file and carry the line you were aiming at off the screen. The stored key
+ * still reads `editorWrap` because the editor had the toggle first and a rename would silently
+ * discard everyone's answer.
+ */
+export function parseWrapLines(raw: string | null): boolean {
+  if (raw === null) return true;
   const value = raw.trim().toLowerCase();
-  return value === "1" || value === "true" || value === "on" || value === "yes";
+  return !(value === "0" || value === "false" || value === "off" || value === "no");
 }
 
-export function readEditorWrap(storage?: TreePreferenceStorage): boolean {
+export function readWrapLines(storage?: TreePreferenceStorage): boolean {
   try {
-    return parseEditorWrap((storage ?? localStorage).getItem(EDITOR_WRAP_KEY));
+    return parseWrapLines((storage ?? localStorage).getItem(EDITOR_WRAP_KEY));
   } catch {
-    return false;
+    return true;
   }
 }
 
-export function writeEditorWrap(wrap: boolean, storage?: TreePreferenceStorage): void {
+export function writeWrapLines(wrap: boolean, storage?: TreePreferenceStorage): void {
   try {
     (storage ?? localStorage).setItem(EDITOR_WRAP_KEY, wrap ? "1" : "0");
   } catch {
     /* best-effort persistence (quota limits / private browsing) */
   }
+}
+
+// -------------------------------------------------------------- composer references
+
+/**
+ * Something a surface hands the composer: what it points at, and the text the message carries
+ * once it is sent. The Files panel hands a Workspace entry or a quoted range of one; the
+ * conversation's own selection menu hands an excerpt of the conversation.
+ *
+ * The text is deliberately kept out of the textarea. What a surface contributes is a whole
+ * thing — a file, a directory, a quoted range, an excerpt — and the draft is where the person is
+ * writing; splicing the one into the other buries what they were saying under what they were
+ * pointing at. The composer shows a chip naming it instead, the same shape `/agent` and `/skill`
+ * already stage their picks in.
+ */
+export type ComposerReference = WorkspaceReference | ExcerptReference;
+
+/** A Workspace entry, or a quoted range of one — what the Files panel hands the composer. */
+export interface WorkspaceReference {
+  /** Which glyph the chip wears, and what its label means. */
+  kind: "file" | "dir" | "quote";
+  /** Workspace-relative path: the chip's label comes from its last segment, its tooltip from the whole. */
+  path: string;
+  /** What goes into the message. */
+  text: string;
+  /** 1-based and inclusive, on a `quote` whose place in the file could be resolved. */
+  fromLine?: number;
+  toLine?: number;
+}
+
+/**
+ * Text selected in the conversation itself. It has no path to name it by, so the chip is
+ * labelled by the excerpt's own start and its tooltip is the whole excerpt.
+ */
+export interface ExcerptReference {
+  kind: "excerpt";
+  /** The selected text, as the selection read it: the chip's label and tooltip come from this. */
+  excerpt: string;
+  /** What goes into the message: the excerpt as a Markdown blockquote. */
+  text: string;
+}
+
+/**
+ * A line range as `:12` or `:12-18` — the `file:line` form every editor and stack trace uses, which
+ * is why it is written the same way in both languages and read the same way by the model.
+ */
+export function lineSuffix(fromLine: number, toLine: number): string {
+  return fromLine === toLine ? `:${fromLine}` : `:${fromLine}-${toLine}`;
+}
+
+/**
+ * The `@`-prefixed reference a Workspace entry inserts into the composer. The trailing
+ * slash on a directory is the only thing in the string that says it is one; nothing parses
+ * these — the `@` is there for the reader, not for a mention mechanism.
+ */
+export function pathReference(path: string, kind: "dir" | "file"): string {
+  return kind === "dir" ? `@${path}/` : `@${path}`;
+}
+
+/** The longest run of backticks anywhere in `text`. */
+function longestBacktickRun(text: string): number {
+  let longest = 0;
+  let run = 0;
+  for (const ch of text) {
+    if (ch !== "`") {
+      run = 0;
+      continue;
+    }
+    run += 1;
+    if (run > longest) longest = run;
+  }
+  return longest;
+}
+
+/**
+ * The fenced block a preview selection inserts: a `@path` header carrying the line range,
+ * then the selection verbatim. The fence is opened one backtick longer than the longest run
+ * the selection itself contains, so a selection that carries fences still nests correctly.
+ * The selected text is neither trimmed nor re-indented — the block is what was on screen.
+ */
+export function selectionBlock({
+  path,
+  language,
+  selection,
+  fromLine,
+  toLine,
+}: {
+  path: string;
+  language: string;
+  selection: string;
+  /** 1-based and inclusive. Both are omitted where the selection's place in the file cannot be resolved — a guessed range would be a lie, so the header then carries the path alone. */
+  fromLine?: number;
+  toLine?: number;
+}): string {
+  const range = fromLine === undefined || toLine === undefined ? "" : lineSuffix(fromLine, toLine);
+  const fence = "`".repeat(Math.max(3, longestBacktickRun(selection) + 1));
+  const body = selection.endsWith("\n") ? selection : `${selection}\n`;
+  return `@${path}${range}\n${fence}${language}\n${body}${fence}`;
 }

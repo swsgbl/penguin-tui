@@ -1,9 +1,21 @@
+diff --git a/packages/cli/package.json b/packages/cli/package.json
+index 99d124f5d..887016138 100644
+--- a/packages/cli/package.json
++++ b/packages/cli/package.json
+@@ -45,6 +45,7 @@
+     "@penguinharness/trace-lookup": "workspace:*",
+     "@penguinharness/use-bento-slides": "workspace:*",
+     "@prismshadow/a2ui": "workspace:*",
++    "@prismshadow/amsp": "workspace:*",
+     "@prismshadow/mmsp": "^0.5.12",
+     "@prismshadow/penguin-core": "workspace:*",
+     "@prismshadow/penguin-server": "workspace:*",
 diff --git a/packages/cli/src/commands/tui.ts b/packages/cli/src/commands/tui.ts
 new file mode 100644
-index 0000000..3a206e4
+index 000000000..48d140de2
 --- /dev/null
 +++ b/packages/cli/src/commands/tui.ts
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,76 @@
 +/**
 + * `penguin tui` — full-screen terminal UI.
 + *
@@ -20,13 +32,16 @@ index 0000000..3a206e4
 + * `penguin run` / `penguin chat`.
 + */
 +import type { Command } from "commander";
-+import type { Messages } from "../i18n.js";
++import { Bind, Component } from "@prismshadow/penguin-core/kernel";
++import type { CliCommandCode, CliCommandProgram } from "@prismshadow/penguin-core/cli";
++import type { Messages } from "@prismshadow/penguin-server/cli";
 +import { runTui } from "../tui/app.js";
++
++/** The node the host located for a key, typed with this package's commander. */
++const node = (command: CliCommandProgram): Command => command as Command;
 +
 +export function registerTuiCommand(program: Command, t: Messages): void {
 +  program
-+    .command("tui")
-+    .description(t.tui.desc)
 +    .option("--model-id <id>", t.common.modelId)
 +    .option("--provider <group>", t.common.provider)
 +    .option("--project-id <id>", t.common.projectId)
@@ -51,370 +66,37 @@ index 0000000..3a206e4
 +      await runTui(opts, t);
 +    });
 +}
-diff --git a/packages/cli/src/i18n.ts b/packages/cli/src/i18n.ts
-index c07b030..66a9127 100644
---- a/packages/cli/src/i18n.ts
-+++ b/packages/cli/src/i18n.ts
-@@ -279,6 +279,81 @@ export interface Messages {
-   };
-   /** `/thinking` display when the Session pins no level: the Agent's configured default applies. */
-   chatThinkingConfigured(): string;
-+  tui: {
-+    desc: string;
-+    /** Refusal when stdin/stdout is not a TTY (the TUI needs a real terminal). */
-+    requiresTty(): string;
-+    /** Welcome banner printed into the transcript at startup (accent/dim styling is added by the TUI). */
-+    banner(version: string, agentId: string, model: string, workspace: string): string[];
-+    /** Dim placeholder inside an empty input box. */
-+    placeholder(): string;
-+    /** Status line while a task runs (follows the spinner frame; elapsed like "12s"). */
-+    spinnerRunning(elapsed: string): string;
-+    /** Status line while the model is reasoning (thinking is hidden from the transcript). */
-+    spinnerThinking(elapsed: string): string;
-+    /** Status line: scrolled up this many wrapped lines from the latest output. */
-+    statusScrolled(lines: number): string;
-+    /** Footer right side: the compact key reference. */
-+    keyHints(): string;
-+    /** Confirmation after `/lang` switches the interface language in-session. */
-+    langSwitched(lang: string): string;
-+    /** `/lang` persistence succeeded: the shell startup file was written. */
-+    langPersisted(rcPath: string): string;
-+    /** `/lang` persistence failed: the switch is session-only. */
-+    langPersistFailed(): string;
-+    /** Descriptor of where /lang persisted on Windows (the setx user environment). */
-+    langPersistWhereEnv(): string;
-+    /** `/model` with no argument: usage line. */
-+    modelUsage(): string;
-+    /** Header above the `/model` list, naming the current session's model. */
-+    modelListHeader(current: string): string;
-+    /** Marker appended to the row of the current session's model in the `/model` list. */
-+    modelCurrent(): string;
-+    /** Marker for the Project's default model in the `/model` picker rows. */
-+    modelDefault(): string;
-+    /** Placeholder shown while an interactive picker (/model, /agent, /skills, /thinking) is open. */
-+    pickerHint(): string;
-+    /** `/model <n|id>`: switched — a new Session was started with this model. */
-+    modelSwitched(ref: string): string;
-+    /** `/model`: the switch was also persisted as the Project's default model. */
-+    modelSavedDefault(): string;
-+    /** `/model`: persisting the new default model failed (message follows). */
-+    modelDefaultSaveFailed(message: string): string;
-+    /** `/model <n|id>`: the picked model is already this session's model. */
-+    modelSame(ref: string): string;
-+    /** `/model <n|id>`: no configured model matches the argument. */
-+    modelNotFound(input: string): string;
-+    /** `/model <id>`: the argument matches more than one configured model. */
-+    modelAmbiguous(input: string): string;
-+    /** `/agent` with no argument: usage line. */
-+    agentUsage(): string;
-+    /** Header above the `/agent` list, naming the current Agent. */
-+    agentListHeader(current: string): string;
-+    /** `/agent <id>`: the picked Agent is already the current one. */
-+    agentSame(id: string): string;
-+    /** `/agent <id>`: no Agent with that id exists in the Project. */
-+    agentNotFound(input: string): string;
-+    /** `/agent <id>`: the conversation was handed to this Agent (new Session). */
-+    agentHanded(id: string): string;
-+    /** `/skills` with no argument: usage line. */
-+    skillsUsage(): string;
-+    /** Header above the `/skills` list. */
-+    skillsListHeader(): string;
-+    /** `/skills` when the Agent has no Skills installed. */
-+    skillsNone(): string;
-+    /** `/skills <name>`: this Skill is now selected (attached to every message). */
-+    skillsSelected(name: string): string;
-+    /** `/skills <name>`: this Skill was deselected. */
-+    skillsDeselected(name: string): string;
-+    /** `/skills off`: the selection was cleared. */
-+    skillsCleared(): string;
-+    /** `/skills <name>`: no installed Skill with that name. */
-+    skillNotFound(name: string): string;
-+    /** `/help` output: the full command and key reference, one entry per line. */
-+    helpLines(): string[];
-+    /** Candidates for the "/" autocomplete popup (name, argument synopsis, one-line description). */
-+    slashCommands(): { name: string; argHint: string; description: string }[];
-+  };
-   serve: {
-     serverDesc: string;
-     webDesc: string;
-@@ -488,6 +563,17 @@ export interface Messages {
-   goalObjectiveEmpty(): string;
-   /** `/thinking` with no argument: the level this Session is pinned to (by `--thinking` or `/thinking`), else the Agent's configured level. */
-   thinkingCurrent(level: string): string;
-+  /**
-+   * `/thinking` with no argument and no override in effect: the level the next turn will run
-+   * at is the Session's own default (pinned by `--thinking` at creation, else the config chain).
-+   */
-+  thinkingCurrentDefault(level: string): string;
-+  /**
-+   * `/thinking` with no argument while a per-turn override is in effect: the level the next
-+   * turn will run at, plus the Session default it overrides — the two are a real distinction
-+   * (only the Session default reaches spawned subagent sessions).
-+   */
-+  thinkingCurrentOverride(level: string, sessionDefault: string): string;
-   /** `/thinking <level>` accepted: the Session is pinned to it, effective from the next request; the reply advises compacting first — a mid-context change invalidates the provider's cached context (never written to the Agent config). */
-   thinkingSet(level: string): string;
-   /** Invalid `--thinking` / `/thinking` value (lists the selectable levels). */
-@@ -807,6 +893,113 @@ const en: Messages = {
-       `Agent ${agentId} has no sessions in project ${projectId} yet: start one with \`penguin run -m "..."\` or \`penguin chat\`.`,
-   },
-   chatThinkingConfigured: () => "agent default",
-+  tui: {
-+    desc: "Open the full-screen terminal UI (scrollable transcript, multiline input, /lang switches the language live)",
-+    requiresTty: () =>
-+      "penguin tui needs an interactive terminal (TTY). Use `penguin chat` or `penguin run` for piped input/output.",
-+    banner: (version, agentId, model, workspace) => [
-+      `✻ Welcome to PenguinHarness tui v${version}`,
-+      `  Agent: ${agentId} · Model: ${model}`,
-+      `  Workspace: ${workspace}`,
-+      `  /help for commands · /lang zh 切换中文 · /exit to quit`,
-+    ],
-+    placeholder: () => "Type a message… (/help for commands)",
-+    spinnerRunning: (elapsed) => `Working… ${elapsed} (type to steer · Ctrl-C interrupts)`,
-+    spinnerThinking: (elapsed) => `Thinking… ${elapsed}`,
-+    statusScrolled: (lines) =>
-+      `Scrolled ${lines} line${lines === 1 ? "" : "s"} back — PgDn returns to the latest`,
-+    keyHints: () => "Enter send · Shift+Enter newline · ↑↓/wheel scroll · Ctrl-P/N history · /help",
-+    langSwitched: (lang) => `[lang] interface language: ${lang}`,
-+    langPersisted: (rcPath) => `[lang] saved to ${rcPath} — new terminals will use it`,
-+    langPersistFailed: () => "[lang] could not write the shell startup file — this session only",
-+    langPersistWhereEnv: () => "user environment variable PENGUIN_LANG (setx)",
-+    modelUsage: () =>
-+      "/model [<n|id>] — list configured models; switch by list number or model id (switching starts a new session; this one stays resumable)",
-+    modelListHeader: (current) => `Configured models (this session: ${current}):`,
-+    modelCurrent: () => "(current)",
-+    modelDefault: () => "default",
-+    pickerHint: () => "Type to filter · ↑/↓ select · Enter confirm · Esc cancel",
-+    modelSwitched: (ref) =>
-+      `[model] switched to ${ref} — new session (the previous one stays resumable)`,
-+    modelSavedDefault: () => "[model] saved as the Project's default — new sessions start on it",
-+    modelDefaultSaveFailed: (message) => `[model] could not save the default: ${message}`,
-+    modelSame: (ref) => `[model] ${ref} is already this session's model`,
-+    modelNotFound: (input) => `[model] no configured model matches "${input}" — /model lists them`,
-+    modelAmbiguous: (input) =>
-+      `[model] "${input}" matches more than one model — pick a list number instead`,
-+    agentUsage: () =>
-+      "/agent [<id>] — list the Project's Agents / hand the conversation to one (starts a new session; this one stays resumable)",
-+    agentListHeader: (current) => `Agents (current: ${current}):`,
-+    agentSame: (id) => `[agent] ${id} is already the current Agent`,
-+    agentNotFound: (input) => `[agent] no Agent "${input}" in this Project — /agent lists them`,
-+    agentHanded: (id) =>
-+      `[agent] conversation handed to ${id} — new session (the previous one stays resumable); your next message opens it with the origin noted`,
-+    skillsUsage: () =>
-+      "/skills [<name>… | off] — list installed Skills / toggle selection; selected Skills attach to every message until deselected",
-+    skillsListHeader: () => "Installed skills (selected ones attach to your messages):",
-+    skillsNone: () => "[skills] no Skills installed on this Agent",
-+    skillsSelected: (name) => `[skills] ${name} selected — attaches to your messages`,
-+    skillsDeselected: (name) => `[skills] ${name} deselected`,
-+    skillsCleared: () => "[skills] selection cleared",
-+    skillNotFound: (name) => `[skills] no installed Skill "${name}" — /skills lists them`,
-+    helpLines: () => [
-+      "Commands:",
-+      "  /goal[:<budget>] <objective>  run a goal to completion (optional token budget)",
-+      "  /compact                      compact the context now",
-+      "  /clear                        start a fresh session (the old one stays resumable)",
-+      "  /thinking [<level>]           show or set the thinking level (low|medium|high|xhigh|max)",
-+      "  /model [<n|id>]               list configured models / switch (new session)",
-+      "  /agent [<id>]                 list Agents / hand the conversation over (new session)",
-+      "  /skills [<name>…|off]         list / toggle Skills attached to your messages",
-+      "  /verbose                      toggle full tool output",
-+      "  /lang [<en|zh>]               toggle / set the interface language (this session)",
-+      "  /help                         this reference",
-+      "  /exit, /quit                  exit",
-+      "Keys:",
-+      "  Enter                         send · Shift+Enter / Ctrl+J insert a newline",
-+      "  /                             open the command menu (↑/↓ select · Tab accept · Esc close)",
-+      "  Bare /model /agent /skills /thinking open a picker — same keys; Enter picks",
-+      "  Up / Down                     scroll the transcript (the mouse wheel arrives as these keys);",
-+      "  Ctrl-P / Ctrl-N               browse input history",
-+      "  PageUp / PageDown             scroll the transcript by a page",
-+      "  Mouse wheel                   same as Up/Down (terminal alternate scroll)",
-+      "  Mouse selection               native — drag to select, copy and paste work as usual",
-+      "  Ctrl-A / Ctrl-E               jump to line start / end",
-+      "  Ctrl-W / Ctrl-U / Ctrl-K      kill word / to line start / to line end",
-+      "  Paste (Ctrl+V / Shift+Ins)    paste clipboard text as-is",
-+      "  Ctrl-C                        clear input · interrupt a run · deny an approval · exit",
-+    ],
-+    slashCommands: () => [
++
++/** `penguin tui`. */
++@Component({
++  contributes: {
++    "CliCommandsModule.commands": [
 +      {
-+        name: "/goal",
-+        argHint: "[:<budget>] <objective>",
-+        description: "run a goal to completion",
++        id: "cli.tui",
++        key: "tui",
++        summary: {
++          en: "Open the full-screen terminal UI",
++          zh: "打开全屏终端界面",
++        },
 +      },
-+      { name: "/compact", argHint: "", description: "compact the context now" },
-+      {
-+        name: "/clear",
-+        argHint: "",
-+        description: "start a fresh session (old one stays resumable)",
-+      },
-+      { name: "/thinking", argHint: "[<level>]", description: "show or set the thinking level" },
-+      { name: "/model", argHint: "[<n|id>]", description: "list configured models / switch model" },
-+      {
-+        name: "/agent",
-+        argHint: "[<id>]",
-+        description: "list Agents / hand the conversation to one",
-+      },
-+      {
-+        name: "/skills",
-+        argHint: "[<name>…|off]",
-+        description: "list / toggle Skills attached to your messages",
-+      },
-+      { name: "/verbose", argHint: "", description: "toggle full tool output" },
-+      { name: "/lang", argHint: "[<en|zh>]", description: "toggle / set the interface language" },
-+      { name: "/help", argHint: "", description: "command and key reference" },
-+      { name: "/exit", argHint: "", description: "exit the TUI" },
-+      { name: "/quit", argHint: "", description: "exit the TUI" },
 +    ],
 +  },
-   serve: {
-     serverDesc:
-       "Start the Web service (HTTP API and the built-in frontend, same process); subcommand reset-admin-password resets a forgotten admin password",
-@@ -1035,6 +1228,10 @@ const en: Messages = {
-   goalObjectiveEmpty: () => "Goal mode requires a non-empty objective: pass it via -m.",
-   thinkingCurrent: (level) =>
-     `[thinking] level: ${level} (this Session's) — change with /thinking <low|medium|high|xhigh|max>`,
-+  thinkingCurrentDefault: (level) =>
-+    `[thinking] level: ${level} (this Session's default) — change with /thinking <low|medium|high|xhigh|max>`,
-+  thinkingCurrentOverride: (level, sessionDefault) =>
-+    `[thinking] level: ${level} (override for this chat's turns; this Session's default is ${sessionDefault}) — change with /thinking <low|medium|high|xhigh|max>`,
-   thinkingSet: (level) =>
-     `[thinking] level pinned to ${level} for this Session, effective from the next request — changing it invalidates the model's cached context, so /compact first is recommended (the Agent config is unchanged)`,
-   thinkingInvalid: (value) =>
-@@ -1322,6 +1519,98 @@ const zh: Messages = {
-       `Agent ${agentId} 在 Project ${projectId} 下还没有任何会话：先用 \`penguin run -m "..."\` 或 \`penguin chat\` 开始一个。`,
-   },
-   chatThinkingConfigured: () => "Agent 配置值",
-+  tui: {
-+    desc: "打开全屏终端界面（可滚动对话区、多行输入框、/lang 即时切换界面语言）",
-+    requiresTty: () =>
-+      "penguin tui 需要交互式终端（TTY）。管道输入/输出等非交互场景请使用 `penguin chat` 或 `penguin run`。",
-+    banner: (version, agentId, model, workspace) => [
-+      `✻ 欢迎使用 PenguinHarness tui v${version}`,
-+      `  Agent：${agentId} · 模型：${model}`,
-+      `  Workspace：${workspace}`,
-+      `  /help 查看命令 · /lang en switch to English · /exit 退出`,
-+    ],
-+    placeholder: () => "输入消息……（/help 查看命令）",
-+    spinnerRunning: (elapsed) => `正在工作…… ${elapsed}（输入可插话引导 · Ctrl-C 中断）`,
-+    spinnerThinking: (elapsed) => `正在思考…… ${elapsed}`,
-+    statusScrolled: (lines) => `已向上滚动 ${lines} 行——PgDn 回到最新`,
-+    keyHints: () => "Enter 发送 · Shift+Enter 换行 · ↑↓/滚轮 滚动 · Ctrl-P/N 历史 · /help 帮助",
-+    langSwitched: (lang) => `[语言] 界面语言已切换为 ${lang}`,
-+    langPersisted: (rcPath) => `[语言] 已写入 ${rcPath}——新开终端将沿用此语言`,
-+    langPersistFailed: () => "[语言] 无法写入 shell 启动文件——仅本次会话生效",
-+    langPersistWhereEnv: () => "用户环境变量 PENGUIN_LANG（setx）",
-+    modelUsage: () =>
-+      "/model [<序号|模型id>]——列出已配置模型；按序号或 id 切换（切换会开启新会话，原会话仍可恢复）",
-+    modelListHeader: (current) => `已配置的模型（当前会话：${current}）：`,
-+    modelCurrent: () => "(当前)",
-+    modelDefault: () => "(默认)",
-+    pickerHint: () => "输入过滤 · ↑/↓ 选择 · Enter 确认 · Esc 取消",
-+    modelSwitched: (ref) => `[模型] 已切换为 ${ref}——新会话（原会话仍可恢复）`,
-+    modelSavedDefault: () => "[模型] 已保存为项目默认——新会话将默认使用",
-+    modelDefaultSaveFailed: (message) => `[模型] 无法保存默认设置：${message}`,
-+    modelSame: (ref) => `[模型] ${ref} 已是当前会话的模型`,
-+    modelNotFound: (input) => `[模型] 没有匹配 "${input}" 的已配置模型——/model 查看列表`,
-+    modelAmbiguous: (input) => `[模型] "${input}" 匹配到多个模型——请改用列表序号选择`,
-+    agentUsage: () =>
-+      "/agent [<id>]——列出项目的 Agent / 把对话移交给某个 Agent（开启新会话；原会话仍可恢复）",
-+    agentListHeader: (current) => `Agent 列表（当前：${current}）：`,
-+    agentSame: (id) => `[Agent] ${id} 已是当前 Agent`,
-+    agentNotFound: (input) => `[Agent] 项目中没有 "${input}"——/agent 查看列表`,
-+    agentHanded: (id) =>
-+      `[Agent] 对话已移交给 ${id}——新会话（原会话仍可恢复）；你的下一条消息会带着来源信息在新会话中发出`,
-+    skillsUsage: () =>
-+      "/skills [<名称>… | off]——列出已安装技能 / 切换选择；选中的技能会附加到之后的每条消息，直到取消",
-+    skillsListHeader: () => "已安装技能（选中的会附加到你的消息）：",
-+    skillsNone: () => "[技能] 当前 Agent 没有已安装技能",
-+    skillsSelected: (name) => `[技能] 已选择 ${name}——将附加到你的消息`,
-+    skillsDeselected: (name) => `[技能] 已取消 ${name}`,
-+    skillsCleared: () => "[技能] 已清空选择",
-+    skillNotFound: (name) => `[技能] 没有已安装的 "${name}"——/skills 查看列表`,
-+    helpLines: () => [
-+      "命令：",
-+      "  /goal[:<预算>] <目标>   以目标模式运行至完成（可选 token 预算）",
-+      "  /compact                立即压缩上下文",
-+      "  /clear                  开启全新会话（原会话保留、可恢复）",
-+      "  /thinking [<等级>]      查看或设置思考等级（low|medium|high|xhigh|max）",
-+      "  /model [<序号|id>]      列出已配置模型 / 切换模型（开启新会话）",
-+      "  /agent [<id>]          列出 Agent / 移交对话（开启新会话）",
-+      "  /skills [<名称>…|off]  查看 / 选择附加到消息的技能",
-+      "  /verbose                切换完整工具输出",
-+      "  /lang [<en|zh>]           切换/设置界面语言（本次会话）",
-+      "  /help                   本帮助",
-+      "  /exit、/quit            退出",
-+      "按键：",
-+      "  Enter                   发送 · Shift+Enter / Ctrl+J 换行",
-+      "  /                       打开命令菜单（↑/↓ 选择 · Tab 补全 · Esc 关闭）",
-+      "  裸 /model /agent /skills /thinking 打开选择器——同样按键，Enter 确认",
-+      "  ↑ / ↓                   滚动对话区（鼠标滚轮即这两个键）；多行输入时移动光标",
-+      "  Ctrl-P / Ctrl-N         浏览历史输入",
-+      "  PageUp / PageDown       整页滚动对话区",
-+      "  鼠标滚轮                等同 ↑/↓（终端 alternate scroll 翻译）",
-+      "  鼠标选择                原生——拖选、复制、粘贴均按终端默认方式工作",
-+      "  Ctrl-A / Ctrl-E         跳到行首 / 行尾",
-+      "  Ctrl-W / Ctrl-U / Ctrl-K 删除前一个词 / 删至行首 / 删至行尾",
-+      "  粘贴（Ctrl+V / Shift+Ins）  原样插入剪贴板文本",
-+      "  Ctrl-C                  清空输入 · 中断运行 · 拒绝审批 · 退出",
-+    ],
-+    slashCommands: () => [
-+      { name: "/goal", argHint: "[:<预算>] <目标>", description: "以目标模式运行至完成" },
-+      { name: "/compact", argHint: "", description: "立即压缩上下文" },
-+      { name: "/clear", argHint: "", description: "开启全新会话（原会话可恢复）" },
-+      { name: "/thinking", argHint: "[<等级>]", description: "查看或设置思考等级" },
-+      { name: "/model", argHint: "[<序号|id>]", description: "列出或切换模型" },
-+      {
-+        name: "/agent",
-+        argHint: "[<id>]",
-+        description: "列出 Agent / 移交对话",
++})
++export class TuiCommand {
++  @Bind("cli.tui") command!: CliCommandCode<Messages>;
++  setup() {
++    this.command = {
++      register: (command, ctx) => {
++        registerTuiCommand(node(command), ctx.messages);
 +      },
-+      { name: "/skills", argHint: "[<名称>…|off]", description: "查看 / 选择附加到消息的技能" },
-+      { name: "/verbose", argHint: "", description: "切换完整工具输出" },
-+      { name: "/lang", argHint: "[<en|zh>]", description: "切换/设置界面语言" },
-+      { name: "/help", argHint: "", description: "命令与按键参考" },
-+      { name: "/exit", argHint: "", description: "退出 TUI" },
-+      { name: "/quit", argHint: "", description: "退出 TUI" },
-+    ],
-+  },
-   serve: {
-     serverDesc:
-       "启动 Web 服务（HTTP API 与内置前端，同一进程）；子命令 reset-admin-password 重置忘记的管理员密码",
-@@ -1537,6 +1826,10 @@ const zh: Messages = {
-   goalObjectiveEmpty: () => "目标模式需要非空的目标文本：请通过 -m 传入。",
-   thinkingCurrent: (level) =>
-     `[思考] 当前等级：${level}（本 Session）——用 /thinking <low|medium|high|xhigh|max> 修改`,
-+  thinkingCurrentDefault: (level) =>
-+    `[思考] 当前等级：${level}（本 Session 的缺省值）——用 /thinking <low|medium|high|xhigh|max> 修改`,
-+  thinkingCurrentOverride: (level, sessionDefault) =>
-+    `[思考] 当前等级：${level}（本次对话后续轮次的覆盖值；本 Session 缺省为 ${sessionDefault}）——用 /thinking <low|medium|high|xhigh|max> 修改`,
-   thinkingSet: (level) =>
-     `[思考] 本 Session 的等级已钉为 ${level}，下一轮请求起生效——更换思考等级会使模型缓存失效，建议先 /compact 压缩上下文（不改动 Agent 配置）`,
-   thinkingInvalid: (value) => `无效的思考等级 "${value}"。请使用 low、medium、high、xhigh 或 max。`,
-diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
-index 38b1967..205835b 100644
---- a/packages/cli/src/index.ts
-+++ b/packages/cli/src/index.ts
-@@ -19,6 +19,7 @@ import { registerAgentCommand } from "./commands/agent.js";
- import { registerProjectCommand } from "./commands/project.js";
- import { registerCostCommand } from "./commands/cost.js";
- import { registerScheduleCommand } from "./commands/schedule.js";
-+import { registerTuiCommand } from "./commands/tui.js";
- import { registerServeCommands } from "./commands/serve.js";
- import { registerUpdateCommand } from "./commands/update.js";
- import { registerVersionCommand } from "./commands/version.js";
-@@ -58,6 +59,7 @@ export async function cli(argv: string[]): Promise<number> {
-   registerProjectCommand(program, t);
-   registerCostCommand(program, t);
-   registerScheduleCommand(program, t);
-+  registerTuiCommand(program, t);
-   registerServeCommands(program, t);
-   registerUpdateCommand(program, t);
-   registerVersionCommand(program, t);
++    };
++  }
++}
 diff --git a/packages/cli/src/render.ts b/packages/cli/src/render.ts
-index 8c8ebfe..5a71c1e 100644
+index 09b7ab8c0..7a67aa7b2 100644
 --- a/packages/cli/src/render.ts
 +++ b/packages/cli/src/render.ts
-@@ -210,6 +210,18 @@ export interface RenderOptions {
+@@ -208,6 +208,18 @@ export interface RenderOptions {
     * REPL turns it on unless `--verbose`.
     */
    collapseToolOutput?: boolean;
@@ -430,37 +112,36 @@ index 8c8ebfe..5a71c1e 100644
 +   * Accounting is unaffected; only the write is skipped. Default off.
 +   */
 +  quietTaskStats?: boolean;
- }
- 
- /**
-@@ -270,7 +282,8 @@ export function renderHistory(
+   /**
+    * Print the input a run opens with (`> text`), as history shows it. The chat REPL follows
+    * runs it did not start — another surface's, or one under way when it resumed — whose input
+@@ -306,7 +318,7 @@ export function renderHistory(
          out.write(`\n> ${dim("[image]", c)}\n`);
          break;
        case "thinking":
--        out.write(`${dim(p.thinking ?? "", c)}${marker}\n`);
-+        if (!opts.hideThinking)
-+          out.write(`${dim(p.thinking ?? "", c)}${marker}\n`);
+-        out.write(`${dim(p.thinking ?? "", c)}\n`);
++        if (!opts.hideThinking) out.write(`${dim(p.thinking ?? "", c)}\n`);
          break;
        case "tool_call": {
          if (p.name) toolNames.set(nameKey(msg, p.tool_call_id ?? ""), p.name);
-@@ -475,6 +488,8 @@ export class StreamRenderer {
+@@ -525,6 +537,8 @@ export class StreamRenderer {
    private pendingRetryCode: string | undefined;
    /** The pending failure's attempt ordinal (request_end.attempt — the core's authoritative count, printed on the retry line). */
    private pendingRetryAttempt: number | undefined;
 +  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
 +  private quietTaskStats: boolean;
+   /** The Session the stream is of — as its last main-session session_meta named it, or as the follower named it (see `followSession`): what tells a model switch's Trace handoff (it names this Session) from any other origin block. */
+   private sessionId: string | undefined;
  
-   constructor(
-     out: NodeJS.WritableStream = process.stdout,
-@@ -485,6 +500,7 @@ export class StreamRenderer {
+@@ -537,6 +551,7 @@ export class StreamRenderer {
      this.t = t;
      this.c = paletteFor(out);
      this.collapseToolOutput = opts.collapseToolOutput === true;
 +    this.quietTaskStats = opts.quietTaskStats === true;
+     this.echoInput = opts.echoInput === true;
+     this.hideInput = opts.hideInput;
    }
- 
-   /**
-@@ -1273,19 +1289,21 @@ export class StreamRenderer {
+@@ -1445,23 +1460,25 @@ export class StreamRenderer {
      this.sessionElapsedMs += elapsed;
      if (this.hasUsage) {
        const contextDelta = this.contextNow - this.contextAtTaskStart;
@@ -469,6 +150,10 @@ index 8c8ebfe..5a71c1e 100644
 -          this.t.taskStats({
 -            context: humanizeTokens(this.contextNow),
 -            contextDelta: signedDelta(humanizeTokens(contextDelta)),
+-            contextPercent:
+-              this.contextWindow === undefined
+-                ? undefined
+-                : Math.round((this.contextNow / this.contextWindow) * 100),
 -            tokens: humanizeTokens(this.sessionTotal + this.subagentTotal),
 -            tokensDelta: signedDelta(humanizeTokens(this.taskTokens)),
 -            elapsed: humanizeDuration(this.sessionElapsedMs),
@@ -483,6 +168,10 @@ index 8c8ebfe..5a71c1e 100644
 +            this.t.taskStats({
 +              context: humanizeTokens(this.contextNow),
 +              contextDelta: signedDelta(humanizeTokens(contextDelta)),
++              contextPercent:
++                this.contextWindow === undefined
++                  ? undefined
++                  : Math.round((this.contextNow / this.contextWindow) * 100),
 +              tokens: humanizeTokens(this.sessionTotal + this.subagentTotal),
 +              tokensDelta: signedDelta(humanizeTokens(this.taskTokens)),
 +              elapsed: humanizeDuration(this.sessionElapsedMs),
@@ -497,10 +186,10 @@ index 8c8ebfe..5a71c1e 100644
      }
 diff --git a/packages/cli/src/tui/app.ts b/packages/cli/src/tui/app.ts
 new file mode 100644
-index 0000000..4a73e69
+index 000000000..8dec7d495
 --- /dev/null
 +++ b/packages/cli/src/tui/app.ts
-@@ -0,0 +1,1365 @@
+@@ -0,0 +1,1374 @@
 +/**
 + * TUI application: wires the screen, transcript, editor and keymap to a server Session.
 + *
@@ -525,47 +214,51 @@ index 0000000..4a73e69
 +  buildHandoffMessage,
 +  buildModelSwitchMessage,
 +  buildSkillsMessage,
-+} from "@prismshadow/penguin-core/markers";
++} from "@prismshadow/amsp/markers";
 +import type {
 +  ApprovalDecision,
-+  DefaultChatThinkingLevel,
-+  OmniMessage,
++  ThinkingLevelName,
++  AmspRecord,
 +  ToolCallPayload,
 +} from "@prismshadow/penguin-core";
 +import type {
 +  SessionInfo,
 +  SkillMetadataItem,
 +} from "@prismshadow/penguin-server/api";
++import {
++  ApiError,
++  applyLanguageToRc,
++  getMessages,
++  listAgentSessions,
++  listAgents,
++  parseApprovalAnswer,
++  resolveAgentId,
++  resolveApprovalMode,
++  resolveConnection,
++  resolveLanguage,
++  resolveProjectId,
++  resolveSessionRef,
++  ServerClient,
++  type Language,
++  type Messages,
++} from "@prismshadow/penguin-server/cli";
 +import { dim, renderHistory } from "../render.js";
 +import { parseGoalCommand } from "../goal-command.js";
 +import {
 +  parseThinkingCommand,
 +  resolveThinkingLevel,
 +} from "../thinking-command.js";
-+import { parseApprovalAnswer, resolveApprovalMode } from "../approval.js";
-+import { applyLanguageToRc } from "../lang-config.js";
 +import { PasteFilter } from "../input.js";
 +import { decideSigint, type ChatState } from "../commands/chat.js";
-+import {
-+  ApiError,
-+  resolveAgentId,
-+  resolveConnection,
-+  resolveProjectId,
-+  resolveSessionRef,
-+  ServerClient,
-+} from "../client.js";
 +import {
 +  callerSessionContext,
 +  createServerSession,
 +  getSessionInfo,
 +  getSessionMessages,
-+  listAgentSessions,
-+  listAgents,
 +  resolveWorkspace,
 +} from "../server-session.js";
 +import { SessionStream, watchTask } from "../server-task.js";
-+import { getMessages, resolveLanguage } from "../i18n.js";
-+import type { Language, Messages } from "../i18n.js";
++import { withTuiGroup } from "./messages.js";
 +import { TranscriptBuffer } from "./transcript.js";
 +import { InputEditor, wrapEditorView } from "./editor.js";
 +import { mapKey } from "./keymap.js";
@@ -599,8 +292,13 @@ index 0000000..4a73e69
 +/** Run the full-screen TUI; resolves when the user exits. */
 +export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
 +  const out = process.stdout;
++  // The Messages object arrives without the TUI group (it comes from the server package);
++  // merge ours in for the whole run — the same pattern a shipped plugin's CLI module
++  // uses to bring its own groups. Every rebuild (switchLanguage) re-merges.
++  const lang0 = resolveLanguage();
++  const tui0 = withTuiGroup(t0, lang0);
 +  if (!process.stdin.isTTY || !out.isTTY) {
-+    process.stderr.write(`${t0.error(t0.tui.requiresTty())}\n`);
++    process.stderr.write(`${tui0.error(tui0.tui.requiresTty())}\n`);
 +    process.exitCode = 1;
 +    return;
 +  }
@@ -608,8 +306,8 @@ index 0000000..4a73e69
 +  const mode = resolveApprovalMode(opts.approve, t0);
 +  const flagThinking = resolveThinkingLevel(opts.thinking, t0);
 +  let verbose = opts.verbose === true;
-+  let t = t0;
-+  let currentLang: Language = resolveLanguage();
++  let t = tui0;
++  let currentLang: Language = lang0;
 +
 +  const client = new ServerClient(
 +    await resolveConnection({ server: opts.server }, t0),
@@ -619,7 +317,7 @@ index 0000000..4a73e69
 +  const agentId = resolveAgentId(opts.agentId);
 +
 +  let session: SessionInfo;
-+  let resumedMessages: OmniMessage[] | null = null;
++  let resumedMessages: AmspRecord[] | null = null;
 +  if (opts.resume !== undefined) {
 +    if (opts.workspace || opts.modelId || opts.provider) {
 +      process.stderr.write(`${t0.error(t0.resumeNoOverride())}\n`);
@@ -672,7 +370,7 @@ index 0000000..4a73e69
 +    }
 +  }
 +
-+  let thinkingOverride: DefaultChatThinkingLevel | undefined =
++  let thinkingOverride: ThinkingLevelName | undefined =
 +    opts.resume !== undefined ? flagThinking : undefined;
 +  const sessionThinkingDefault = (): string =>
 +    session.thinkingLevel ?? t.chatThinkingConfigured();
@@ -1268,7 +966,7 @@ index 0000000..4a73e69
 +  };
 +
 +  const interactivePrompt = (
-+    _tc: OmniMessage<ToolCallPayload>,
++    _tc: AmspRecord<ToolCallPayload>,
 +  ): Promise<ApprovalDecision> =>
 +    new Promise((resolve) => {
 +      state = "approving";
@@ -1283,7 +981,7 @@ index 0000000..4a73e69
 +  const switchLanguage = (lang: Language): void => {
 +    process.env.PENGUIN_LANG = lang;
 +    currentLang = lang;
-+    t = getMessages(lang);
++    t = withTuiGroup(getMessages(lang), lang);
 +    commands = t.tui.slashCommands();
 +    renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
 +    transcript.printLine(dim(t.tui.langSwitched(lang)));
@@ -1591,7 +1289,7 @@ index 0000000..4a73e69
 +      description: level === current ? t.tui.modelCurrent() : "",
 +    }));
 +    openPicker(items, (level) => {
-+      thinkingOverride = level as DefaultChatThinkingLevel;
++      thinkingOverride = level as ThinkingLevelName;
 +      transcript.printLine(t.thinkingSet(level));
 +    });
 +  };
@@ -1710,8 +1408,8 @@ index 0000000..4a73e69
 +            const sessionDefault = sessionThinkingDefault();
 +            transcript.printLine(
 +              thinkingOverride
-+                ? t.thinkingCurrentOverride(thinkingOverride, sessionDefault)
-+                : t.thinkingCurrentDefault(sessionDefault),
++                ? t.tui.thinkingCurrentOverride(thinkingOverride, sessionDefault)
++                : t.tui.thinkingCurrentDefault(sessionDefault),
 +            );
 +          } else {
 +            thinkingOverride = parsed.level;
@@ -1868,7 +1566,7 @@ index 0000000..4a73e69
 +}
 diff --git a/packages/cli/src/tui/editor.ts b/packages/cli/src/tui/editor.ts
 new file mode 100644
-index 0000000..f235812
+index 000000000..f235812c2
 --- /dev/null
 +++ b/packages/cli/src/tui/editor.ts
 @@ -0,0 +1,234 @@
@@ -2108,7 +1806,7 @@ index 0000000..f235812
 +}
 diff --git a/packages/cli/src/tui/keymap.ts b/packages/cli/src/tui/keymap.ts
 new file mode 100644
-index 0000000..61902ae
+index 000000000..61902ae7f
 --- /dev/null
 +++ b/packages/cli/src/tui/keymap.ts
 @@ -0,0 +1,94 @@
@@ -2206,9 +1904,339 @@ index 0000000..61902ae
 +  }
 +  return { type: "ignored" };
 +}
+diff --git a/packages/cli/src/tui/messages.ts b/packages/cli/src/tui/messages.ts
+new file mode 100644
+index 000000000..674938a4c
+--- /dev/null
++++ b/packages/cli/src/tui/messages.ts
+@@ -0,0 +1,324 @@
++/**
++ * `penguin tui`'s message group — every TUI-owned string (banner, placeholder, spinner,
++ * pickers, /lang persistence, /help), plus the override-vs-default thinking display: the
++ * chat surface merged the two into one `thinkingCurrent`; the TUI keeps the distinction
++ * because a per-turn override and the Session default are visibly different there.
++ *
++ * The group lives here, not in the server's Messages table: at runtime the Messages
++ * object comes from the external @prismshadow/penguin-server package, which has no TUI
++ * group — runTui merges this one in (the same pattern as a shipped plugin's CLI module
++ * bringing its own groups). Language comes from PENGUIN_LANG (en/zh).
++ */
++import type { Language, Messages } from "@prismshadow/penguin-server/cli";
++
++export interface TuiText {
++  tui: {
++    desc: string;
++    /** Refusal when stdin/stdout is not a TTY (the TUI needs a real terminal). */
++    requiresTty(): string;
++    /** Welcome banner printed into the transcript at startup (accent/dim styling is added by the TUI). */
++    banner(version: string, agentId: string, model: string, workspace: string): string[];
++    /** Dim placeholder inside an empty input box. */
++    placeholder(): string;
++    /** Status line while a task runs (follows the spinner frame; elapsed like "12s"). */
++    spinnerRunning(elapsed: string): string;
++    /** Status line while the model is reasoning (thinking is hidden from the transcript). */
++    spinnerThinking(elapsed: string): string;
++    /** Status line: scrolled up this many wrapped lines from the latest output. */
++    statusScrolled(lines: number): string;
++    /** Footer right side: the compact key reference. */
++    keyHints(): string;
++    /** Confirmation after `/lang` switches the interface language in-session. */
++    langSwitched(lang: string): string;
++    /** `/lang` persistence succeeded: the shell startup file was written. */
++    langPersisted(rcPath: string): string;
++    /** `/lang` persistence failed: the switch is session-only. */
++    langPersistFailed(): string;
++    /** Descriptor of where /lang persisted on Windows (the setx user environment). */
++    langPersistWhereEnv(): string;
++    /** `/model` with no argument: usage line. */
++    modelUsage(): string;
++    /** Header above the `/model` list, naming the current session's model. */
++    modelListHeader(current: string): string;
++    /** Marker appended to the row of the current session's model in the `/model` list. */
++    modelCurrent(): string;
++    /** Marker for the Project's default model in the `/model` picker rows. */
++    modelDefault(): string;
++    /** Placeholder shown while an interactive picker (/model, /agent, /skills, /thinking) is open. */
++    pickerHint(): string;
++    /** `/model <n|id>`: switched — a new Session was started with this model. */
++    modelSwitched(ref: string): string;
++    /** `/model`: the switch was also persisted as the Project's default model. */
++    modelSavedDefault(): string;
++    /** `/model`: persisting the new default model failed (message follows). */
++    modelDefaultSaveFailed(message: string): string;
++    /** `/model <n|id>`: the picked model is already this session's model. */
++    modelSame(ref: string): string;
++    /** `/model <n|id>`: no configured model matches the argument. */
++    modelNotFound(input: string): string;
++    /** `/model <id>`: the argument matches more than one configured model. */
++    modelAmbiguous(input: string): string;
++    /** `/agent` with no argument: usage line. */
++    agentUsage(): string;
++    /** Header above the `/agent` list, naming the current Agent. */
++    agentListHeader(current: string): string;
++    /** `/agent <id>`: the picked Agent is already the current one. */
++    agentSame(id: string): string;
++    /** `/agent <id>`: no Agent with that id exists in the Project. */
++    agentNotFound(input: string): string;
++    /** `/agent <id>`: the conversation was handed to this Agent (new Session). */
++    agentHanded(id: string): string;
++    /** `/skills` with no argument: usage line. */
++    skillsUsage(): string;
++    /** Header above the `/skills` list. */
++    skillsListHeader(): string;
++    /** `/skills` when the Agent has no Skills installed. */
++    skillsNone(): string;
++    /** `/skills <name>`: this Skill is now selected (attached to every message). */
++    skillsSelected(name: string): string;
++    /** `/skills <name>`: this Skill was deselected. */
++    skillsDeselected(name: string): string;
++    /** `/skills off`: the selection was cleared. */
++    skillsCleared(): string;
++    /** `/skills <name>`: no installed Skill with that name. */
++    skillNotFound(name: string): string;
++    /** `/help` output: the full command and key reference, one entry per line. */
++    helpLines(): string[];
++    /** Candidates for the "/" autocomplete popup (name, argument synopsis, one-line description). */
++    slashCommands(): { name: string; argHint: string; description: string }[];
++    /**
++     * `/thinking` with no argument and no override in effect: the level the next turn will run
++     * at is the Session's own default (pinned by `--thinking` at creation, else the config chain).
++     */
++    thinkingCurrentDefault(level: string): string;
++    /**
++     * `/thinking` with no argument while a per-turn override is in effect: the level the next
++     * turn will run at, plus the Session default it overrides — the two are a real distinction
++     * (only the Session default reaches spawned subagent sessions).
++     */
++    thinkingCurrentOverride(level: string, sessionDefault: string): string;
++  };
++}
++
++export const tuiEn: TuiText = {
++  tui: {
++  desc: "Open the full-screen terminal UI (scrollable transcript, multiline input, /lang switches the language live)",
++  requiresTty: () =>
++    "penguin tui needs an interactive terminal (TTY). Use `penguin chat` or `penguin run` for piped input/output.",
++  banner: (version, agentId, model, workspace) => [
++    `✻ Welcome to PenguinHarness tui v${version}`,
++    `  Agent: ${agentId} · Model: ${model}`,
++    `  Workspace: ${workspace}`,
++    `  /help for commands · /lang zh 切换中文 · /exit to quit`,
++  ],
++  placeholder: () => "Type a message… (/help for commands)",
++  spinnerRunning: (elapsed) => `Working… ${elapsed} (type to steer · Ctrl-C interrupts)`,
++  spinnerThinking: (elapsed) => `Thinking… ${elapsed}`,
++  statusScrolled: (lines) =>
++    `Scrolled ${lines} line${lines === 1 ? "" : "s"} back — PgDn returns to the latest`,
++  keyHints: () => "Enter send · Shift+Enter newline · ↑↓/wheel scroll · Ctrl-P/N history · /help",
++  langSwitched: (lang) => `[lang] interface language: ${lang}`,
++  langPersisted: (rcPath) => `[lang] saved to ${rcPath} — new terminals will use it`,
++  langPersistFailed: () => "[lang] could not write the shell startup file — this session only",
++  langPersistWhereEnv: () => "user environment variable PENGUIN_LANG (setx)",
++  modelUsage: () =>
++    "/model [<n|id>] — list configured models; switch by list number or model id (switching starts a new session; this one stays resumable)",
++  modelListHeader: (current) => `Configured models (this session: ${current}):`,
++  modelCurrent: () => "(current)",
++  modelDefault: () => "default",
++  pickerHint: () => "Type to filter · ↑/↓ select · Enter confirm · Esc cancel",
++  modelSwitched: (ref) =>
++    `[model] switched to ${ref} — new session (the previous one stays resumable)`,
++  modelSavedDefault: () => "[model] saved as the Project's default — new sessions start on it",
++  modelDefaultSaveFailed: (message) => `[model] could not save the default: ${message}`,
++  modelSame: (ref) => `[model] ${ref} is already this session's model`,
++  modelNotFound: (input) => `[model] no configured model matches "${input}" — /model lists them`,
++  modelAmbiguous: (input) =>
++    `[model] "${input}" matches more than one model — pick a list number instead`,
++  agentUsage: () =>
++    "/agent [<id>] — list the Project's Agents / hand the conversation to one (starts a new session; this one stays resumable)",
++  agentListHeader: (current) => `Agents (current: ${current}):`,
++  agentSame: (id) => `[agent] ${id} is already the current Agent`,
++  agentNotFound: (input) => `[agent] no Agent "${input}" in this Project — /agent lists them`,
++  agentHanded: (id) =>
++    `[agent] conversation handed to ${id} — new session (the previous one stays resumable); your next message opens it with the origin noted`,
++  skillsUsage: () =>
++    "/skills [<name>… | off] — list installed Skills / toggle selection; selected Skills attach to every message until deselected",
++  skillsListHeader: () => "Installed skills (selected ones attach to your messages):",
++  skillsNone: () => "[skills] no Skills installed on this Agent",
++  skillsSelected: (name) => `[skills] ${name} selected — attaches to your messages`,
++  skillsDeselected: (name) => `[skills] ${name} deselected`,
++  skillsCleared: () => "[skills] selection cleared",
++  skillNotFound: (name) => `[skills] no installed Skill "${name}" — /skills lists them`,
++  helpLines: () => [
++    "Commands:",
++    "  /goal[:<budget>] <objective>  run a goal to completion (optional token budget)",
++    "  /compact                      compact the context now",
++    "  /clear                        start a fresh session (the old one stays resumable)",
++    "  /thinking [<level>]           show or set the thinking level (low|medium|high|xhigh|max)",
++    "  /model [<n|id>]               list configured models / switch (new session)",
++    "  /agent [<id>]                 list Agents / hand the conversation over (new session)",
++    "  /skills [<name>…|off]         list / toggle Skills attached to your messages",
++    "  /verbose                      toggle full tool output",
++    "  /lang [<en|zh>]               toggle / set the interface language (this session)",
++    "  /help                         this reference",
++    "  /exit, /quit                  exit",
++    "Keys:",
++    "  Enter                         send · Shift+Enter / Ctrl+J insert a newline",
++    "  /                             open the command menu (↑/↓ select · Tab accept · Esc close)",
++    "  Bare /model /agent /skills /thinking open a picker — same keys; Enter picks",
++    "  Up / Down                     scroll the transcript (the mouse wheel arrives as these keys);",
++    "  Ctrl-P / Ctrl-N               browse input history",
++    "  PageUp / PageDown             scroll the transcript by a page",
++    "  Mouse wheel                   same as Up/Down (terminal alternate scroll)",
++    "  Mouse selection               native — drag to select, copy and paste work as usual",
++    "  Ctrl-A / Ctrl-E               jump to line start / end",
++    "  Ctrl-W / Ctrl-U / Ctrl-K      kill word / to line start / to line end",
++    "  Paste (Ctrl+V / Shift+Ins)    paste clipboard text as-is",
++    "  Ctrl-C                        clear input · interrupt a run · deny an approval · exit",
++  ],
++  slashCommands: () => [
++    {
++      name: "/goal",
++      argHint: "[:<budget>] <objective>",
++      description: "run a goal to completion",
++    },
++    { name: "/compact", argHint: "", description: "compact the context now" },
++    {
++      name: "/clear",
++      argHint: "",
++      description: "start a fresh session (old one stays resumable)",
++    },
++    { name: "/thinking", argHint: "[<level>]", description: "show or set the thinking level" },
++    { name: "/model", argHint: "[<n|id>]", description: "list configured models / switch model" },
++    {
++      name: "/agent",
++      argHint: "[<id>]",
++      description: "list Agents / hand the conversation to one",
++    },
++    {
++      name: "/skills",
++      argHint: "[<name>…|off]",
++      description: "list / toggle Skills attached to your messages",
++    },
++    { name: "/verbose", argHint: "", description: "toggle full tool output" },
++    { name: "/lang", argHint: "[<en|zh>]", description: "toggle / set the interface language" },
++    { name: "/help", argHint: "", description: "command and key reference" },
++    { name: "/exit", argHint: "", description: "exit the TUI" },
++    { name: "/quit", argHint: "", description: "exit the TUI" },
++  ],
++thinkingCurrentDefault: (level) =>
++  `[thinking] level: ${level} (this Session's default) — change with /thinking <low|medium|high|xhigh|max>`,
++thinkingCurrentOverride: (level, sessionDefault) =>
++  `[thinking] level: ${level} (override for this chat's turns; this Session's default is ${sessionDefault}) — change with /thinking <low|medium|high|xhigh|max>`,
++  },
++};
++
++export const tuiZh: TuiText = {
++  tui: {
++  desc: "打开全屏终端界面（可滚动对话区、多行输入框、/lang 即时切换界面语言）",
++  requiresTty: () =>
++    "penguin tui 需要交互式终端（TTY）。管道输入/输出等非交互场景请使用 `penguin chat` 或 `penguin run`。",
++  banner: (version, agentId, model, workspace) => [
++    `✻ 欢迎使用 PenguinHarness tui v${version}`,
++    `  Agent：${agentId} · 模型：${model}`,
++    `  Workspace：${workspace}`,
++    `  /help 查看命令 · /lang en switch to English · /exit 退出`,
++  ],
++  placeholder: () => "输入消息……（/help 查看命令）",
++  spinnerRunning: (elapsed) => `正在工作…… ${elapsed}（输入可插话引导 · Ctrl-C 中断）`,
++  spinnerThinking: (elapsed) => `正在思考…… ${elapsed}`,
++  statusScrolled: (lines) => `已向上滚动 ${lines} 行——PgDn 回到最新`,
++  keyHints: () => "Enter 发送 · Shift+Enter 换行 · ↑↓/滚轮 滚动 · Ctrl-P/N 历史 · /help 帮助",
++  langSwitched: (lang) => `[语言] 界面语言已切换为 ${lang}`,
++  langPersisted: (rcPath) => `[语言] 已写入 ${rcPath}——新开终端将沿用此语言`,
++  langPersistFailed: () => "[语言] 无法写入 shell 启动文件——仅本次会话生效",
++  langPersistWhereEnv: () => "用户环境变量 PENGUIN_LANG（setx）",
++  modelUsage: () =>
++    "/model [<序号|模型id>]——列出已配置模型；按序号或 id 切换（切换会开启新会话，原会话仍可恢复）",
++  modelListHeader: (current) => `已配置的模型（当前会话：${current}）：`,
++  modelCurrent: () => "(当前)",
++  modelDefault: () => "(默认)",
++  pickerHint: () => "输入过滤 · ↑/↓ 选择 · Enter 确认 · Esc 取消",
++  modelSwitched: (ref) => `[模型] 已切换为 ${ref}——新会话（原会话仍可恢复）`,
++  modelSavedDefault: () => "[模型] 已保存为项目默认——新会话将默认使用",
++  modelDefaultSaveFailed: (message) => `[模型] 无法保存默认设置：${message}`,
++  modelSame: (ref) => `[模型] ${ref} 已是当前会话的模型`,
++  modelNotFound: (input) => `[模型] 没有匹配 "${input}" 的已配置模型——/model 查看列表`,
++  modelAmbiguous: (input) => `[模型] "${input}" 匹配到多个模型——请改用列表序号选择`,
++  agentUsage: () =>
++    "/agent [<id>]——列出项目的 Agent / 把对话移交给某个 Agent（开启新会话；原会话仍可恢复）",
++  agentListHeader: (current) => `Agent 列表（当前：${current}）：`,
++  agentSame: (id) => `[Agent] ${id} 已是当前 Agent`,
++  agentNotFound: (input) => `[Agent] 项目中没有 "${input}"——/agent 查看列表`,
++  agentHanded: (id) =>
++    `[Agent] 对话已移交给 ${id}——新会话（原会话仍可恢复）；你的下一条消息会带着来源信息在新会话中发出`,
++  skillsUsage: () =>
++    "/skills [<名称>… | off]——列出已安装技能 / 切换选择；选中的技能会附加到之后的每条消息，直到取消",
++  skillsListHeader: () => "已安装技能（选中的会附加到你的消息）：",
++  skillsNone: () => "[技能] 当前 Agent 没有已安装技能",
++  skillsSelected: (name) => `[技能] 已选择 ${name}——将附加到你的消息`,
++  skillsDeselected: (name) => `[技能] 已取消 ${name}`,
++  skillsCleared: () => "[技能] 已清空选择",
++  skillNotFound: (name) => `[技能] 没有已安装的 "${name}"——/skills 查看列表`,
++  helpLines: () => [
++    "命令：",
++    "  /goal[:<预算>] <目标>   以目标模式运行至完成（可选 token 预算）",
++    "  /compact                立即压缩上下文",
++    "  /clear                  开启全新会话（原会话保留、可恢复）",
++    "  /thinking [<等级>]      查看或设置思考等级（low|medium|high|xhigh|max）",
++    "  /model [<序号|id>]      列出已配置模型 / 切换模型（开启新会话）",
++    "  /agent [<id>]          列出 Agent / 移交对话（开启新会话）",
++    "  /skills [<名称>…|off]  查看 / 选择附加到消息的技能",
++    "  /verbose                切换完整工具输出",
++    "  /lang [<en|zh>]           切换/设置界面语言（本次会话）",
++    "  /help                   本帮助",
++    "  /exit、/quit            退出",
++    "按键：",
++    "  Enter                   发送 · Shift+Enter / Ctrl+J 换行",
++    "  /                       打开命令菜单（↑/↓ 选择 · Tab 补全 · Esc 关闭）",
++    "  裸 /model /agent /skills /thinking 打开选择器——同样按键，Enter 确认",
++    "  ↑ / ↓                   滚动对话区（鼠标滚轮即这两个键）；多行输入时移动光标",
++    "  Ctrl-P / Ctrl-N         浏览历史输入",
++    "  PageUp / PageDown       整页滚动对话区",
++    "  鼠标滚轮                等同 ↑/↓（终端 alternate scroll 翻译）",
++    "  鼠标选择                原生——拖选、复制、粘贴均按终端默认方式工作",
++    "  Ctrl-A / Ctrl-E         跳到行首 / 行尾",
++    "  Ctrl-W / Ctrl-U / Ctrl-K 删除前一个词 / 删至行首 / 删至行尾",
++    "  粘贴（Ctrl+V / Shift+Ins）  原样插入剪贴板文本",
++    "  Ctrl-C                  清空输入 · 中断运行 · 拒绝审批 · 退出",
++  ],
++  slashCommands: () => [
++    { name: "/goal", argHint: "[:<预算>] <目标>", description: "以目标模式运行至完成" },
++    { name: "/compact", argHint: "", description: "立即压缩上下文" },
++    { name: "/clear", argHint: "", description: "开启全新会话（原会话可恢复）" },
++    { name: "/thinking", argHint: "[<等级>]", description: "查看或设置思考等级" },
++    { name: "/model", argHint: "[<序号|id>]", description: "列出或切换模型" },
++    {
++      name: "/agent",
++      argHint: "[<id>]",
++      description: "列出 Agent / 移交对话",
++    },
++    { name: "/skills", argHint: "[<名称>…|off]", description: "查看 / 选择附加到消息的技能" },
++    { name: "/verbose", argHint: "", description: "切换完整工具输出" },
++    { name: "/lang", argHint: "[<en|zh>]", description: "切换/设置界面语言" },
++    { name: "/help", argHint: "", description: "命令与按键参考" },
++    { name: "/exit", argHint: "", description: "退出 TUI" },
++    { name: "/quit", argHint: "", description: "退出 TUI" },
++  ],
++thinkingCurrentDefault: (level) =>
++  `[思考] 当前等级：${level}（本 Session 的缺省值）——用 /thinking <low|medium|high|xhigh|max> 修改`,
++thinkingCurrentOverride: (level, sessionDefault) =>
++  `[思考] 当前等级：${level}（本次对话后续轮次的覆盖值；本 Session 缺省为 ${sessionDefault}）——用 /thinking <low|medium|high|xhigh|max> 修改`,
++  },
++};
++
++/** The tui group for a language. */
++export function tuiMessages(lang: Language): TuiText["tui"] {
++  return (lang === "zh" ? tuiZh : tuiEn).tui;
++}
++
++/** A Messages object carrying the tui group (runTui's `t` and its rebuilds use this). */
++export function withTuiGroup(base: Messages, lang: Language): Messages & TuiText {
++  return { ...base, tui: tuiMessages(lang) };
++}
 diff --git a/packages/cli/src/tui/model-picker.ts b/packages/cli/src/tui/model-picker.ts
 new file mode 100644
-index 0000000..6675ae5
+index 000000000..6675ae5fb
 --- /dev/null
 +++ b/packages/cli/src/tui/model-picker.ts
 @@ -0,0 +1,58 @@
@@ -2272,7 +2300,7 @@ index 0000000..6675ae5
 +}
 diff --git a/packages/cli/src/tui/screen.ts b/packages/cli/src/tui/screen.ts
 new file mode 100644
-index 0000000..4629ffa
+index 000000000..4629ffae1
 --- /dev/null
 +++ b/packages/cli/src/tui/screen.ts
 @@ -0,0 +1,165 @@
@@ -2443,7 +2471,7 @@ index 0000000..4629ffa
 +}
 diff --git a/packages/cli/src/tui/sgr-mouse.ts b/packages/cli/src/tui/sgr-mouse.ts
 new file mode 100644
-index 0000000..e171269
+index 000000000..e171269b3
 --- /dev/null
 +++ b/packages/cli/src/tui/sgr-mouse.ts
 @@ -0,0 +1,120 @@
@@ -2569,7 +2597,7 @@ index 0000000..e171269
 +}
 diff --git a/packages/cli/src/tui/slash-menu.ts b/packages/cli/src/tui/slash-menu.ts
 new file mode 100644
-index 0000000..2880602
+index 000000000..2880602ae
 --- /dev/null
 +++ b/packages/cli/src/tui/slash-menu.ts
 @@ -0,0 +1,155 @@
@@ -2730,7 +2758,7 @@ index 0000000..2880602
 +}
 diff --git a/packages/cli/src/tui/transcript.ts b/packages/cli/src/tui/transcript.ts
 new file mode 100644
-index 0000000..cbd0b56
+index 000000000..cbd0b5681
 --- /dev/null
 +++ b/packages/cli/src/tui/transcript.ts
 @@ -0,0 +1,91 @@
@@ -2827,7 +2855,7 @@ index 0000000..cbd0b56
 +}
 diff --git a/packages/cli/src/tui/tui-renderer.ts b/packages/cli/src/tui/tui-renderer.ts
 new file mode 100644
-index 0000000..09cda87
+index 000000000..d6be2d224
 --- /dev/null
 +++ b/packages/cli/src/tui/tui-renderer.ts
 @@ -0,0 +1,82 @@
@@ -2850,10 +2878,10 @@ index 0000000..09cda87
 +import {
 +  isEventMessage,
 +  isModelMessage,
-+  type OmniMessage,
++  type AmspRecord,
 +} from "@prismshadow/penguin-core";
 +import { StreamRenderer, type RenderOptions } from "../render.js";
-+import type { Messages } from "../i18n.js";
++import type { Messages } from "@prismshadow/penguin-server/cli";
 +import type { TranscriptBuffer } from "./transcript.js";
 +
 +export class TuiRenderer extends StreamRenderer {
@@ -2892,7 +2920,7 @@ index 0000000..09cda87
 +   * dropped too: they narrate plumbing, not conversation. Everything user-relevant —
 +   * errors, aborts, approval outcomes, retries, compaction — keeps rendering.
 +   */
-+  override handle(msg: OmniMessage): void {
++  override handle(msg: AmspRecord): void {
 +    if (isModelMessage(msg)) {
 +      const type = (msg.payload as { type?: string }).type;
 +      if (type === "partial_thinking") {
@@ -2915,7 +2943,7 @@ index 0000000..09cda87
 +}
 diff --git a/packages/cli/src/tui/width.ts b/packages/cli/src/tui/width.ts
 new file mode 100644
-index 0000000..099f690
+index 000000000..099f690df
 --- /dev/null
 +++ b/packages/cli/src/tui/width.ts
 @@ -0,0 +1,164 @@
@@ -3083,10 +3111,21 @@ index 0000000..099f690
 +  lines.push(trailingSgr(cur) !== "" ? cur + RESET : cur);
 +  return lines;
 +}
-
+diff --git a/packages/cli/test/builtin-commands.test.ts b/packages/cli/test/builtin-commands.test.ts
+index 6f9b2b94f..ff944d1d1 100644
+--- a/packages/cli/test/builtin-commands.test.ts
++++ b/packages/cli/test/builtin-commands.test.ts
+@@ -38,6 +38,7 @@ const KEYS = [
+   "server.status",
+   "server.stop",
+   "session",
++  "tui",
+   "update",
+   "version",
+ ];
 diff --git a/packages/cli/test/tui.test.ts b/packages/cli/test/tui.test.ts
 new file mode 100644
-index 0000000..9792be2
+index 000000000..4f7438e1d
 --- /dev/null
 +++ b/packages/cli/test/tui.test.ts
 @@ -0,0 +1,629 @@
@@ -3109,7 +3148,7 @@ index 0000000..9792be2
 +import { Screen } from "../src/tui/screen.js";
 +import { TuiRenderer } from "../src/tui/tui-renderer.js";
 +import { ESC_HOLD_TIMEOUT_MS, SgrMouseFilter } from "../src/tui/sgr-mouse.js";
-+import { getMessages } from "../src/i18n.js";
++import { tuiMessages, withTuiGroup } from "../src/tui/messages.js";
 +
 +const DIM = "\x1b[2m";
 +const RESET = "\x1b[0m";
@@ -3320,7 +3359,7 @@ index 0000000..9792be2
 +describe("tui i18n strings (en/zh parity)", () => {
 +  it("both languages provide every TUI string", () => {
 +    for (const lang of ["en", "zh"] as const) {
-+      const t = getMessages(lang);
++      const t = { tui: tuiMessages(lang) };
 +      expect(t.tui.desc.length).toBeGreaterThan(0);
 +      expect(t.tui.requiresTty()).toContain("TTY");
 +      const banner = t.tui.banner("1.0.0", "ag", "m", "/ws");
@@ -3337,8 +3376,8 @@ index 0000000..9792be2
 +    }
 +  });
 +  it("help lines teach the TUI-only commands in both languages", () => {
-+    const en = getMessages("en").tui.helpLines().join("\n");
-+    const zh = getMessages("zh").tui.helpLines().join("\n");
++    const en = tuiMessages("en").helpLines().join("\n");
++    const zh = tuiMessages("zh").helpLines().join("\n");
 +    for (const text of [en, zh]) {
 +      expect(text).toContain("/lang");
 +      expect(text).toContain("PageUp");
@@ -3527,7 +3566,7 @@ index 0000000..9792be2
 +
 +  it("drops partial_thinking from the transcript and reports the thinking phase", () => {
 +    const transcript = new TranscriptBuffer();
-+    const renderer = new TuiRenderer(transcript, getMessages("en"));
++    const renderer = new TuiRenderer(transcript, withTuiGroup({} as never, "en"));
 +    renderer.handle(
 +      asMsg({
 +        type: "partial_thinking",
@@ -3552,7 +3591,7 @@ index 0000000..9792be2
 +
 +  it("renders nothing at all for a thinking-only turn", () => {
 +    const transcript = new TranscriptBuffer();
-+    const renderer = new TuiRenderer(transcript, getMessages("en"));
++    const renderer = new TuiRenderer(transcript, withTuiGroup({} as never, "en"));
 +    renderer.handle(
 +      asMsg({
 +        type: "partial_thinking",
@@ -3719,4 +3758,3 @@ index 0000000..9792be2
 +    expect(escapes).toBe(0);
 +  });
 +});
-

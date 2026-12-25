@@ -15,26 +15,45 @@
  * over only the intervals that recorded something and the geometry spreads
  * them across the card. A bucket that ran but has no priced model still
  * counts: it reads as a cost of 0, not a dash. `breaks` marks where the axis
- * skipped an interval.
+ * skipped an interval. The chart can be inspected without a mouse (ChartFrame's
+ * `inspectable`).
  */
 import { useState } from "react";
 import type { UsageGranularity, UsageSeriesPoint } from "@prismshadow/penguin-server/api";
+import {
+  ChartArea,
+  ChartFrame,
+  ChartLine,
+  ChartPoint,
+  makeGeom,
+  seriesPoints,
+  useChartWidth,
+  type ChartPaint,
+} from "@prismshadow/penguin-ui";
+
 import { formatMoney } from "../../lib/format";
 import type { Currency } from "../../state/theme";
-import { makeGeom, linePath, areaPath } from "./chart-geom";
-import { ChartFrame, DATA_STROKE_W, useChartWidth } from "./chart-svg";
-import { bucketAxisLabel, bucketFullLabel } from "./usage-controls";
+import { bucketAxisLabel, bucketFullLabel } from "../../lib/usage-controls";
 import { Empty } from "./usage-charts";
+
+/**
+ * The cost line's paint: the chart's own ink (the frame's text colour) — one series with no
+ * identity to tell apart, so it takes no palette slot.
+ */
+const COST_PAINT: ChartPaint = { ink: "" };
 
 /** Cell width (CSS pixels) below which per-point dots stop being drawn: 2.5px radius plus breathing room. */
 const MIN_DOT_STEP = 8;
 
 export function TrendChart({
+  label,
   series,
   granularity,
   currency = "USD",
   breaks,
 }: {
+  /** The chart's accessible name. */
+  label: string;
   series: UsageSeriesPoint[];
   granularity: UsageGranularity;
   currency?: Currency;
@@ -56,11 +75,14 @@ export function TrendChart({
   // (61 minute buckets in a half-width card sit ~7px apart). Below that the
   // line stands alone and only the hovered point gets its dot.
   const everyDot = geom.step >= MIN_DOT_STEP;
+  const points = seriesPoints(geom, cost);
 
   return (
     <div ref={ref}>
       {width > 0 && (
         <ChartFrame
+          label={label}
+          inspectable
           geom={geom}
           fmtY={(v) => formatMoney(v, currency)}
           dates={buckets}
@@ -80,36 +102,31 @@ export function TrendChart({
         >
           <g>
             {/* Area fill: the line closes down to the baseline, low opacity reinforces the trend's sense of "volume" */}
-            <path
-              d={areaPath(geom, cost)}
-              className="fill-current"
-              stroke="none"
-              opacity={hover !== null ? 0.06 : 0.1}
+            <ChartArea
+              points={points}
+              baseY={geom.y(0)}
+              paint={COST_PAINT}
+              // Dimmed while a point is singled out.
+              strength={hover !== null ? 0.6 : 1}
             />
-            <path
-              d={linePath(geom, cost)}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={DATA_STROKE_W}
-              opacity={hover !== null ? 0.35 : 1}
-            />
+            <ChartLine points={points} paint={COST_PAINT} opacity={hover !== null ? 0.35 : 1} />
             {everyDot &&
               series.map((p, i) => (
-                <circle
+                <ChartPoint
                   key={p.bucket}
                   cx={geom.x(i)}
                   cy={geom.y(cost[i] ?? 0)}
-                  r={hover === i ? 4 : 2.5}
-                  className="fill-current"
+                  paint={COST_PAINT}
+                  grow={hover === i}
                   opacity={hover !== null && hover !== i ? 0.25 : 1}
                 />
               ))}
             {!everyDot && hover !== null && (
-              <circle
+              <ChartPoint
                 cx={geom.x(hover)}
                 cy={geom.y(cost[hover] ?? 0)}
-                r={4}
-                className="fill-current"
+                paint={COST_PAINT}
+                grow
               />
             )}
           </g>

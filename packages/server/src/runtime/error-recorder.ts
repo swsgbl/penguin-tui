@@ -52,48 +52,23 @@
  * different error codes.
  */
 import { formatLocalDate } from "../internal/dates.js";
-import { HttpError } from "../http/errors.js";
-import type { ErrorsRepo } from "../db/repos/errors.js";
+import { isHttpError } from "../http/errors.js";
+import { Component, Use } from "@prismshadow/penguin-core/kernel";
+import type { Clock } from "../hmr/capabilities.js";
+import {
+  ErrorLog,
+  Errors,
+  MESSAGE_MAX,
+  type ErrorSink,
+  type ErrorSource,
+  type ErrorKind,
+  type ErrorRecordArgs,
+} from "@prismshadow/penguin-library-observability";
 
-/** Capture-site source (maps one-to-one to error_records.source). */
-export type ErrorSource =
-  | "http"
-  | "session"
-  | "llm"
-  | "environment"
-  | "compaction"
-  | "usage"
-  | "title"
-  | "subagent"
-  | "process"
-  | "schedule"
-  | "messaging";
+/** Attribution context (all optional: the login endpoint has no Project, and process-level fallback has no request at all). Lives with the Errors contract (library/observability); re-exported for the recorder's callers. */
+export type { ErrorContext } from "@prismshadow/penguin-library-observability";
 
-/** Error classification: see file header — the criterion is "does a human need to step in". */
-export type ErrorKind = "expected" | "unexpected";
-
-/** Attribution context (all optional: the login endpoint has no Project, and process-level fallback has no request at all). */
-export interface ErrorContext {
-  projectId?: string;
-  agentId?: string;
-  sessionId?: string;
-}
-
-export interface ErrorRecordArgs {
-  source: ErrorSource;
-  /** The caught error (unknown: the value caught may not be an Error; failures from the message stream pass the reason text directly). */
-  err: unknown;
-  ctx?: ErrorContext;
-  /** Semantic code (required for non-HTTP sources, e.g. session_run_failed); defaults to HttpError.code. */
-  code?: string;
-  /** HTTP status code; leave empty for non-HTTP sources. */
-  status?: number;
-  /** Explicit classification (see file header); defaults to inferring from `HttpError` — HTTP sources rely on this, other sources should pass it explicitly. */
-  kind?: ErrorKind;
-}
-
-/** Message truncation length (keep only a readable summary; the full stack is still logged). */
-export const MESSAGE_MAX = 500;
+/** Message truncation length and the one-sided sink type: live with the Errors contract (library/observability, services+http+cli restack S8); re-exported for the recorder's callers. */
 
 /** Short-window dedup window: the same (source, code, Project) is persisted at most once per window (see the file header's tradeoff). */
 export const DEDUP_WINDOW_MS = 2000;
@@ -106,20 +81,20 @@ function messageOf(err: unknown): string {
   return raw.length > MESSAGE_MAX ? raw.slice(0, MESSAGE_MAX) : raw;
 }
 
-export class ErrorRecorder {
+@Component()
+export class ErrorRecorder implements Errors {
   /** Dedup table: `source \0 code \0 projectId` → timestamp of the last **persist** (see file header). */
   private readonly lastSeen = new Map<string, number>();
 
-  constructor(
-    private readonly errors: ErrorsRepo,
-    private readonly now: () => Date = () => new Date(),
-  ) {}
+  @Use() private readonly errors!: ErrorLog;
+  @Use() private readonly clock!: Clock;
 
   /** Record an error (synchronous, fails silently; same-window duplicates are dropped outright, see file header). */
   record(args: ErrorRecordArgs): void {
     try {
-      const http = args.err instanceof HttpError ? args.err : null;
-      const now = this.now();
+      // Any copy of HttpError (a plugin bundles its own), as handleError answers it.
+      const http = isHttpError(args.err) ? args.err : null;
+      const now = this.clock.now();
       const projectId = args.ctx?.projectId ?? null;
       const code = args.code ?? http?.code ?? "internal";
       // Short-window dedup: coarse-grained to "same kind of error for the same Project"; repeats within the window aren't persisted.
@@ -161,5 +136,6 @@ export class ErrorRecorder {
   }
 }
 
-/** Minimal dependency a capture site needs on the recorder (tests inject a fake; structurally matches SessionManager's UsageRecorderLike). */
-export type ErrorSink = Pick<ErrorRecorder, "record">;
+// Both moved to library/observability (above); the recorder's own shape still satisfies
+// the sink structurally, and the recorder's callers keep their import path.
+export { MESSAGE_MAX, type ErrorSink };

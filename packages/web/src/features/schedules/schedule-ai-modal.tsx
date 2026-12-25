@@ -9,12 +9,9 @@
  */
 import { useState } from "react";
 import type { AgentSummary } from "@prismshadow/penguin-server/api";
+import { Button, GlyphIcon, ICONS, Modal } from "@prismshadow/penguin-ui";
 import { S } from "../../lib/strings";
 import { agentDisplayName } from "../../state/project";
-import { Button } from "../../components/ui/button";
-import { GlyphIcon } from "../../components/ui/glyph-icon";
-import { MAGIC_WAND_ICON } from "../../components/ui/icons";
-import { Modal } from "../../components/ui/modal";
 import { AiCreatePanel, composeAiPrompt } from "../ai-create";
 import { scheduleExamples } from "./schedule-suggestions";
 
@@ -61,14 +58,16 @@ function ScheduleAiDialog({
       widthClass="sm:max-w-xl"
       footer={
         <>
-          <Button onClick={onClose}>{S.common.cancel}</Button>
+          <Button size="sm" onClick={onClose}>
+            {S.common.cancel}
+          </Button>
           {/*
             One exit, and its label says where the prompt goes rather than what happens to it.
             Copying lives on the prompt fold's own CopyButton (AiCreatePanel), which flips its
             glyph in place; a second copy control here would answer with a toast instead.
           */}
-          <Button variant="primary" disabled={!filled} onClick={go}>
-            <GlyphIcon d={MAGIC_WAND_ICON} />
+          <Button size="sm" variant="primary" disabled={!filled} onClick={go}>
+            <GlyphIcon d={ICONS.wand} />
             {S.schedule.editInSession}
           </Button>
         </>

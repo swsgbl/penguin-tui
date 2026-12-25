@@ -4,7 +4,7 @@
  * the display statuses, what the search matches, and the whole-file toggle body.
  */
 import { describe, expect, it } from "vitest";
-import type { ScheduleItem } from "@prismshadow/penguin-server/api";
+import type { ProjectScheduleItem, ScheduleItem } from "@prismshadow/penguin-server/api";
 import {
   SCHEDULE_FILTERS,
   pendingScheduleSessions,
@@ -27,6 +27,13 @@ function item(overrides: Partial<ScheduleItem> & { name: string }): ScheduleItem
   };
 }
 
+/** A task as the Project-wide listing returns it: stamped with the agent whose directory holds it. */
+function projectItem(
+  overrides: Partial<ProjectScheduleItem> & { name: string; agentId: string },
+): ProjectScheduleItem {
+  return { ...item(overrides), agentId: overrides.agentId };
+}
+
 describe("sessionSchedules", () => {
   it("keeps only the tasks bound to the given Session — new-Session tasks belong to the agent", () => {
     const items = [
@@ -35,6 +42,17 @@ describe("sessionSchedules", () => {
       item({ name: "fresh" }),
     ];
     expect(sessionSchedules(items, "s1").map((i) => i.name)).toEqual(["here"]);
+  });
+
+  it("keeps the caller's item type, so the panel still knows which agent owns each task", () => {
+    const items = [
+      projectItem({ name: "here", agentId: "writer", sessionId: "s1" }),
+      projectItem({ name: "elsewhere", agentId: "reviewer", sessionId: "s2" }),
+    ];
+    // The annotation is the assertion: the panel writes a task file back to its `agentId`, so a
+    // narrowing that handed back plain ScheduleItems would not compile here.
+    const mine: ProjectScheduleItem[] = sessionSchedules(items, "s1");
+    expect(mine.map((i) => i.agentId)).toEqual(["writer"]);
   });
 });
 
@@ -61,18 +79,26 @@ describe("pendingScheduleSessions", () => {
     expect([...pendingScheduleSessions(items)]).toEqual(["s1"]);
     expect(pendingScheduleSessions([]).size).toBe(0);
   });
+
+  it("marks the Sessions of every Agent, since the list it feeds draws every Agent's rows", () => {
+    const items = [
+      projectItem({ name: "brief", agentId: "writer", sessionId: "s1", nextFireAt: due }),
+      projectItem({ name: "review", agentId: "reviewer", sessionId: "s2", nextFireAt: due }),
+    ];
+    expect([...pendingScheduleSessions(items)]).toEqual(["s1", "s2"]);
+  });
 });
 
 describe("filterBucket / scheduleGlyph", () => {
-  it("buckets every display status under exactly one chip, invalid under none", () => {
+  it("puts an armed task under 'active' and a switched-off one under 'paused'; a settled task or an invalid file fits no chip", () => {
     expect(filterBucket("active")).toBe("active");
     expect(filterBucket("disabled")).toBe("paused");
-    expect(filterBucket("done")).toBe("completed");
-    expect(filterBucket("expired")).toBe("completed");
-    expect(filterBucket("missed")).toBe("completed");
-    expect(filterBucket("invalid")).toBeNull();
+    // The scheduler archives settled tasks; one still listed shows under "all" only.
+    for (const status of ["done", "expired", "missed", "invalid"] as const) {
+      expect(filterBucket(status), status).toBeNull();
+    }
     // Every non-"all" chip is a bucket some status lands in.
-    const landed = (["active", "disabled", "done"] as const).map((s) => filterBucket(s));
+    const landed = (["active", "disabled"] as const).map((s) => filterBucket(s));
     for (const chip of SCHEDULE_FILTERS.filter((f) => f !== "all")) {
       expect(landed).toContain(chip);
     }
@@ -102,15 +128,16 @@ describe("matchesQuery / filterSchedules", () => {
     expect(matchesQuery(items[2]!, "  ")).toBe(true);
   });
 
-  it("combines the chip and the query, and shows an invalid file under 'all' only", () => {
+  it("combines the chip and the query, and shows a settled task or an invalid file under 'all' only", () => {
     expect(filterSchedules(items, "all", "").map((i) => i.name)).toEqual([
       "daily_brief",
       "watch_docs",
       "reminder",
       "broken",
     ]);
+    expect(filterSchedules(items, "active", "").map((i) => i.name)).toEqual(["daily_brief"]);
     expect(filterSchedules(items, "paused", "").map((i) => i.name)).toEqual(["watch_docs"]);
-    expect(filterSchedules(items, "completed", "kim").map((i) => i.name)).toEqual(["reminder"]);
+    expect(filterSchedules(items, "all", "kim").map((i) => i.name)).toEqual(["reminder"]);
     expect(filterSchedules(items, "active", "docs")).toEqual([]);
   });
 });

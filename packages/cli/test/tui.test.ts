@@ -17,7 +17,7 @@ import { pickModel, type PickerModelEntry } from "../src/tui/model-picker.js";
 import { Screen } from "../src/tui/screen.js";
 import { TuiRenderer } from "../src/tui/tui-renderer.js";
 import { ESC_HOLD_TIMEOUT_MS, SgrMouseFilter } from "../src/tui/sgr-mouse.js";
-import { getMessages } from "../src/i18n.js";
+import { tuiMessages, withTuiGroup } from "../src/tui/messages.js";
 
 const DIM = "\x1b[2m";
 const RESET = "\x1b[0m";
@@ -228,7 +228,7 @@ describe("tui keymap", () => {
 describe("tui i18n strings (en/zh parity)", () => {
   it("both languages provide every TUI string", () => {
     for (const lang of ["en", "zh"] as const) {
-      const t = getMessages(lang);
+      const t = { tui: tuiMessages(lang) };
       expect(t.tui.desc.length).toBeGreaterThan(0);
       expect(t.tui.requiresTty()).toContain("TTY");
       const banner = t.tui.banner("1.0.0", "ag", "m", "/ws");
@@ -245,8 +245,8 @@ describe("tui i18n strings (en/zh parity)", () => {
     }
   });
   it("help lines teach the TUI-only commands in both languages", () => {
-    const en = getMessages("en").tui.helpLines().join("\n");
-    const zh = getMessages("zh").tui.helpLines().join("\n");
+    const en = tuiMessages("en").helpLines().join("\n");
+    const zh = tuiMessages("zh").helpLines().join("\n");
     for (const text of [en, zh]) {
       expect(text).toContain("/lang");
       expect(text).toContain("PageUp");
@@ -435,7 +435,7 @@ describe("tui TuiRenderer (thinking hidden)", () => {
 
   it("drops partial_thinking from the transcript and reports the thinking phase", () => {
     const transcript = new TranscriptBuffer();
-    const renderer = new TuiRenderer(transcript, getMessages("en"));
+    const renderer = new TuiRenderer(transcript, withTuiGroup({} as never, "en"));
     renderer.handle(
       asMsg({
         type: "partial_thinking",
@@ -460,7 +460,7 @@ describe("tui TuiRenderer (thinking hidden)", () => {
 
   it("renders nothing at all for a thinking-only turn", () => {
     const transcript = new TranscriptBuffer();
-    const renderer = new TuiRenderer(transcript, getMessages("en"));
+    const renderer = new TuiRenderer(transcript, withTuiGroup({} as never, "en"));
     renderer.handle(
       asMsg({
         type: "partial_thinking",

@@ -22,47 +22,51 @@ import {
   buildHandoffMessage,
   buildModelSwitchMessage,
   buildSkillsMessage,
-} from "@prismshadow/penguin-core/markers";
+} from "@prismshadow/amsp/markers";
 import type {
   ApprovalDecision,
-  DefaultChatThinkingLevel,
-  OmniMessage,
+  ThinkingLevelName,
+  AmspRecord,
   ToolCallPayload,
 } from "@prismshadow/penguin-core";
 import type {
   SessionInfo,
   SkillMetadataItem,
 } from "@prismshadow/penguin-server/api";
+import {
+  ApiError,
+  applyLanguageToRc,
+  getMessages,
+  listAgentSessions,
+  listAgents,
+  parseApprovalAnswer,
+  resolveAgentId,
+  resolveApprovalMode,
+  resolveConnection,
+  resolveLanguage,
+  resolveProjectId,
+  resolveSessionRef,
+  ServerClient,
+  type Language,
+  type Messages,
+} from "@prismshadow/penguin-server/cli";
 import { dim, renderHistory } from "../render.js";
 import { parseGoalCommand } from "../goal-command.js";
 import {
   parseThinkingCommand,
   resolveThinkingLevel,
 } from "../thinking-command.js";
-import { parseApprovalAnswer, resolveApprovalMode } from "../approval.js";
-import { applyLanguageToRc } from "../lang-config.js";
 import { PasteFilter } from "../input.js";
 import { decideSigint, type ChatState } from "../commands/chat.js";
-import {
-  ApiError,
-  resolveAgentId,
-  resolveConnection,
-  resolveProjectId,
-  resolveSessionRef,
-  ServerClient,
-} from "../client.js";
 import {
   callerSessionContext,
   createServerSession,
   getSessionInfo,
   getSessionMessages,
-  listAgentSessions,
-  listAgents,
   resolveWorkspace,
 } from "../server-session.js";
 import { SessionStream, watchTask } from "../server-task.js";
-import { getMessages, resolveLanguage } from "../i18n.js";
-import type { Language, Messages } from "../i18n.js";
+import { withTuiGroup } from "./messages.js";
 import { TranscriptBuffer } from "./transcript.js";
 import { InputEditor, wrapEditorView } from "./editor.js";
 import { mapKey } from "./keymap.js";
@@ -96,8 +100,13 @@ export interface TuiOptions {
 /** Run the full-screen TUI; resolves when the user exits. */
 export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const out = process.stdout;
+  // The Messages object arrives without the TUI group (it comes from the server package);
+  // merge ours in for the whole run — the same pattern a shipped plugin's CLI module
+  // uses to bring its own groups. Every rebuild (switchLanguage) re-merges.
+  const lang0 = resolveLanguage();
+  const tui0 = withTuiGroup(t0, lang0);
   if (!process.stdin.isTTY || !out.isTTY) {
-    process.stderr.write(`${t0.error(t0.tui.requiresTty())}\n`);
+    process.stderr.write(`${tui0.error(tui0.tui.requiresTty())}\n`);
     process.exitCode = 1;
     return;
   }
@@ -105,8 +114,8 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const mode = resolveApprovalMode(opts.approve, t0);
   const flagThinking = resolveThinkingLevel(opts.thinking, t0);
   let verbose = opts.verbose === true;
-  let t = t0;
-  let currentLang: Language = resolveLanguage();
+  let t = tui0;
+  let currentLang: Language = lang0;
 
   const client = new ServerClient(
     await resolveConnection({ server: opts.server }, t0),
@@ -116,7 +125,7 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const agentId = resolveAgentId(opts.agentId);
 
   let session: SessionInfo;
-  let resumedMessages: OmniMessage[] | null = null;
+  let resumedMessages: AmspRecord[] | null = null;
   if (opts.resume !== undefined) {
     if (opts.workspace || opts.modelId || opts.provider) {
       process.stderr.write(`${t0.error(t0.resumeNoOverride())}\n`);
@@ -169,7 +178,7 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
     }
   }
 
-  let thinkingOverride: DefaultChatThinkingLevel | undefined =
+  let thinkingOverride: ThinkingLevelName | undefined =
     opts.resume !== undefined ? flagThinking : undefined;
   const sessionThinkingDefault = (): string =>
     session.thinkingLevel ?? t.chatThinkingConfigured();
@@ -765,7 +774,7 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   };
 
   const interactivePrompt = (
-    _tc: OmniMessage<ToolCallPayload>,
+    _tc: AmspRecord<ToolCallPayload>,
   ): Promise<ApprovalDecision> =>
     new Promise((resolve) => {
       state = "approving";
@@ -780,7 +789,7 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
   const switchLanguage = (lang: Language): void => {
     process.env.PENGUIN_LANG = lang;
     currentLang = lang;
-    t = getMessages(lang);
+    t = withTuiGroup(getMessages(lang), lang);
     commands = t.tui.slashCommands();
     renderer = new TuiRenderer(transcript, t, { collapseToolOutput: !verbose });
     transcript.printLine(dim(t.tui.langSwitched(lang)));
@@ -1088,7 +1097,7 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
       description: level === current ? t.tui.modelCurrent() : "",
     }));
     openPicker(items, (level) => {
-      thinkingOverride = level as DefaultChatThinkingLevel;
+      thinkingOverride = level as ThinkingLevelName;
       transcript.printLine(t.thinkingSet(level));
     });
   };
@@ -1207,8 +1216,8 @@ export async function runTui(opts: TuiOptions, t0: Messages): Promise<void> {
             const sessionDefault = sessionThinkingDefault();
             transcript.printLine(
               thinkingOverride
-                ? t.thinkingCurrentOverride(thinkingOverride, sessionDefault)
-                : t.thinkingCurrentDefault(sessionDefault),
+                ? t.tui.thinkingCurrentOverride(thinkingOverride, sessionDefault)
+                : t.tui.thinkingCurrentDefault(sessionDefault),
             );
           } else {
             thinkingOverride = parsed.level;

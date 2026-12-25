@@ -6,44 +6,41 @@
  * streaming, nested tool cards, chips for deeper spawns, and pending approvals all keep
  * working inside the panel.
  *
- * Which Task: the most recent SUBAGENT-BEARING one by default — a plain user message never
- * wipes the graph; a new Task takes over the moment it spawns its own child (see
- * extractTopology). A chip click pins `taskScope` to that chip's Task instead (the chat
- * page's subagentTaskScope), so a chip on an older turn shows that turn's HISTORICAL graph
- * via extractTopologyForChild — falling back to the default scope when the anchor is no
- * longer referenced (e.g. a resync swapped the model).
- *
- * Selection: an explicit chip click (focusRequest) or a node click wins; with no explicit
- * choice the first child of the displayed Task is auto-focused (so opening the panel while a
- * subagent is spawning immediately shows it). Selecting the root shows a note instead of
- * duplicating the main transcript. A focused child outside the displayed Task keeps its
- * conversation visible (found by walking the origin chain); the graph simply has no
- * highlighted node.
+ * The durable parent index supplies turn boundaries and child identities across all history.
+ * A loaded conversation contributes live content, liveness and its nested call graph.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+
 import { useNavigate } from "react-router";
 import type {
   ApprovalMode,
+  SessionSandbox,
   ModelInfo,
   SessionInfo,
   SessionPatchRequest,
-  SkillMetadataItem,
   SubagentRuntimeInfo,
   TaskInputPart,
 } from "@prismshadow/penguin-server/api";
+import {
+  AgentAvatar,
+  CopyButton,
+  EmptyState,
+  GlyphIcon,
+  ICONS,
+  ICON_SIZE,
+  Pager,
+  StatusIcon,
+} from "@prismshadow/penguin-ui";
 import { ApiError } from "../../api/client";
-import { abortSubagent, getAgentSkills, messageSubagent, patchSession } from "../../api/endpoints";
-import { toastError } from "../../components/ui/toast";
-import { apiErrorText } from "../../lib/api-error";
+import { abortSubagent, messageSubagent, patchSession } from "../../api/endpoints";
 import { S } from "../../lib/strings";
-import type { NestedSessionMeta, StreamModel } from "../../lib/omni/stream-model";
-import { ChatInput } from "./chat-input";
-import { AgentAvatar } from "../../components/ui/agent-avatar";
-import { EmptyState } from "../../components/ui/empty-state";
-import { GlyphIcon } from "../../components/ui/glyph-icon";
-import { StatusIcon } from "../../components/ui/status-icon";
-import { ICON_SIZE } from "../../lib/icon-scale";
+import type { NestedSessionMeta, StreamModel } from "../../lib/amsp/stream-model";
+import { ChatInput, type ComposerControl } from "./chat-input";
+
+import type { PermissionPick } from "../../lib/permission-level";
 import { noteSessionSeen } from "../../lib/session-seen";
+import { machineForSession, rememberSessionMachine } from "../../lib/session-machines";
+import { useAgentAvatarSrc } from "../../lib/agent-avatar";
 import { useProject } from "../../state/project";
 import { useSessions } from "../../state/sessions";
 import {
@@ -52,11 +49,15 @@ import {
   modelAtOrigin,
   resolveAgentLabel,
   shortSessionId,
+  type TopologyNode,
 } from "./agent-topology";
-import type { TopologyNode } from "./agent-topology";
+
+import { useChildSessions, useChildTranscript } from "./use-child-sessions";
 import { AgentTopologyView } from "./agent-topology-view";
-import { MessageStream } from "./message-stream";
-import type { StreamRenderContext } from "./message-stream";
+import { MessageStream, type StreamRenderContext } from "./message-stream";
+import { useAgentSkills } from "./use-agent-skills";
+import type { ComposerReference } from "../../lib/workspace-tree";
+import { toastApiError } from "../../lib/toast-api-error";
 
 interface Selection {
   sessionId: string;
@@ -73,9 +74,11 @@ export function SubagentsView({
   focusRequest,
   taskScope,
   subagents,
+  connection = 0,
   models,
   approvalMode,
-  onChangeApprovalMode,
+  approvalModes,
+  onChangePermission,
   modeSaving,
   parentThinkingLevel,
 }: {
@@ -91,23 +94,36 @@ export function SubagentsView({
   taskScope: { anchorSessionId: string } | null;
   /** Live subagent children from the server's task_state (structural liveness): overrides the topology's text heuristics; empty for dead runtimes. */
   subagents: SubagentRuntimeInfo[];
+  connection?: number;
   /** Project model list (the child composer's locked-model badge and context-window lookup). */
   models: ModelInfo[];
   /** The PARENT session's approval mode — child approvals are judged by it (the same value the main composer edits). */
   approvalMode: ApprovalMode;
-  onChangeApprovalMode: (mode: ApprovalMode) => void;
+  /** The approval modes the picker may offer for the PARENT session (the main composer's list). */
+  approvalModes: readonly ApprovalMode[];
+  /** Edits the PARENT session's approval mode and sandbox policy — a child runs under its root's. */
+  onChangePermission: (pick: PermissionPick) => void | Promise<unknown>;
   modeSaving: boolean;
   /** The parent session's effective thinking level ("" = unknown): the child composer's display fallback — a child inherits it at spawn unless the spawning call pinned its own. */
   parentThinkingLevel: string;
 }) {
   const { agents, setCurrentAgentId } = useProject();
+  const avatarSrc = useAgentAvatarSrc();
   const { sessions } = useSessions();
   const navigate = useNavigate();
   const [selected, setSelected] = useState<Selection | null>(null);
+  // The selected child's composer, for the stream above it: "Add to conversation" in the
+  // child's selection menu stages the excerpt there, in the conversation it was selected in.
+  const childComposerRef = useRef<ComposerControl | null>(null);
+  const addChildExcerpt = useCallback((reference: ComposerReference) => {
+    childComposerRef.current?.addReference(reference);
+  }, []);
 
+  const [anchor, setAnchor] = useState<string | null>(taskScope?.anchorSessionId ?? null);
   // A chip click focuses that child (fresh-object identity: re-clicking the same chip re-fires).
   useEffect(() => {
     if (focusRequest) {
+      setAnchor(focusRequest.origin[0] ?? focusRequest.sessionId);
       setSelected({ sessionId: focusRequest.sessionId, origin: focusRequest.origin });
     }
   }, [focusRequest]);
@@ -119,28 +135,101 @@ export function SubagentsView({
     [subagents],
   );
 
-  const nodes = useMemo(
-    () =>
-      // A pinned scope (chip click) shows THAT Task's graph — historical or latest alike; when
-      // its anchor is no longer referenced in the stream, fall back to the latest Task.
-      (taskScope
-        ? extractTopologyForChild(
-            model,
-            session.sessionId,
-            taskRunning,
-            taskScope.anchorSessionId,
-            liveStates,
-          )
-        : null) ?? extractTopology(model, session.sessionId, taskRunning, liveStates),
-    // version is the model's change signal (items mutate in place).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [model, version, session.sessionId, taskRunning, taskScope, liveStates],
+  const latest = useMemo(
+    () => extractTopology(model, session.sessionId, taskRunning, liveStates),
+    [model, version, session.sessionId, taskRunning, liveStates],
   );
+  const change = JSON.stringify([
+    ...latest.filter((node) => node.depth === 1).map((node) => node.sessionId),
+    ...subagents.map((s) => `${s.sessionId}:${s.running}`),
+    taskRunning,
+  ]);
+  const machine = machineForSession(session.sessionId);
+  const history = useChildSessions(session.sessionId, machine, change, connection, anchor);
+  const index = anchor
+    ? history.turns.findIndex((turn) => turn.some((child) => child.sessionId === anchor))
+    : 0;
+  const turn = history.turns[index];
+  const liveAnchor = latest.find(
+    (node) => node.depth === 1 && liveStates.has(node.sessionId),
+  )?.sessionId;
+  const pendingLive =
+    !!liveAnchor &&
+    !history.turns.some((group) => group.some((child) => child.sessionId === liveAnchor));
+  const nodes = useMemo(() => {
+    const lookup = anchor ?? (pendingLive ? liveAnchor : turn?.[0]?.sessionId);
+    const graph = lookup
+      ? extractTopologyForChild(model, session.sessionId, taskRunning, lookup, liveStates)
+      : null;
+    if (!turn || (!anchor && pendingLive)) {
+      // A fork retains the source conversation's transcript, including its delegation chips.
+      // Only this parent runtime or its durable index may identify a child in the panel.
+      const candidate = graph ?? latest;
+      return candidate.filter((node) => node.depth === 0 || liveStates.has(node.origin[0]!));
+    }
+    const root = graph?.[0] ?? { ...latest[0]!, running: index === 0 && taskRunning };
+    const result = [root];
+    const ids = new Set(turn.map((child) => child.sessionId));
+    // A stored historical turn can be wholly outside the parent's current transcript window.
+    const detailed =
+      graph ??
+      turn
+        .map((child) =>
+          model.subagents.has(child.sessionId)
+            ? extractTopologyForChild(
+                model,
+                session.sessionId,
+                taskRunning,
+                child.sessionId,
+                liveStates,
+              )
+            : null,
+        )
+        .find(Boolean);
+    for (const node of detailed?.slice(1) ?? []) {
+      if (ids.has(node.origin[0]!) || (!anchor && index === 0 && liveStates.has(node.origin[0]!))) {
+        result.push(node);
+      }
+    }
+    const visible = new Set(result.map((node) => node.sessionId));
+    for (const child of turn) {
+      if (!visible.has(child.sessionId))
+        result.push({
+          sessionId: child.sessionId,
+          agentId: child.agentId,
+          description: child.title,
+          origin: [child.sessionId],
+          parentId: session.sessionId,
+          spawnThinkingLevel: null,
+          depth: 1,
+          running: liveStates.get(child.sessionId) ?? false,
+          startedMs: Date.parse(child.spawnedAt),
+        });
+    }
+    return result;
+  }, [
+    model,
+    latest,
+    liveAnchor,
+    anchor,
+    pendingLive,
+    turn,
+    index,
+    session.sessionId,
+    taskRunning,
+    liveStates,
+  ]);
+  const chooseTurn = (i: number) => {
+    const target = history.turns[i]?.[0];
+    if (!target) return;
+    setSelected(null);
+    setAnchor(i === 0 ? null : target.sessionId);
+  };
 
   // No explicit selection yet: auto-focus the displayed Task's first child (null when none spawned).
   const firstChild = nodes.find((n) => n.depth > 0) ?? null;
   const active: Selection | null =
-    selected ??
+    (selected && nodes.some((node) => node.sessionId === selected.sessionId) ? selected : null) ??
     (firstChild ? { sessionId: firstChild.sessionId, origin: firstChild.origin } : null);
 
   const labelFor = (node: TopologyNode): string => {
@@ -150,12 +239,29 @@ export function SubagentsView({
       return agent ? (agent.name?.length ? agent.name : agent.agentId) : session.agentId;
     }
     // Last-resort label is the short session id, not a generic word: two unknown children must stay distinguishable in the graph.
-    return resolveAgentLabel(node, agents, sessions) ?? shortSessionId(node.sessionId);
+    return (
+      resolveAgentLabel(node, agents, sessions) ??
+      node.description ??
+      shortSessionId(node.sessionId)
+    );
+  };
+  /** A node's Agent's own picture, the Agent found as the label finds it (the root is this Session's). */
+  const avatarFor = (node: TopologyNode): string | undefined => {
+    const agentId =
+      node.depth === 0
+        ? session.agentId
+        : (node.agentId ?? sessions.find((s) => s.sessionId === node.sessionId)?.agentId);
+    return agentId === undefined ? undefined : avatarSrc(agentId, machine);
   };
 
   const isRoot = active !== null && active.origin.length === 0;
   const activeNode = active ? (nodes.find((n) => n.sessionId === active.sessionId) ?? null) : null;
-  const activeModel = active && !isRoot ? modelAtOrigin(model, active.origin) : null;
+  const embedded = active && !isRoot ? modelAtOrigin(model, active.origin) : null;
+  const childRead = useChildTranscript(
+    active && !isRoot && !embedded ? active.sessionId : null,
+    machine,
+  );
+  const activeModel = embedded ?? childRead?.model ?? null;
   const activeLabel = activeNode
     ? labelFor(activeNode)
     : active
@@ -183,36 +289,53 @@ export function SubagentsView({
     if (!active) return;
     const row = sessions.find((s) => s.sessionId === active.sessionId);
     if (row) noteSessionSeen(row.projectId, row.sessionId, row.lastActiveAt);
-    const agentId = row?.agentId ?? activeModel?.meta?.agentId ?? null;
+    rememberSessionMachine(active.sessionId, machine);
+    const agentId = row?.agentId ?? activeModel?.meta?.agentId ?? activeNode?.agentId ?? null;
     if (agentId !== null) setCurrentAgentId(agentId);
     navigate(`/chat/${active.sessionId}`);
   };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Call graph of the displayed Task — latest by default, a chip's Task when pinned (capped height; scrolls both ways for deep/wide trees). */}
+      {/* Call graph of the displayed Task — latest by default, a chip's Task when pinned. */}
       <div className="shrink-0 border-b border-gray-200 px-3 pb-2 pt-1.5 dark:border-gray-800">
-        <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
-          {S.subagentPanel.topologyLabel}
-        </p>
-        {nodes.length > 1 ? (
-          <div className="max-h-48 overflow-y-auto">
-            <AgentTopologyView
-              nodes={nodes}
-              selectedId={active?.sessionId ?? null}
-              labelFor={labelFor}
-              onSelect={(node) => setSelected({ sessionId: node.sessionId, origin: node.origin })}
-            />
-          </div>
-        ) : (
-          <p className="py-1 text-xs text-gray-400 dark:text-gray-500">{S.subagentPanel.empty}</p>
-        )}
+        <AgentTopologyView
+          nodes={nodes}
+          selectedId={active?.sessionId ?? null}
+          labelFor={labelFor}
+          avatarFor={avatarFor}
+          onSelect={(node) => setSelected({ sessionId: node.sessionId, origin: node.origin })}
+          pager={
+            history.turns.length > 1 && index >= 0 ? (
+              <Pager
+                className="shrink-0"
+                page={history.turns.length - 1 - index}
+                pageCount={history.turns.length}
+                previousLabel={S.subagentPanel.previousTurn}
+                nextLabel={S.subagentPanel.nextTurn}
+                lastPageLabel={S.subagentPanel.latestTurn}
+                readout={S.subagentPanel.page(history.turns.length - index)}
+                onChange={(next) => chooseTurn(history.turns.length - 1 - next)}
+              />
+            ) : null
+          }
+          notice={
+            history.error ? (
+              <div role="status" className="mb-1.5 text-xs text-fg-muted">
+                {history.error}{" "}
+                <button type="button" onClick={history.retry}>
+                  {S.common.retry}
+                </button>
+              </div>
+            ) : null
+          }
+        />
       </div>
 
       {/* Selected conversation (or the root note / empty state). */}
       {active === null ? (
         <div className="min-h-0 flex-1">
-          <EmptyState title={S.subagentPanel.empty} />
+          <EmptyState title={history.busy ? S.common.loading : S.subagentPanel.empty} />
         </div>
       ) : isRoot ? (
         <div className="flex min-h-0 flex-1 items-center justify-center p-4">
@@ -220,75 +343,78 @@ export function SubagentsView({
             {S.subagentPanel.mainSessionNote}
           </p>
         </div>
-      ) : activeModel === null ? (
-        // The chain broke (e.g. a resync swapped in a fresh model and this child hasn't re-streamed yet).
-        <div className="min-h-0 flex-1">
-          <EmptyState title={S.subagentPanel.empty} />
-        </div>
       ) : (
         <>
           {/* Slim identity strip for the conversation below. The spawning call's description
               belongs to its node in the graph above, not here — one line, one place. */}
           <div className="flex shrink-0 items-center gap-2 border-b border-gray-100 px-3 py-1.5 dark:border-gray-800/60">
             <AgentAvatar
-              id={activeModel.meta?.agentId ?? active.sessionId}
-              name={activeLabel}
+              id={activeModel?.meta?.agentId ?? activeNode?.agentId ?? active.sessionId}
               size={16}
+              src={avatarSrc(activeModel?.meta?.agentId ?? activeNode?.agentId ?? "", machine)}
             />
             <span className="min-w-0 truncate text-xs font-semibold text-gray-700 dark:text-gray-300">
               {activeLabel}
             </span>
             <span
-              title={active.sessionId}
-              className="shrink-0 font-mono text-[10px] text-gray-400 dark:text-gray-500"
+              data-tooltip={active.sessionId}
+              data-tooltip-extra
+              className="shrink-0 font-mono text-xs text-fg-subtle"
             >
               {shortSessionId(active.sessionId)}
             </span>
+            <CopyButton text={active.sessionId} label={S.chat.copySessionId} size="sm" />
             {activeRunning && (
-              <StatusIcon state="running" size={10} label={S.chat.subagentRunning} />
+              <StatusIcon state="running" size="xs" label={S.chat.subagentRunning} />
             )}
             <span className="min-w-0 flex-1" />
             {/* Jump out of the panel: the child conversation as a full Session. */}
             <button
               type="button"
-              title={S.subagentPanel.openAsSession}
+              data-tooltip={S.subagentPanel.openAsSession}
               aria-label={S.subagentPanel.openAsSession}
               data-testid="subagent-open-session"
               onClick={openAsSession}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-gray-400 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-500 dark:hover:bg-gray-800 dark:hover:text-gray-200"
             >
-              <GlyphIcon
-                d="M14 4h6v6M20 4l-8 8M10 6H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"
-                size={ICON_SIZE.rowLead}
-              />
+              <GlyphIcon d={ICONS.boxArrowOut} size={ICON_SIZE.rowLead} />
             </button>
           </div>
           <div className="min-h-0 flex-1">
             {/* Keyed by child: switching nodes resets scroll-follow instead of carrying the old position over. */}
-            {childCtx && (
+            {activeModel && childCtx ? (
               <MessageStream
                 key={active.sessionId}
                 items={activeModel.items}
-                version={version}
+                version={embedded ? (embedded.lastActivityLocalMs ?? embedded.items.length) : 0}
                 ctx={childCtx}
+                onAddExcerpt={addChildExcerpt}
+                findRegion="subagent"
               />
+            ) : (
+              <EmptyState title={childRead?.error ?? S.common.loading} />
             )}
           </div>
           {/* Keyed by child too: switching nodes must not carry a half-typed message over. */}
-          <SubagentComposer
-            key={`composer-${active.sessionId}`}
-            sessionId={session.sessionId}
-            childSessionId={active.sessionId}
-            running={activeRunning}
-            meta={activeModel.meta}
-            contextNow={activeModel.stats.contextNow}
-            deliveredInputs={countDeliveredInputs(activeModel)}
-            models={models}
-            approvalMode={approvalMode}
-            onChangeApprovalMode={onChangeApprovalMode}
-            modeSaving={modeSaving}
-            fallbackThinkingLevel={activeNode?.spawnThinkingLevel ?? parentThinkingLevel}
-          />
+          {activeModel && (
+            <SubagentComposer
+              key={`composer-${active.sessionId}`}
+              controlRef={childComposerRef}
+              sessionId={session.sessionId}
+              childSessionId={active.sessionId}
+              running={activeRunning}
+              meta={activeModel.meta}
+              contextNow={activeModel.stats.contextNow}
+              deliveredInputs={countDeliveredInputs(activeModel)}
+              models={models}
+              approvalMode={approvalMode}
+              approvalModes={approvalModes}
+              sandbox={session.sandbox}
+              onChangePermission={onChangePermission}
+              modeSaving={modeSaving}
+              fallbackThinkingLevel={activeNode?.spawnThinkingLevel ?? parentThinkingLevel}
+            />
+          )}
         </>
       )}
     </div>
@@ -318,6 +444,7 @@ function countDeliveredInputs(model: StreamModel): number {
  * only the child's current run. All of it lands on the same core channel input_subagent uses.
  */
 function SubagentComposer({
+  controlRef,
   sessionId,
   childSessionId,
   running,
@@ -326,10 +453,14 @@ function SubagentComposer({
   deliveredInputs,
   models,
   approvalMode,
-  onChangeApprovalMode,
+  approvalModes,
+  sandbox,
+  onChangePermission,
   modeSaving,
   fallbackThinkingLevel,
 }: {
+  /** Handed to the ChatInput: the child stream's selection menu stages excerpts through it. */
+  controlRef: RefObject<ComposerControl | null>;
   sessionId: string;
   childSessionId: string;
   running: boolean;
@@ -338,7 +469,11 @@ function SubagentComposer({
   deliveredInputs: number;
   models: ModelInfo[];
   approvalMode: ApprovalMode;
-  onChangeApprovalMode: (mode: ApprovalMode) => void;
+  approvalModes: readonly ApprovalMode[];
+  /** The PARENT session's sandbox policy. */
+  sandbox: SessionSandbox;
+  /** Edits the PARENT session's approval mode and sandbox policy — a child runs under its root's. */
+  onChangePermission: (pick: PermissionPick) => void | Promise<unknown>;
   modeSaving: boolean;
   /** Display fallback for the thinking picker while the user hasn't picked: the spawn call's explicit level, else the parent session's effective level (what the child inherited). */
   fallbackThinkingLevel: string;
@@ -346,22 +481,9 @@ function SubagentComposer({
   const { currentProject } = useProject();
   const projectId = currentProject?.projectId ?? null;
   // Skills of the CHILD's agent (it may differ from the parent's): candidates for the
-  // toolbar dropdown and the slash menu; a failed fetch reads as no skills.
-  const [skills, setSkills] = useState<SkillMetadataItem[]>([]);
-  useEffect(() => {
-    let stale = false;
-    setSkills([]);
-    const agentId = meta?.agentId;
-    if (!projectId || !agentId) return;
-    getAgentSkills(projectId, agentId)
-      .then((res) => {
-        if (!stale) setSkills(res.skills);
-      })
-      .catch(() => undefined);
-    return () => {
-      stale = true;
-    };
-  }, [projectId, meta?.agentId]);
+  // toolbar dropdown and the slash menu. A child shares its parent's Workspace, so its Agent
+  // is the one on the parent Session's machine.
+  const { skills } = useAgentSkills(projectId, meta?.agentId ?? null, machineForSession(sessionId));
 
   // The level pinned on the child Session from this panel ("" = untouched, the child runs at
   // its own level): mirrors the main composer's per-session pick, scoped to this child —
@@ -369,9 +491,13 @@ function SubagentComposer({
   const [turnLevel, setTurnLevel] = useState("");
   const pinChildLevel = (level: string): void => {
     setTurnLevel(level);
-    void patchSession(childSessionId, {
-      thinkingLevel: level as SessionPatchRequest["thinkingLevel"],
-    }).catch((err: unknown) => toastError(apiErrorText(err)));
+    void patchSession(
+      childSessionId,
+      {
+        thinkingLevel: level as SessionPatchRequest["thinkingLevel"],
+      },
+      machineForSession(sessionId),
+    ).catch((err: unknown) => toastApiError(err));
   };
 
   const modelRef = meta ? { provider: meta.provider, modelId: meta.modelId } : null;
@@ -382,67 +508,78 @@ function SubagentComposer({
 
   const send = (text: string) => messageSubagent(sessionId, childSessionId, text);
   const sendFailure = (err: unknown): void => {
-    toastError(
-      err instanceof ApiError && err.code === "subagent_gone"
-        ? S.subagentPanel.subagentGone
-        : err instanceof Error
-          ? err.message
-          : String(err),
-    );
+    toastApiError(err, {
+      text:
+        err instanceof ApiError && err.code === "subagent_gone"
+          ? S.subagentPanel.subagentGone
+          : err instanceof Error
+            ? err.message
+            : String(err),
+    });
   };
 
   return (
     <div className="shrink-0 border-t border-gray-100 px-2 pb-2 pt-2 dark:border-gray-800/60">
-      <ChatInput
-        variant="subagent"
-        status={running ? "running" : "idle"}
-        onSend={async (input: TaskInputPart[]) => {
-          const text = input
-            .filter((p): p is { type: "text"; text: string } => p.type === "text")
-            .map((p) => p.text)
-            .join("\n\n")
-            .trim();
-          if (!text) return false;
-          try {
-            await send(text);
-            return true;
-          } catch (err) {
-            sendFailure(err);
-            return false;
-          }
-        }}
-        onSteer={async (text: string) => {
-          try {
-            await send(text);
-            // steered/started/resumed alike: the message reached the child (the race where
-            // the round settled mid-send simply started the next one). The queued hint
-            // retires when the child's stream shows the delivered input.
-            return "queued";
-          } catch (err) {
-            sendFailure(err);
-            return "failed";
-          }
-        }}
-        steeringDeliveredCount={deliveredInputs}
-        onStop={async () => {
-          await abortSubagent(sessionId, childSessionId).catch(() => undefined);
-        }}
-        modelRef={modelRef}
-        models={models}
-        // Display: the user's pick for this child, else what the child actually runs at
-        // (spawn-pinned level, else the parent's effective level it inherited). A pick is
-        // PATCHed onto the child Session and applies from its next LLM request.
-        turnThinkingLevel={turnLevel || fallbackThinkingLevel}
-        onChangeTurnThinkingLevel={pinChildLevel}
-        {...(contextWindow !== undefined ? { contextWindow } : {})}
-        contextNow={contextNow}
-        vision={false}
-        approvalMode={approvalMode}
-        onChangeApprovalMode={onChangeApprovalMode}
-        modeSaving={modeSaving}
-        agents={[]}
-        skills={skills}
-      />
+      {/* The transcript's reading column (MessageStream caps its messages at max-w-3xl), as the
+          main conversation's composer does: a dock at full screen is as wide as the chat column
+          or wider, and the composer must line up with the messages above it rather than span
+          the surface. A docked panel is narrower than the cap, so there it changes nothing. */}
+      <div className="mx-auto max-w-3xl">
+        <ChatInput
+          variant="subagent"
+          controlRef={controlRef}
+          status={running ? "running" : "idle"}
+          onSend={async (input: TaskInputPart[]) => {
+            const text = input
+              .filter((p): p is { type: "text"; text: string } => p.type === "text")
+              .map((p) => p.text)
+              .join("\n\n")
+              .trim();
+            if (!text) return false;
+            try {
+              await send(text);
+              return true;
+            } catch (err) {
+              sendFailure(err);
+              return false;
+            }
+          }}
+          onSteer={async (text: string) => {
+            try {
+              await send(text);
+              // steered/started/resumed alike: the message reached the child (the race where
+              // the round settled mid-send simply started the next one). The queued hint
+              // retires when the child's stream shows the delivered input.
+              return "queued";
+            } catch (err) {
+              sendFailure(err);
+              return "failed";
+            }
+          }}
+          steeringDeliveredCount={deliveredInputs}
+          onStop={async () => {
+            await abortSubagent(sessionId, childSessionId).catch(() => undefined);
+          }}
+          modelRef={modelRef}
+          models={models}
+          // Display: the user's pick for this child, else what the child actually runs at
+          // (spawn-pinned level, else the parent's effective level it inherited). A pick is
+          // PATCHed onto the child Session and applies from its next LLM request.
+          turnThinkingLevel={turnLevel || fallbackThinkingLevel}
+          onChangeTurnThinkingLevel={pinChildLevel}
+          {...(contextWindow !== undefined ? { contextWindow } : {})}
+          contextNow={contextNow}
+          vision={false}
+          approvalMode={approvalMode}
+          approvalModes={approvalModes}
+          sandbox={sandbox}
+          machineId={machineForSession(sessionId)}
+          onChangePermission={onChangePermission}
+          modeSaving={modeSaving}
+          agents={[]}
+          skills={skills}
+        />
+      </div>
     </div>
   );
 }

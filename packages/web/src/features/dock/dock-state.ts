@@ -4,19 +4,23 @@
  * The dock is TWO surfaces — one on the right edge, one at the bottom of the chat page —
  * and every side element is a TAB in one of them: the subagents panel, the Workspace
  * files panel, the Memory panel, the Trace panel, the messaging panel, the scheduled-tasks
- * panel, and any number of terminals. A dock
+ * panel, the built-in browser and the command-line terminal. A dock
  * shows its tabs in a strip and renders the active one; an OPEN dock with no tabs shows a
  * picker instead (choose what to open here), which is what the toolbar's two pull-open
  * buttons land on. Both docks can be open at once, and any tab can live in either dock
- * (the panel kinds are singletons — one tab per kind within a conversation — while
- * terminals are one tab per shell).
+ * (the panel kinds are singletons — one tab per kind within a conversation). A panel that
+ * holds several things — the browser's pages, the terminal's shells — draws its own strip of
+ * them inside its body; the store knows only the panel's tab, plus which shell the terminal
+ * panel shows.
  *
  * The arrangement is SCOPED to the conversation it was made in, like each browser window
  * managing its own tabs: switching Sessions switches the whole arrangement, and no
- * conversation's tabs depend on another's. The shells behind terminal tabs are per-user
- * and keep running regardless; a scope only decides which of them are on screen here.
- * The draft page and pages with no Session use placeholder scopes; an arrangement made
- * while drafting is handed to the Session the first send creates (adoptDockScope).
+ * conversation's tabs depend on another's. The shells behind the terminal panel belong to the
+ * Session that created them and keep running while off screen; the panel lists that Session's
+ * own (dock-terminal.ts), so nothing here has to keep another Session's out.
+ * The draft page (scoped per Project) and pages with no Session use placeholder scopes; an
+ * arrangement made while drafting is handed to the Session the first send creates
+ * (adoptDockScope).
  * Everything persists (one localStorage entry, least-recently-used scopes aging out), so
  * a reload restores each conversation's docks. Sizes are the exception: how wide/tall the
  * user likes a dock is one preference, not one per conversation.
@@ -27,11 +31,25 @@
  * merged bottom surface (a 320px-minimum right panel does not fit a phone); the stored
  * arrangement splits back apart when the window widens.
  *
+ * The store knows panels by id alone. What an id names — its label, its mark, its body — is
+ * the panel registry's (panel-registry.ts), so a tab whose panel this build has never heard of
+ * (a plugin's, stored before the plugin loads) is kept as it is and rendered as a placeholder
+ * until its definition arrives; only a key that cannot be a panel id at all is dropped.
+ *
+ * One surface at a time can be fullscreen. The right covers the Session, including the bottom
+ * dock, and the bottom covers the center below the toolbar. Fullscreen stays in memory, so
+ * switching away and back restores it; a reload or the breakpoint flipping clears it. It holds
+ * while its surface is open with tabs and no dock it COVERS is brought forward (checked after every
+ * mutation, in commit()): the bottom dock taking the stage under a fullscreen right dock drops
+ * it, so what was asked for is seen rather than opening under the cover.
+ *
  * A store (rather than component state) because the consumers live far apart: the chat
- * toolbar toggles the docks, the global hotkey flips the terminal, AppLayout points the
- * scope at the route's conversation, the chat page renders the docks, and the terminal
- * list prunes dead shells' tabs on refresh.
+ * toolbar toggles the docks, the global hotkey flips the terminal panel, AppLayout points the
+ * scope at the route's conversation, and the chat page renders the docks.
  */
+import type { PanelId } from "./panel-registry";
+import { DOCK_RATIO_MAX } from "./bottom-dock-size";
+import { foldLegacyTerminalTabs } from "./legacy-terminal-tabs";
 
 const LAYOUT_KEY = "penguin.dock.layout";
 /** Scopes kept in storage; past that, the least recently touched conversations age out. */
@@ -39,44 +57,44 @@ const MAX_SCOPES = 40;
 
 export type DockPosition = "right" | "bottom";
 
-/** The singleton panel kinds. Terminals are the one multi-instance tab kind. */
-export type PanelKind = "agents" | "workspace" | "memory" | "trace" | "messaging" | "schedules";
+/**
+ * Panels are singletons — one tab per id within a conversation. Which panels exist, and whether
+ * one is offered here (the built-in browser exists only in the desktop app), is the registry's
+ * business; the store only carries their ids.
+ */
+export type { PanelId };
 
-export const PANEL_KINDS: readonly PanelKind[] = [
-  "agents",
-  "workspace",
-  "memory",
-  "trace",
-  "messaging",
-  "schedules",
-];
+export type DockTab = { kind: "panel"; panel: PanelId };
 
-export type DockTab =
-  { kind: "panel"; panel: PanelKind } | { kind: "terminal"; terminalId: string };
-
-/** Stable identity of a tab ("agents", …, "terminal:<id>") — the stored form. */
 export function tabKey(tab: DockTab): string {
-  return tab.kind === "panel" ? tab.panel : `terminal:${tab.terminalId}`;
-}
-
-function parseTabKey(key: string): DockTab | null {
-  if ((PANEL_KINDS as readonly string[]).includes(key))
-    return { kind: "panel", panel: key as PanelKind };
-  if (key.startsWith("terminal:") && key.length > "terminal:".length)
-    return { kind: "terminal", terminalId: key.slice("terminal:".length) };
-  return null;
+  return tab.panel;
 }
 
 /**
- * The bottom dock's HEIGHT is a ratio of the chat page column. The px minimum (and the
- * ratio ceiling, which also leaves the chat room) are enforced both by the dock's CSS and
- * by the resize drag. The right dock's WIDTH is not here: it is the shared side-panel
- * width (use-panel-width.ts), unchanged from the pre-dock panels.
+ * The shape of a panel id: lowercase words joined by hyphens, with dots or slashes between
+ * segments for a namespaced plugin panel ("acme.kanban", "acme/board"); the built-in ids all fit.
+ * The store accepts any key of this shape without asking the registry, so a stored tab survives
+ * its panel being unknown for a while.
+ */
+const PANEL_ID_PATTERN = /^[a-z][a-z0-9-]*(?:[./][a-z0-9-]+)*$/;
+const PANEL_ID_MAX_LENGTH = 100;
+
+export function isPanelId(key: string): boolean {
+  return key.length <= PANEL_ID_MAX_LENGTH && PANEL_ID_PATTERN.test(key);
+}
+
+function parseTabKey(key: string): DockTab | null {
+  return isPanelId(key) ? { kind: "panel", panel: key } : null;
+}
+
+/**
+ * The bottom dock's HEIGHT is stored as a ratio of the chat page column; the height drawn from
+ * it, clamped so the composer stays whole, is bottom-dock-size.ts's. The right dock's WIDTH is
+ * not here: it is the shared side-panel width (use-panel-width.ts), unchanged from the pre-dock
+ * panels.
  */
 export const DEFAULT_DOCK_HEIGHT_RATIO = 0.4;
 const DOCK_RATIO_MIN = 0.15;
-export const DOCK_RATIO_MAX = 0.85;
-export const DOCK_MIN_HEIGHT_PX = 140;
 
 function clampRatio(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_DOCK_HEIGHT_RATIO;
@@ -101,17 +119,23 @@ interface ScopeLayout {
   bottom: DockAreaState;
   /** The dock touched last: the merged view's active tab follows it, and Ctrl+` targets it. */
   focus: DockPosition;
+  /**
+   * The shell the terminal panel shows, by id; null for its default (the newest). Kept with the
+   * arrangement so a reload shows the same shell; one that has gone falls back to the default.
+   */
+  shell: string | null;
 }
 
 function emptyScope(): ScopeLayout {
-  return { right: emptyArea(), bottom: emptyArea(), focus: "bottom" };
+  return { right: emptyArea(), bottom: emptyArea(), focus: "bottom", shell: null };
 }
 
 /**
  * The scope the dock belongs to before any conversation is open — the login screen, a
  * settings page reached directly by URL. A real Session id never collides with it. The
- * draft page instead scopes to its route id ("new" / a parked draft id), whose
- * arrangement adoptDockScope hands to the Session the first send creates.
+ * draft page instead scopes to its route id ("new" / a parked draft id) qualified by its
+ * Project (`<projectId>:new`), whose arrangement adoptDockScope hands to the Session the first
+ * send creates.
  */
 const NO_SCOPE = "~none";
 
@@ -161,8 +185,8 @@ function sanitizeArea(raw: unknown): DockAreaState {
   return { tabs: unique, active, open: area.open === true };
 }
 
-function sanitizeScope(raw: unknown): ScopeLayout {
-  const scope = (raw ?? {}) as Partial<Record<string, unknown>>;
+function sanitizeScope(key: string, stored: unknown): ScopeLayout {
+  const scope = (foldLegacyTerminalTabs(key, stored) ?? {}) as Partial<Record<string, unknown>>;
   const right = sanitizeArea(scope.right);
   const bottom = sanitizeArea(scope.bottom);
   // A panel key present in both docks keeps the right copy (sanitizeArea dedupes only within a dock).
@@ -170,7 +194,60 @@ function sanitizeScope(raw: unknown): ScopeLayout {
   bottom.tabs = bottom.tabs.filter((tab) => !rightKeys.has(tabKey(tab)));
   if (bottom.active !== null && !bottom.tabs.some((tab) => tabKey(tab) === bottom.active))
     bottom.active = bottom.tabs.length > 0 ? tabKey(bottom.tabs[bottom.tabs.length - 1]!) : null;
-  return { right, bottom, focus: scope.focus === "right" ? "right" : "bottom" };
+  return {
+    right,
+    bottom,
+    focus: scope.focus === "right" ? "right" : "bottom",
+    shell: typeof scope.shell === "string" && scope.shell !== "" ? scope.shell : null,
+  };
+}
+
+// Window-local running apps occupy ordinary dock tabs while attached. Only the
+// original panel IDs belong in a saved conversation arrangement.
+const beforePage = new WeakMap<DockAreaState, { active: string | null; open: boolean }>();
+const beforePageFocus = new WeakMap<ScopeLayout, DockPosition>();
+// A contextual workbench can temporarily present a native panel already in this layout.
+// Its stored tab and the user's chosen edge stay intact while the app occupies the right dock.
+const contextualPanels = new WeakMap<ScopeLayout, Map<string, { id: string; borrowed: boolean }>>();
+export function borrowedDockPanel(key: string): string | undefined {
+  const panel = contextualPanels.get(layout)?.get(key);
+  return panel?.borrowed ? panel.id : undefined;
+}
+
+export function openDockPage(key: string, nativeId: string | null): void {
+  if (nativeId && isPanelId(nativeId)) {
+    const panels = contextualPanels.get(layout) ?? new Map();
+    const borrowed = panelDock(nativeId) !== null;
+    panels.set(key, { id: nativeId, borrowed });
+    contextualPanels.set(layout, panels);
+    if (borrowed) instant += 1;
+  }
+  openPanel(key, "right");
+}
+
+function storedArea(area: DockAreaState) {
+  const tabs = area.tabs.map(tabKey).filter(isPanelId);
+  const transient = area.active !== null && !isPanelId(area.active);
+  const prior = transient ? beforePage.get(area) : undefined;
+  const prefer = prior?.active ?? area.active;
+  return {
+    tabs,
+    active: prefer && tabs.includes(prefer) ? prefer : (tabs.at(-1) ?? null),
+    open: prior?.open ?? area.open,
+  };
+}
+
+function savedScope(s: ScopeLayout) {
+  const right = storedArea(s.right),
+    bottom = storedArea(s.bottom);
+  if (!right.tabs.length && !bottom.tabs.length && !right.open && !bottom.open) return null;
+  const active = s[s.focus].active;
+  return {
+    right,
+    bottom,
+    focus: active && !isPanelId(active) ? (beforePageFocus.get(s) ?? s.focus) : s.focus,
+    ...(s.shell !== null ? { shell: s.shell } : {}),
+  };
 }
 
 interface StoredLayout {
@@ -182,7 +259,7 @@ function loadStored(): { scopes: Record<string, ScopeLayout>; bottomRatio: numbe
   const raw = readJson<Partial<StoredLayout>>(LAYOUT_KEY, {});
   const scopes: Record<string, ScopeLayout> = {};
   if (typeof raw.scopes === "object" && raw.scopes !== null) {
-    for (const [key, value] of Object.entries(raw.scopes)) scopes[key] = sanitizeScope(value);
+    for (const [key, value] of Object.entries(raw.scopes)) scopes[key] = sanitizeScope(key, value);
   }
   return {
     scopes,
@@ -192,45 +269,61 @@ function loadStored(): { scopes: Record<string, ScopeLayout>; bottomRatio: numbe
 
 let { scopes, bottomRatio: ratio } = loadStored();
 let scope = NO_SCOPE;
+/** A qualified window owns its layout separately from the historical bare Session id. */
+const windowScopes = new Map<string, string>();
 // Unpacked into a local rather than read through `scopes[scope]` everywhere: the reads
 // are on every render path, and one live object per scope keeps switching cheap.
 let layout: ScopeLayout = scopes[scope] ?? emptyScope();
+/**
+ * Fullscreen follows the arrangement, including a draft handed to its new Session. Weak keys
+ * let evicted scopes go without a second retention list; the storage format stays unchanged.
+ * A reload or breakpoint flip starts every arrangement in the normal layout.
+ */
+let fullscreenByLayout = new WeakMap<ScopeLayout, DockPosition>();
 
 /** Whether a scope's arrangement is worth a storage entry at all. */
 function scopeIsEmpty(s: ScopeLayout): boolean {
-  return s.right.tabs.length === 0 && s.bottom.tabs.length === 0 && !s.right.open && !s.bottom.open;
+  return (
+    s.shell === null &&
+    s.right.tabs.length === 0 &&
+    s.bottom.tabs.length === 0 &&
+    !s.right.open &&
+    !s.bottom.open
+  );
 }
 
 /** Writes the live layout back into the scope map and persists it. */
-function persist(): void {
+function persist(owner = scope, arrangement = layout): void {
   // An untouched scope is not worth a storage entry: visiting a conversation without ever
   // opening a dock would otherwise leave one behind for every conversation visited.
-  if (scopeIsEmpty(layout)) {
-    const { [scope]: _dropped, ...rest } = scopes;
+  if (scopeIsEmpty(arrangement)) {
+    const { [owner]: _dropped, ...rest } = scopes;
     scopes = rest;
   } else {
     // Re-inserted last so key order is least-recently-touched first, which is what the cap
     // below evicts by.
-    const { [scope]: _previous, ...rest } = scopes;
-    scopes = { ...rest, [scope]: layout };
+    const { [owner]: _previous, ...rest } = scopes;
+    scopes = { ...rest, [owner]: arrangement };
   }
-  const keys = Object.keys(scopes);
-  if (keys.length > MAX_SCOPES) {
-    scopes = Object.fromEntries(keys.slice(keys.length - MAX_SCOPES).map((k) => [k, scopes[k]!]));
+  writeScopes();
+}
+
+/** The size limit applies to saved layouts. A window-only tab cannot evict a saved conversation. */
+function writeScopes(): void {
+  const saved: Record<string, NonNullable<ReturnType<typeof savedScope>>> = {};
+  for (const [key, s] of Object.entries(scopes)) {
+    if (windowScopes.has(key)) continue;
+    const value = savedScope(s);
+    if (value) saved[key] = value;
   }
-  writeJson(LAYOUT_KEY, {
-    scopes: Object.fromEntries(
-      Object.entries(scopes).map(([key, s]) => [
-        key,
-        {
-          right: { ...s.right, tabs: s.right.tabs.map(tabKey) },
-          bottom: { ...s.bottom, tabs: s.bottom.tabs.map(tabKey) },
-          focus: s.focus,
-        },
-      ]),
-    ),
-    bottomRatio: ratio,
-  });
+  const keys = Object.keys(saved);
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SCOPES))) {
+    delete saved[key];
+    const entry = scopes[key]!;
+    if (![...entry.right.tabs, ...entry.bottom.tabs].some((t) => !isPanelId(tabKey(t))))
+      delete scopes[key];
+  }
+  writeJson(LAYOUT_KEY, { scopes: saved, bottomRatio: ratio });
 }
 
 const listeners = new Set<() => void>();
@@ -240,6 +333,17 @@ let instant = 0;
 function notify(): void {
   version += 1;
   for (const listener of [...listeners]) listener();
+}
+
+/**
+ * The tail of every mutation: the layout reaches storage, the fullscreen state is checked
+ * against what the mutation left on screen, and the listeners hear about it. One place, so no
+ * action has to remember the check — a new action that ends in commit() is covered.
+ */
+function commit(): void {
+  persist();
+  reconcileFullscreen();
+  notify();
 }
 
 /** Monotonic change counter — subscribe with this snapshot to re-render on ANY change. */
@@ -267,22 +371,47 @@ export function subscribeDock(listener: () => void): () => void {
 
 /**
  * Points the dock at a conversation (or a placeholder off one). Everything on screen
- * changes with it; the shells behind terminal tabs are untouched, so switching away and
+ * changes with it; the shells behind the terminal panel are untouched, so switching away and
  * back costs nothing. A dock arranged before a conversation was chosen (the `~none`
  * placeholder — /chat resolves to a Session a moment after it loads) is handed to the
  * conversation that is chosen, never clobbering one that has an arrangement of its own.
  */
-export function setDockScope(next: string | null): void {
-  switchScope(next ?? NO_SCOPE, scope === NO_SCOPE);
+export function setDockScope(next: string | null, windowKey?: string): void {
+  if (next && windowKey) windowScopes.set(windowKey, next);
+  switchScope(windowKey ?? next ?? NO_SCOPE, !windowKey && scope === NO_SCOPE);
 }
 
 /**
- * The draft this scope was holding has become a real Session: its arrangement moves to
- * the new id. Called at the points that turn a draft into a Session (its send paths, and
- * a self-heal renaming a session id), not on any navigation away from the draft.
+ * The draft `from` has become a real Session (or a Session's id self-healed into a new one):
+ * its arrangement moves to the new id, never clobbering one the new id already has. Called at
+ * the points that turn a draft into a Session (its send paths, and a self-heal renaming a
+ * session id), not on any navigation away from the draft.
+ *
+ * Those points come after network round trips, and the person may have moved on meanwhile. True
+ * when they are still on `from` — its docks are the ones on screen, and `stillOpen` (the page
+ * that asked is still mounted) says it is the same page, not a new draft of the same Project
+ * reusing the scope: the docks follow to the new id, and the caller takes the route there too.
+ * False otherwise: the person stays where they are, the docks on screen are left alone, and
+ * `from`'s stored arrangement moves to the new id unless the page on screen is using it.
  */
-export function adoptDockScope(sessionId: string): void {
-  switchScope(sessionId, true);
+export function adoptDockScope(from: string, sessionId: string, stillOpen = true): boolean {
+  if (from === scope) {
+    if (!stillOpen) return false;
+    switchScope(sessionId, true);
+    return true;
+  }
+  const staged = scopes[from];
+  if (from === sessionId || staged === undefined || scopes[sessionId] !== undefined) return false;
+  const { [from]: _moved, ...rest } = scopes;
+  scopes = { ...rest, [sessionId]: staged };
+  writeScopes();
+  // Already on the new id, with nothing arranged there yet: what moved is what it shows.
+  if (sessionId === scope) {
+    layout = staged;
+    reconcileFullscreen();
+    notify();
+  }
+  return false;
 }
 
 function switchScope(target: string, mayHandOver: boolean): void {
@@ -298,28 +427,31 @@ function switchScope(target: string, mayHandOver: boolean): void {
     // The move has to reach storage here. persist() above wrote the map under the OLD
     // key; leaving it at that means a reload reads the arrangement back under a key
     // nothing routes to — and, for a draft, hands it to the next draft instead.
-    writeJson(LAYOUT_KEY, {
-      scopes: Object.fromEntries(
-        Object.entries(scopes).map(([key, s]) => [
-          key,
-          {
-            right: { ...s.right, tabs: s.right.tabs.map(tabKey) },
-            bottom: { ...s.bottom, tabs: s.bottom.tabs.map(tabKey) },
-            focus: s.focus,
-          },
-        ]),
-      ),
-      bottomRatio: ratio,
-    });
+    writeScopes();
   }
   scope = target;
   layout = scopes[scope] ?? emptyScope();
+  // The incoming arrangement's fullscreen is checked against what it holds now.
+  reconcileFullscreen();
   notify();
 }
 
 /** The scope on screen (tests and diagnostics; components never need it). */
+export function matchesDockOwner(sessionId: string, pageId?: string): boolean {
+  return scope === (pageId?.startsWith("scoped-chat:") ? pageId : sessionId);
+}
+
 export function currentDockScope(): string {
-  return scope;
+  return windowScopes.get(scope) ?? scope;
+}
+
+/**
+ * Whether a page with docks is on screen. Pages without them (organization pages, login, the
+ * standalone /terminal page) sit on the `~none` placeholder, where a dock command would act on
+ * nothing visible — or worse, spawn shells into an arrangement the next conversation inherits.
+ */
+export function docksOnScreen(): boolean {
+  return scope !== NO_SCOPE;
 }
 
 // ------------------------------------------------------------------------------- narrow
@@ -335,6 +467,9 @@ if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
   narrow = query.matches;
   query.addEventListener("change", (event) => {
     narrow = event.matches;
+    // The surfaces are re-cut at the breakpoint (two docks ↔ one merged view), so the surface
+    // that was fullscreen no longer exists as such; the user re-enters on the new one if wanted.
+    fullscreenByLayout = new WeakMap();
     notify();
   });
 }
@@ -408,21 +543,34 @@ export interface DockView {
  * bottom view listing every open dock's tabs (bottom's first — it is the surface the
  * merged view inherits). An open dock with no tabs renders its picker.
  */
+function projectedView(position: DockPosition): DockView {
+  const { tabs, active } = area(position);
+  const loans = contextualPanels.get(layout);
+  if (!loans?.size) return { position, merged: false, tabs, activeKey: active };
+  const borrowed = new Set(
+    [...loans.values()].filter((panel) => panel.borrowed).map((panel) => panel.id),
+  );
+  const shown = tabs.filter((tab) => !borrowed.has(tabKey(tab)));
+  const activeKey = active && borrowed.has(active) ? (shown.at(-1)?.panel ?? null) : active;
+  return { position, merged: false, tabs: shown, activeKey };
+}
+
 export function dockViews(): DockView[] {
-  if (!narrow) {
-    return (["right", "bottom"] as const).filter(isDockVisible).map((position) => ({
-      position,
-      merged: false,
-      tabs: area(position).tabs,
-      activeKey: area(position).active,
-    }));
-  }
-  if (!isDockVisible("right") && !isDockVisible("bottom")) return [];
-  const tabs = [
-    ...(isDockVisible("bottom") ? layout.bottom.tabs : []),
-    ...(isDockVisible("right") ? layout.right.tabs : []),
+  const views = (["right", "bottom"] as const)
+    .filter(isDockVisible)
+    .map(projectedView)
+    .filter((view) => view.tabs.length || !hasTabs(view.position));
+  if (!narrow || !views.length) return views;
+  const selected =
+    views.find((view) => view.position === layout.focus && view.activeKey) ?? views[0]!;
+  return [
+    {
+      position: "bottom",
+      merged: true,
+      tabs: views.reverse().flatMap((view) => view.tabs),
+      activeKey: selected.activeKey,
+    },
   ];
-  return [{ position: "bottom", merged: true, tabs, activeKey: mergedActiveKey(isDockVisible) }];
 }
 
 /**
@@ -435,12 +583,13 @@ export function dockViews(): DockView[] {
 export function closedDockView(position: DockPosition): DockView | null {
   if (narrow) {
     if (position === "right" || isDockVisible("right") || isDockVisible("bottom")) return null;
-    const tabs = [...layout.bottom.tabs, ...layout.right.tabs];
+    const tabs = [...projectedView("bottom").tabs, ...projectedView("right").tabs];
     if (tabs.length === 0) return null;
     return { position: "bottom", merged: true, tabs, activeKey: mergedActiveKey(hasTabs) };
   }
   if (isDockVisible(position) || !hasTabs(position)) return null;
-  return { position, merged: false, tabs: area(position).tabs, activeKey: area(position).active };
+  const view = projectedView(position);
+  return view.tabs.length ? view : null;
 }
 
 /** Whether a tab is the one actually on screen (narrow-aware — what a toggle closes). */
@@ -470,12 +619,18 @@ export function activateTab(key: string): void {
   const found = findTab(key);
   if (!found) return;
   activate(found.position, key);
-  persist();
-  notify();
+  commit();
 }
 
 function insertTab(tab: DockTab, position: DockPosition): void {
   const key = tabKey(tab);
+  if (!isPanelId(key)) {
+    const area = layout[position];
+    if (!area.active || isPanelId(area.active))
+      beforePage.set(area, { active: area.active, open: area.open });
+    if (!layout[layout.focus].active || isPanelId(layout[layout.focus].active!))
+      beforePageFocus.set(layout, layout.focus);
+  }
   const existing = findTab(key);
   if (existing && existing.position !== position) {
     layout[existing.position].tabs = layout[existing.position].tabs.filter(
@@ -492,11 +647,55 @@ function insertTab(tab: DockTab, position: DockPosition): void {
   activate(position, key);
 }
 
-/**
- * Removes a tab wherever it lives; the dock falls back to its last remaining tab, and
- * removing the LAST tab puts the dock away — from the user's seat the × closed the
- * content, so no empty surface (nor a surprise picker) should linger.
- */
+/** Remove transient app tabs while retaining the conversation's own panel arrangement. */
+function detachPages(matches: (key: string) => boolean, except?: string): void {
+  let changed = false;
+  for (const [owner, entry] of Object.entries({ ...scopes, [scope]: layout })) {
+    if (owner === except) continue;
+    const loans = contextualPanels.get(entry);
+    for (const key of loans?.keys() ?? []) {
+      if (matches(key)) {
+        loans!.delete(key);
+        instant += 1;
+      }
+    }
+    const focused = entry[entry.focus].active;
+    for (const area of [entry.right, entry.bottom]) {
+      const tabs = area.tabs.filter((tab) => !matches(tabKey(tab)));
+      if (tabs.length === area.tabs.length) continue;
+      area.tabs = tabs;
+      if (area.active && matches(area.active)) {
+        const previous = beforePage.get(area);
+        const priorApp = tabs.findLast((tab) => !isPanelId(tabKey(tab)));
+        const priorPanel = tabs.find((tab) => tabKey(tab) === previous?.active);
+        const selected = priorApp ?? priorPanel ?? tabs.at(-1);
+        area.active = selected ? tabKey(selected) : null;
+        if (!priorApp && previous) area.open = previous.open;
+      }
+      if (!tabs.length) area.open = false;
+      changed = true;
+    }
+    if (focused && matches(focused) && !entry[entry.focus].active?.startsWith(":"))
+      entry.focus = beforePageFocus.get(entry) ?? entry.focus;
+  }
+  if (changed) commit();
+}
+export function detachDockPage(key: string, except?: string): void {
+  if (key.startsWith(":")) detachPages((candidate) => candidate === key, except);
+}
+export function clearDockPages(): void {
+  detachPages((key) => key.startsWith(":"));
+  for (const key of windowScopes.keys()) delete scopes[key];
+  if (windowScopes.has(scope)) {
+    scope = NO_SCOPE;
+    layout = scopes[scope] ?? emptyScope();
+    reconcileFullscreen();
+    notify();
+  }
+  windowScopes.clear();
+}
+
+/** Closing the last tab also hides its dock. */
 export function removeTab(key: string): void {
   const found = findTab(key);
   if (!found) return;
@@ -505,8 +704,7 @@ export function removeTab(key: string): void {
   if (state.active === key)
     state.active = state.tabs.length > 0 ? tabKey(state.tabs[state.tabs.length - 1]!) : null;
   if (state.tabs.length === 0) state.open = false;
-  persist();
-  notify();
+  commit();
 }
 
 /** Moves one tab to the other dock (drag / the dock pickers), activating it there. */
@@ -517,8 +715,7 @@ export function moveTab(key: string, to: DockPosition): void {
   const tab = layout[found.position].tabs[found.index]!;
   insertTab(tab, to);
   if (layout[found.position].tabs.length === 0) layout[found.position].open = false;
-  persist();
-  notify();
+  commit();
 }
 
 /** Moves a whole dock's tabs onto the other edge, after any tabs already there. */
@@ -536,8 +733,7 @@ export function moveDock(from: DockPosition, to: DockPosition): void {
   if (shown !== null) activate(to, shown);
   else layout.focus = to;
   target.open = true;
-  persist();
-  notify();
+  commit();
 }
 
 /** Reorders one dock's strip; `keys` is the full new order of that dock's tabs. */
@@ -548,8 +744,7 @@ export function reorderDock(position: DockPosition, keys: readonly string[]): vo
   if (next.length !== state.tabs.length) return; // a stale drag; keep the strip consistent
   if (next.every((tab, index) => tab === state.tabs[index])) return;
   state.tabs = next;
-  persist();
-  notify();
+  commit();
 }
 
 /**
@@ -560,8 +755,7 @@ export function toggleDock(position: DockPosition): void {
   const state = area(position);
   state.open = !state.open;
   if (state.open) layout.focus = position;
-  persist();
-  notify();
+  commit();
 }
 
 /** The merged view's ×: both docks away (wide views pass their own position instead). */
@@ -572,159 +766,143 @@ export function hideView(view: DockView): void {
   } else {
     area(view.position).open = false;
   }
-  persist();
+  commit();
+}
+
+// --------------------------------------------------------------------------- fullscreen
+
+/** The surface grown to its fullscreen cover ("bottom" for the narrow merged view), or null. */
+export function fullscreenDock(): DockPosition | null {
+  return fullscreenByLayout.get(layout) ?? null;
+}
+
+/** Whether the merged view is on screen with something in its strip (rather than its picker). */
+function mergedViewHasTabs(candidate: ScopeLayout): boolean {
+  return (
+    (candidate.bottom.open && candidate.bottom.tabs.length > 0) ||
+    (candidate.right.open && candidate.right.tabs.length > 0)
+  );
+}
+
+/**
+ * Whether a surface can be fullscreen as the layout stands: on screen with tabs (the picker is
+ * never fullscreen). Wide, the surface is one dock; narrow, it is the merged view, which only
+ * exists at the bottom.
+ */
+function fullscreenEligible(position: DockPosition, candidate: ScopeLayout = layout): boolean {
+  if (narrow) return position === "bottom" && mergedViewHasTabs(candidate);
+  return candidate[position].open && candidate[position].tabs.length > 0;
+}
+
+/** Reveal a newly focused dock underneath a cover. The right cover includes the bottom dock. */
+function reconcileFullscreen(candidate: ScopeLayout = layout): void {
+  const fullscreen = fullscreenByLayout.get(candidate) ?? null;
+  if (fullscreen === null) return;
+  const coveredTakesStage = !narrow && fullscreen === "right" && candidate.focus === "bottom";
+  if (!fullscreenEligible(fullscreen, candidate) || coveredTakesStage)
+    fullscreenByLayout.delete(candidate);
+}
+
+/**
+ * Enters (a position) or leaves (null). Entering counts as touching that dock — it becomes the
+ * focused one, so the header button works on a dock that was not touched last — and is a no-op
+ * for a surface that is not on screen with tabs.
+ */
+export function setDockFullscreen(position: DockPosition | null): void {
+  if (position !== null && !fullscreenEligible(position)) return;
+  if (position !== null && !narrow && layout.focus !== position) {
+    layout.focus = position;
+    persist();
+  }
+  if (position === fullscreenDock()) return;
+  if (position === null) fullscreenByLayout.delete(layout);
+  else fullscreenByLayout.set(layout, position);
   notify();
 }
 
 // ------------------------------------------------------------------------------- panels
 
 /** The dock a panel's tab lives in (open or not), or null when the panel is closed. */
-export function panelDock(kind: PanelKind): DockPosition | null {
-  return tabHome(kind);
+export function panelDock(id: PanelId): DockPosition | null {
+  return tabHome(id);
+}
+
+let sessionPanelOpener: ((id: PanelId) => boolean) | null = null;
+export function setSessionPanelOpener(opener: typeof sessionPanelOpener): void {
+  sessionPanelOpener = opener;
 }
 
 /**
- * Puts a panel on screen: adds its tab (to `position`, or where it already lives, or the
- * right dock — the default edge for panels opened from the conversation) and activates
- * it. Idempotent when already shown.
+ * Puts a panel on screen: adds its tab (to `position`, or where it already lives, or `fallback` —
+ * the panel's own default edge, the right dock unless its definition names another) and
+ * activates it. Idempotent when already shown.
  */
-export function openPanel(kind: PanelKind, position?: DockPosition): void {
-  const target = position ?? panelDock(kind) ?? "right";
-  insertTab({ kind: "panel", panel: kind }, target);
-  persist();
-  notify();
+export function openPanel(id: PanelId, position?: DockPosition, fallback?: DockPosition): void {
+  if (isPanelId(id) && sessionPanelOpener?.(id)) return;
+  openNativePanel(id, position, fallback);
 }
 
-export function closePanel(kind: PanelKind): void {
-  removeTab(kind);
+/** A user choosing a panel within a particular dock keeps that physical placement. */
+export function openNativePanel(
+  id: PanelId,
+  position?: DockPosition,
+  fallback?: DockPosition,
+): void {
+  // A live tool can open before its Chat context is ready after a reload. Reuse the
+  // scoped tab even when the foreground opener is not yet available.
+  if (isPanelId(id)) {
+    for (const [key, panel] of contextualPanels.get(layout) ?? []) {
+      const home = tabHome(key);
+      if (panel.id === id && home && (!position || position === home)) {
+        activateTab(key);
+        return;
+      }
+    }
+  }
+  const target = position ?? panelDock(id) ?? fallback ?? "right";
+  insertTab({ kind: "panel", panel: id }, target);
+  commit();
+}
+
+export function closePanel(id: PanelId): void {
+  removeTab(id);
 }
 
 // ---------------------------------------------------------------------------- terminals
 
-function terminalKey(id: string): string {
-  return `terminal:${id}`;
+/** The shell the terminal panel shows in this conversation; null for its default (the newest). */
+export function shownShell(owner = scope): string | null {
+  return owner === scope ? layout.shell : (scopes[owner]?.shell ?? null);
 }
 
-/** The dock a terminal's tab lives in within THIS scope, or null when it has no tab here. */
-export function terminalTabDock(id: string): DockPosition | null {
-  return tabHome(terminalKey(id));
-}
-
-/** This scope's terminal tabs, in strip order (bottom dock first). */
-export function terminalTabIds(): string[] {
-  return [...layout.bottom.tabs, ...layout.right.tabs]
-    .filter((tab): tab is Extract<DockTab, { kind: "terminal" }> => tab.kind === "terminal")
-    .map((tab) => tab.terminalId);
+/** Makes `id` the terminal panel's shown shell here (null: back to the newest). */
+export function setShownShell(id: string | null, owner = scope): void {
+  const arrangement = owner === scope ? layout : (scopes[owner] ?? emptyScope());
+  if (arrangement.shell === id) return;
+  arrangement.shell = id;
+  persist(owner, arrangement);
+  notify();
 }
 
 /**
- * Of `ids`, the ones no conversation holds — created through the API or the CLI, or whose
- * tab was closed. A dock picker's terminal row adopts one of these rather than spawning a
- * second shell beside a perfectly good one.
+ * Ctrl+`'s toggle, for whichever panel it targets: a panel shown here goes away with its dock (the
+ * merged view's both, below the breakpoint); one behind another tab, or in a hidden dock, comes
+ * to the front. False when this conversation has no tab of it — the caller then opens it.
  */
-export function unownedTerminals(ids: readonly string[]): string[] {
-  const owned = new Set<string>();
-  for (const s of [layout, ...Object.values(scopes)]) {
-    for (const tab of [...s.right.tabs, ...s.bottom.tabs]) {
-      if (tab.kind === "terminal") owned.add(tab.terminalId);
+export function togglePanelShown(id: PanelId): boolean {
+  const home = tabHome(id);
+  if (home === null) return false;
+  if (isTabShown(id)) {
+    if (narrow) {
+      layout.right.open = false;
+      layout.bottom.open = false;
+    } else {
+      area(home).open = false;
     }
-  }
-  return ids.filter((id) => !owned.has(id));
-}
-
-/** New terminals land at the bottom dock unless a dock asked for them explicitly. */
-export function addTerminalTab(id: string, position?: DockPosition): void {
-  insertTab({ kind: "terminal", terminalId: id }, position ?? terminalTabDock(id) ?? "bottom");
-  persist();
-  notify();
-}
-
-/**
- * Brings a terminal on screen in this conversation: its tab activates where it lives, or
- * a new tab joins the bottom dock.
- */
-export function showTerminal(id: string): void {
-  addTerminalTab(id);
-}
-
-/**
- * Puts a terminal tab back into a NAMED conversation's dock — the detach round trip: the
- * tab left scope X when its shell moved to a window, and closing that window must return
- * it to X even when another conversation is on screen by then. No-op when any scope
- * already holds the shell (the user re-tabbed it meanwhile).
- */
-export function restoreTerminalTab(scopeId: string, id: string, position: DockPosition): void {
-  if (unownedTerminals([id]).length === 0) return;
-  if (scopeId === scope) {
-    addTerminalTab(id, position);
-    return;
-  }
-  const target = scopes[scopeId] ?? emptyScope();
-  const state = target[position];
-  state.tabs = [...state.tabs, { kind: "terminal", terminalId: id }];
-  state.active = terminalKey(id);
-  state.open = true;
-  const { [scopeId]: _previous, ...rest } = scopes;
-  scopes = { ...rest, [scopeId]: target };
-  persist();
-  notify();
-}
-
-/**
- * Drops tabs of terminals that no longer exist — across every scope, not just the one on
- * screen: a dead shell's id would otherwise sit in an inactive conversation's arrangement
- * until that conversation aged out of storage.
- */
-export function pruneTerminalTabs(liveIds: ReadonlySet<string>): void {
-  let changed = false;
-  const pruneArea = (state: DockAreaState): boolean => {
-    const kept = state.tabs.filter((tab) => tab.kind !== "terminal" || liveIds.has(tab.terminalId));
-    if (kept.length === state.tabs.length) return false;
-    state.tabs = kept;
-    if (state.active !== null && !kept.some((tab) => tabKey(tab) === state.active))
-      state.active = kept.length > 0 ? tabKey(kept[kept.length - 1]!) : null;
-    if (kept.length === 0) state.open = false;
-    return true;
-  };
-  for (const s of Object.values(scopes)) {
-    if (s === layout) continue; // the live scope is pruned below
-    if (pruneArea(s.right)) changed = true;
-    if (pruneArea(s.bottom)) changed = true;
-  }
-  if (pruneArea(layout.right)) changed = true;
-  if (pruneArea(layout.bottom)) changed = true;
-  if (!changed) return;
-  persist();
-  notify();
-}
-
-/**
- * Ctrl+`'s toggle, on the store's synchronous half: hides the docks that hold this
- * conversation's terminal tabs when one is shown; restores/activates the newest terminal
- * tab when there are tabs but none on screen. Returns false when this scope has no
- * terminal tab at all — the caller (dock-terminal.ts) then adopts or creates a shell,
- * which is async.
- */
-export function toggleTerminalDocks(): boolean {
-  const ids = terminalTabIds();
-  if (ids.length === 0) return false;
-  const holders = (["right", "bottom"] as const).filter((position) =>
-    area(position).tabs.some((tab) => tab.kind === "terminal"),
-  );
-  const anyShown = holders.some(
-    (position) =>
-      isDockVisible(position) &&
-      (narrow
-        ? mergedActiveKey(isDockVisible)?.startsWith("terminal:") === true
-        : area(position).active?.startsWith("terminal:") === true),
-  );
-  if (anyShown) {
-    for (const position of holders) area(position).open = false;
-    persist();
-    notify();
+    commit();
     return true;
   }
-  showTerminal(ids[ids.length - 1]!);
+  activateTab(id);
   return true;
 }
 
@@ -739,12 +917,10 @@ export function setBottomRatio(next: number): void {
   const clamped = clampRatio(next);
   if (clamped === ratio) return;
   ratio = clamped;
-  persist();
-  notify();
+  commit();
 }
 
 export function resetBottomRatio(): void {
   ratio = DEFAULT_DOCK_HEIGHT_RATIO;
-  persist();
-  notify();
+  commit();
 }

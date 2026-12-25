@@ -34,13 +34,19 @@
  * fragments and later goal rounds carry anchors too, and crossing one of those must
  * highlight the entry that covers it rather than nothing.
  */
-import { useEffect, useRef, useState } from "react";
-import type { FocusEvent, MouseEvent, RefObject } from "react";
-import { S } from "../../lib/strings";
-import { Dropdown } from "../../components/ui/dropdown";
-import { GlyphIcon } from "../../components/ui/glyph-icon";
-import type { OutlineEntry } from "./outline-model";
 import {
+  useEffect,
+  useRef,
+  useState,
+  type FocusEvent,
+  type MouseEvent,
+  type RefObject,
+} from "react";
+
+import { Dot, Dropdown, GlyphIcon, ICONS } from "@prismshadow/penguin-ui";
+import { S } from "../../lib/strings";
+import {
+  type OutlineEntry,
   globalTurnNumber,
   outlineVisible,
   previewText,
@@ -48,10 +54,6 @@ import {
   railWindowHalf,
   windowOutline,
 } from "./outline-model";
-
-/** Panel-with-list glyph (24×24 line path) for the toolbar menu button. */
-const OUTLINE_ICON =
-  "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm4 0v16M12 9h5m-5 4h5";
 
 /** Distance of the scrollspy "reading line" below the scrollport top: the entry whose anchor last crossed it counts as active. */
 const READING_LINE_PX = 96;
@@ -181,7 +183,7 @@ function RailOverflowMark({ edge }: { edge: "above" | "below" }) {
     <div
       data-outline-overflow={edge}
       aria-hidden
-      className={`flex w-10 flex-col items-start gap-[3px] pl-4 ${edge === "above" ? "pb-1.5" : "pt-1.5"}`}
+      className={`flex w-10 flex-col items-start gap-1 pl-4 ${edge === "above" ? "pb-1.5" : "pt-1.5"}`}
     >
       {[0, 1, 2].map((i) => (
         <span key={i} className="h-[2px] w-[2px] rounded-full bg-gray-300 dark:bg-gray-700" />
@@ -291,12 +293,12 @@ export function ConversationOutline({
 
   return (
     // Hit-transparent overlay (pointer events only on the tick buttons): the wheel keeps
-    // scrolling the stream everywhere in the gutter. z level with the back-to-bottom
-    // overlay (z-10), below dropdowns (z-40).
+    // scrolling the stream everywhere in the gutter. On the `raised` layer with the
+    // back-to-bottom control, below the menus.
     <nav
       ref={navRef}
       aria-label={S.chat.outlineTitle}
-      className="pointer-events-none absolute inset-y-0 left-0 z-10 flex flex-col items-start justify-center"
+      className="pointer-events-none absolute inset-y-0 left-0 z-raised flex flex-col items-start justify-center"
     >
       {/* max-h + clip is a safety net only: the height-adaptive window keeps the stack
           inside the rail by construction, and this guarantees a mismeasure still can't
@@ -331,9 +333,10 @@ export function ConversationOutline({
               className="group/tick pointer-events-auto flex w-10 items-center pl-2.5"
             >
               {/* The visible tick: a short bar, longer and darker at the reading position
-                  (the button is the real hit target — pitch-tall and wider than the bar). */}
+                  (the button is the real hit target — pitch-tall and wider than the bar). Only
+                  the colour eases; the length snaps, since tweening a width is layout motion. */}
               <span
-                className={`h-[2px] rounded-full transition-all duration-150 ${
+                className={`h-[2px] rounded-full transition-colors duration-150 ${
                   active
                     ? "w-5 bg-gray-800 dark:bg-gray-200"
                     : "w-3.5 bg-gray-300 group-hover/tick:bg-gray-500 dark:bg-gray-700 dark:group-hover/tick:bg-gray-400"
@@ -364,11 +367,11 @@ export function ConversationOutline({
             {hovered.question || S.chat.outlineNoText}
           </p>
           {cardAnswer !== "" && (
-            <p
-              className={`mt-1 line-clamp-3 text-sm leading-snug text-gray-500 dark:text-gray-400 ${
-                hovered.answer === "" ? "animate-pulse" : ""
-              }`}
-            >
+            <p className="mt-1 line-clamp-3 text-sm leading-snug text-gray-500 dark:text-gray-400">
+              {/* An empty answer here is the reply still being written: the live dot says so. */}
+              {hovered.answer === "" && (
+                <Dot tone="success" pulse className="mr-1.5 align-middle" />
+              )}
               {cardAnswer}
             </p>
           )}
@@ -414,16 +417,19 @@ export function OutlineMenuButton({
     <Dropdown
       open={open}
       setOpen={setOpenComputing}
-      menuClass="right-0 top-full mt-1 w-72 max-w-[calc(100vw-1.5rem)] origin-top-right"
+      // Portaled: it drops over the docks, and nothing in the Chat window or laid over it may
+      // cover it.
+      portal={{ direction: "down", align: "right" }}
+      menuClass="w-72 max-w-[calc(100vw-1.5rem)]"
       button={
         <button
           type="button"
-          title={S.chat.outlineTitle}
+          data-tooltip={S.chat.outlineTitle}
           aria-label={S.chat.outlineTitle}
           onClick={() => setOpenComputing(!open)}
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-gray-500 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-800 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-200"
         >
-          <GlyphIcon d={OUTLINE_ICON} size={15} />
+          <GlyphIcon d={ICONS.panelLeftText} size={15} />
         </button>
       }
     >
@@ -457,11 +463,10 @@ export function OutlineMenuButton({
                 {entry.question || S.chat.outlineNoText}
               </span>
               {answer !== "" && (
-                <span
-                  className={`mt-0.5 block truncate text-xs text-gray-500 dark:text-gray-400 ${
-                    entry.answer === "" ? "animate-pulse" : ""
-                  }`}
-                >
+                <span className="mt-0.5 block truncate text-xs text-gray-500 dark:text-gray-400">
+                  {entry.answer === "" && (
+                    <Dot tone="success" pulse className="mr-1.5 align-middle" />
+                  )}
                   {answer}
                 </span>
               )}

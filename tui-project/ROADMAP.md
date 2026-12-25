@@ -36,6 +36,15 @@ Requirement IDs are stable (`R#`); each row links its verification. Status legen
 | R22 | Banner at screen top on startup, scrolls naturally (no fixed header) | ✅ | e2e boot |
 | R23 | Rebase onto v0.2.10/11 (hooks/plugins/machines/new catalog) | ✅ | typecheck + 436 unit tests + e2e 8/8 on the deployed CLI |
 
+## Shipped (component-command era, tui-v0.4.0)
+
+| ID | Requirement | Status | Verified by |
+| --- | --- | --- | --- |
+| R24 | Register through the kernel's component table (`@Component` + generated manifest) | ✅ | builtin-commands test (5/5, tui in the declared list) + `penguin --help` |
+| R25 | TUI message group carried on the CLI side (server package is external at runtime) | ✅ | tui.test.ts (52) + e2e boot/lang switch |
+| R26 | Marker builders via `@prismshadow/amsp` (handoff / model-switch / skills) | ✅ | typecheck + e2e round trip |
+| R27 | Rebase onto v0.2.19 (App Center, plugin market, amsp, kernel CLI) | ✅ | typecheck + 706 tests + e2e 8/8 on the deployed CLI |
+
 ## Backlog
 
 | ID | Requirement | Notes |

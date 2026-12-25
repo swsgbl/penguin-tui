@@ -1,12 +1,20 @@
 /**
- * Draft cache parsing/validation and storage access (the auto-cache
- * foundation for draft-view):
- * - parseDraft validates field by field — localStorage may be corrupted by
- *   external code, so bad JSON / non-object / invalid fields are always
- *   discarded instead of crashing the page;
- * - load/save/clear are isolated by "user x Project/Session" (#68: switching
- *   accounts in the same browser must not leak drafts across users); storage
- *   errors (quota/private mode) are swallowed silently.
+ * The composer's draft cache (features/chat/draft-cache.ts), kept in localStorage per user
+ * and Project or Session.
+ *
+ * - A stored draft is validated field by field: bad JSON or a non-object reads as an empty
+ *   draft, wrongly typed, unknown or half fields are dropped and the rest kept (the permission
+ *   picks, the paired model references, the AI-prefill mark only as true, the approval mode's
+ *   four values, the skills list, the switch names); a legacy string model id is always
+ *   dropped, and so is the evaluation mark (`source: "benchmark"`) an earlier release saved
+ *   with an Evaluation Center draft, so the conversation such a draft creates is an ordinary
+ *   one.
+ * - Saved drafts read back equal; Project and Session drafts, and two users' drafts of the
+ *   same Project, never read or overwrite each other (#68); a cleared draft reads as empty.
+ * - Dropping the model pin keeps everything else; dropping the `[default_chat]`-seeded
+ *   selections keeps user content and the model pin, and changes nothing without them.
+ * - A storage that throws (quota, private mode) never escapes: saving and clearing are
+ *   no-ops and loading is empty.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -19,20 +27,17 @@ import {
   saveDraft,
   sessionDraftKey,
 } from "../src/features/chat/draft-cache";
-import type { DraftStorage } from "../src/features/chat/draft-cache";
-
-/** In-memory storage (vitest runs in a Node environment, no localStorage). */
-function memStorage(): DraftStorage & { map: Map<string, string> } {
-  const map = new Map<string, string>();
-  return {
-    map,
-    getItem: (k) => map.get(k) ?? null,
-    setItem: (k, v) => void map.set(k, v),
-    removeItem: (k) => void map.delete(k),
-  };
-}
+import { blockedStorage, memoryStorage } from "./helpers/storage";
 
 describe("parseDraft (field-by-field validation)", () => {
+  it("keeps the permission picks it recognizes and drops the rest", () => {
+    expect(
+      parseDraft(JSON.stringify({ sandbox: { mode: "read-only", network: "sideways" } })).sandbox,
+    ).toEqual({ mode: "read-only" });
+    expect(parseDraft(JSON.stringify({ sandbox: { mode: "bogus" } })).sandbox).toBeUndefined();
+    expect(parseDraft(JSON.stringify({ sandbox: "open" })).sandbox).toBeUndefined();
+  });
+
   it("null / empty string / bad JSON / non-objects all yield an empty draft", () => {
     expect(parseDraft(null)).toEqual({});
     expect(parseDraft("")).toEqual({});
@@ -94,6 +99,19 @@ describe("parseDraft (field-by-field validation)", () => {
     expect(parseDraft(JSON.stringify({ modelRef: { provider: "anthropic" } }))).toEqual({});
   });
 
+  it("an Evaluation Center draft an earlier release saved reads back as an ordinary one, without its evaluation mark", () => {
+    // Use -> Evaluate once seeded the slot with its prompt and `source: "benchmark"`, which the
+    // draft page sent on to file the Session under Evaluations. Read after an upgrade, the draft
+    // keeps the prompt and creates an ordinary Session.
+    const draft = {
+      text: "evaluate",
+      agentId: "evaluator",
+      skills: ["agent-evaluation"],
+      aiPrefill: true,
+    };
+    expect(parseDraft(JSON.stringify({ ...draft, source: "benchmark" }))).toEqual(draft);
+  });
+
   it("the staged /model target validates exactly like modelRef: half references and non-objects are dropped", () => {
     // The staged switch chip is cached alongside the text it belongs to (a chip lost while its
     // text survived would send that text to the current session on the old model), so a
@@ -141,11 +159,19 @@ describe("parseDraft (field-by-field validation)", () => {
     expect(parseDraft(JSON.stringify({ skills: [] }))).toEqual({});
     expect(parseDraft(JSON.stringify({ skills: [7, null] }))).toEqual({});
   });
+
+  it("keeps the names of the switches a draft has on, and nothing that is not a name", () => {
+    expect(parseDraft(JSON.stringify({ promptHooks: ["plan", 3, null] }))).toEqual({
+      promptHooks: ["plan"],
+    });
+    expect(parseDraft(JSON.stringify({ promptHooks: "plan" }))).toEqual({});
+    expect(parseDraft(JSON.stringify({ promptHooks: [] }))).toEqual({});
+  });
 });
 
 describe("load / save / clear (key isolation, errors silenced)", () => {
   it("saved drafts read back equal; Project and Session drafts do not affect each other", () => {
-    const s = memStorage();
+    const s = memoryStorage();
     saveDraft(
       draftKey("user-a1", "project-a"),
       {
@@ -174,7 +200,7 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
   });
 
   it("drafts for the same Project/Session are isolated per user: neither reads nor overwrites the other (#68)", () => {
-    const s = memStorage();
+    const s = memoryStorage();
     saveDraft(draftKey("user-a1", "project-a"), { text: "A's secret draft" }, s);
     saveDraft(sessionDraftKey("user-a1", "session-1"), { text: "A's session draft" }, s);
     // Switch accounts (same browser): B reading the same Project/Session only gets an empty draft.
@@ -187,7 +213,7 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
   });
 
   it("reads back an empty draft after clear", () => {
-    const s = memStorage();
+    const s = memoryStorage();
     saveDraft(draftKey("user-a1", "project-a"), { text: "to be cleared" }, s);
     clearDraft(draftKey("user-a1", "project-a"), s);
     expect(loadDraft(draftKey("user-a1", "project-a"), s)).toEqual({});
@@ -197,7 +223,7 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
   it("clearDraftModelRef drops only the model pin, keeping everything else (default-model change follow-through)", () => {
     // Shared by the models page and the project-settings default-model control: after the
     // Project default changes, the draft must follow it instead of pinning the old pick.
-    const s = memStorage();
+    const s = memoryStorage();
     saveDraft(
       draftKey("user-a1", "project-a"),
       {
@@ -236,13 +262,14 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
     // reseed Agent / Workspace / approval mode from the fresh defaults, while typed text,
     // staged skills, the handoff/switch chips and the switch-becomes-default model
     // carry-over (released only by clearDraftModelRef) all survive.
-    const s = memStorage();
+    const s = memoryStorage();
     saveDraft(
       draftKey("user-a1", "project-a"),
       {
         text: "typed but unsent",
         agentId: "old_default_agent",
         workspace: "/srv/old-default",
+        machineId: "M7kQ2vT9cRb2LmN0",
         approvalMode: "read-only",
         modelRef: { provider: "deepseek", modelId: "deepseek-v4-pro" },
         handoffAgentId: "agent_helper",
@@ -261,8 +288,8 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
     });
   });
 
-  it('clearDraftChatDefaults strips any subset of the three fields (a cached "" workspace counts) and is otherwise a no-op', () => {
-    const s = memStorage();
+  it('clearDraftChatDefaults strips any subset of the seeded fields (a cached "" workspace counts) and is otherwise a no-op', () => {
+    const s = memoryStorage();
     // A single seeded field is enough to rewrite; "" workspace is an explicit "auto temp"
     // pin and must be stripped like any other value (undefined-check, not truthiness).
     saveDraft(draftKey("user-a1", "project-a"), { text: "t", workspace: "" }, s);
@@ -272,6 +299,11 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
     clearDraftChatDefaults("user-a1", "project-a", s);
     clearDraftChatDefaults("user-b2", "project-a", s);
     expect(s.map.has(draftKey("user-b2", "project-a"))).toBe(false);
+    // A machine is the other half of the Workspace: it goes with the path, and on its own (a
+    // draft an earlier version stripped of its path alone) it is stripped too.
+    saveDraft(draftKey("user-a1", "project-a"), { text: "t", machineId: "M7kQ2vT9cRb2LmN0" }, s);
+    clearDraftChatDefaults("user-a1", "project-a", s);
+    expect(loadDraft(draftKey("user-a1", "project-a"), s)).toEqual({ text: "t" });
     // Scoped by user × Project: another user's pins survive.
     saveDraft(draftKey("user-b2", "project-a"), { agentId: "default_agent" }, s);
     clearDraftChatDefaults("user-a1", "project-a", s);
@@ -279,17 +311,7 @@ describe("load / save / clear (key isolation, errors silenced)", () => {
   });
 
   it("storage throwing (quota/private mode): save does not throw, load yields an empty draft", () => {
-    const broken: DraftStorage = {
-      getItem: () => {
-        throw new Error("SecurityError");
-      },
-      setItem: () => {
-        throw new Error("QuotaExceededError");
-      },
-      removeItem: () => {
-        throw new Error("SecurityError");
-      },
-    };
+    const broken = blockedStorage();
     expect(() => saveDraft(draftKey("u", "p"), { text: "x" }, broken)).not.toThrow();
     expect(() => clearDraft(draftKey("u", "p"), broken)).not.toThrow();
     expect(loadDraft(draftKey("u", "p"), broken)).toEqual({});

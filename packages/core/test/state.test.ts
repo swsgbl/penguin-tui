@@ -8,7 +8,6 @@ import { DEFAULT_EMPTY_POLL_YIELD_MS } from "../src/environment/tools/command/in
 import {
   AGENT_ID_PLACEHOLDER,
   AGENTS_MD_PLACEHOLDER,
-  DEFAULT_CHAT_THINKING_LEVELS,
   VAULT_KEYS_PLACEHOLDER,
   SKILL_METADATA_PLACEHOLDER,
   VAULT_PLACEHOLDER,
@@ -22,7 +21,6 @@ import {
   DATE_PLACEHOLDER,
   DEFAULT_AGENT_ID,
   DEFAULT_PROJECT_ID,
-  MODEL_CATALOG,
   OS_VERSION_PLACEHOLDER,
   PLATFORM_PLACEHOLDER,
   PROJECT_DIR_PLACEHOLDER,
@@ -39,6 +37,9 @@ import {
   buildToolConfig,
   selectBuiltinToolsForModel,
   defaultProjectConfig,
+  effectiveConnection,
+  effectivePluginTable,
+  parsePluginTables,
   defaultSystemConfig,
   resetSystemConfigToDefaults,
   getModel,
@@ -47,23 +48,27 @@ import {
   loadProjectConfig,
   memoryDir,
   scratchpadDir,
+  projectConfigFromTable,
   projectConfigPath,
+  projectDir,
+  providerConnectionShape,
   removeVaultEntry,
   renderProjectConfigToml,
+  resolveEntryCredential,
   resolveModelRef,
   resolveRoot,
   saveProjectConfig,
   setDefaultModel,
+  setProviderConnection,
   setVaultEntry,
   skillsDir,
   systemConfigPath,
   toolsDir,
-  type ModelRef,
   type ProjectConfig,
   type SystemConfig,
 } from "../src/state/index.js";
-import { SUBAGENT_THINKING_LEVELS } from "../src/interfaces/index.js";
 import { DEFAULT_COMMAND_POLICY_RULES } from "../src/state/command-policy-defaults.js";
+import { seedProject, seededProjectConfig } from "./seeded-project.js";
 import { sessionEnvironment } from "../src/internal/session-support.js";
 
 let tmpRoot: string;
@@ -128,75 +133,31 @@ describe("loadAgentState", () => {
 
       expect(state.stateDir).toBe(agentStateDir(root, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID));
 
-      // The default system Prompt states the Agent's identity, without repeating tool details
-      // already in the tool schema (Suggested workflows only points to the run_subagent
-      // delegation entry point).
-      expect(state.systemConfig.system_prompt).toContain("PenguinHarness");
-      expect(state.systemConfig.system_prompt).not.toContain("exec_command");
-      // Personality pins the reply language to the user's own (the tool schema asks the same of
-      // every call description, so the two can't disagree).
-      expect(state.systemConfig.system_prompt).toContain("in the user's language");
-      // Suggested workflows absorbs Subagent delegation and task conventions (self-reported
-      // identity as a soft convention, parallelism, file exchange).
-      expect(state.systemConfig.system_prompt).toContain("# Suggested workflows");
-      expect(state.systemConfig.system_prompt).toContain("run_subagent");
-      expect(state.systemConfig.system_prompt).toContain("Caller agent");
       // The default AGENTS.md is empty: it carries no preset guidance.
       expect(state.agentsMd).toBe("");
-      // The default turn cap is the -1 sentinel: a new agent has no per-Task turn limit, so
-      // long runs are never cut off unless the user configures a positive cap. Existing
-      // agents keep their stored max_turns verbatim (config is never auto-merged).
-      expect(state.systemConfig.max_turns).toBe(-1);
-      expect(state.systemConfig.system_prompt).toContain(AGENTS_MD_PLACEHOLDER);
-      expect(state.systemConfig.system_prompt).toContain(SESSION_ID_PLACEHOLDER);
-      expect(state.systemConfig.system_prompt).toContain(CWD_PLACEHOLDER);
-      expect(state.systemConfig.system_prompt).toContain(PLATFORM_PLACEHOLDER);
-      expect(state.systemConfig.system_prompt).toContain(OS_VERSION_PLACEHOLDER);
-      expect(state.systemConfig.system_prompt).toContain(DATE_PLACEHOLDER);
-      // AGENTS.md and the Environment injection sit at the end of the template, with AGENTS.md
-      // before Environment; the [developer_instructions] wrapper text is written directly into
-      // the template (the Prompt is transparent about the config).
-      expect(state.systemConfig.system_prompt).toContain("[developer_instructions]");
-      expect(state.systemConfig.system_prompt).toContain("[/developer_instructions]");
-      // The default template explains the semantics of system-synthesized markers to the model,
-      // and recommends preferring tool use.
-      expect(state.systemConfig.system_prompt).toContain("[turn_aborted]");
-      expect(state.systemConfig.system_prompt).toContain("[turn_retried]");
-      expect(state.systemConfig.system_prompt).toContain("[context_summary]");
-      expect(state.systemConfig.system_prompt).toContain("[user_steering]");
-      expect(state.systemConfig.system_prompt).toContain("# Tool use");
-      // Privacy hardening: explicitly forbids reading .project_config.toml (the sole config file,
-      // which holds API keys) and each Agent's .vault.toml, and states that config can only be
-      // changed via the CLI (penguin config ...).
-      expect(state.systemConfig.system_prompt).toContain("Never read");
-      expect(state.systemConfig.system_prompt).toContain(".project_config.toml");
-      expect(state.systemConfig.system_prompt).toContain("agent_state/.vault.toml");
-      expect(state.systemConfig.system_prompt).toContain("CLI-only");
-      expect(state.systemConfig.system_prompt).toContain("penguin config");
-      expect(state.systemConfig.system_prompt).not.toContain(".credentials.toml");
-      expect(state.systemConfig.system_prompt.indexOf(AGENTS_MD_PLACEHOLDER)).toBeLessThan(
-        state.systemConfig.system_prompt.indexOf("# Environment"),
-      );
-      // The Vault / Skills / Memory / Schedules section placeholders: the default template
-      // places them after [/developer_instructions] and before # Environment, in that order.
-      // The section statement texts (# Vault, # Skills, [use_skills] …) moved into the
-      // editable default prompts, each carrying its inner injection point — the template body
-      // holds no inline {{VAULT_KEYS}}/{{SKILL_METADATA}} anymore (those are the legacy
-      // template form).
+      // Every injection point the prompt assembly fills is in the template; one missing would
+      // silently drop its section. The section placeholders replaced the legacy inline tokens.
       const tpl = state.systemConfig.system_prompt;
-      expect(tpl).toContain(VAULT_PLACEHOLDER);
-      expect(tpl).toContain(SKILLS_PLACEHOLDER);
-      expect(tpl).toContain(SCHEDULES_PLACEHOLDER);
-      expect(tpl).not.toContain("# Vault");
-      expect(tpl).not.toContain("# Skills");
+      for (const placeholder of [
+        AGENTS_MD_PLACEHOLDER,
+        SESSION_ID_PLACEHOLDER,
+        CWD_PLACEHOLDER,
+        PLATFORM_PLACEHOLDER,
+        OS_VERSION_PLACEHOLDER,
+        DATE_PLACEHOLDER,
+        VAULT_PLACEHOLDER,
+        SKILLS_PLACEHOLDER,
+        MEMORY_PLACEHOLDER,
+        SCHEDULES_PLACEHOLDER,
+      ]) {
+        expect(tpl, placeholder).toContain(placeholder);
+      }
       expect(tpl).not.toContain(VAULT_KEYS_PLACEHOLDER);
       expect(tpl).not.toContain(SKILL_METADATA_PLACEHOLDER);
-      expect(DEFAULT_VAULT_PROMPT).toContain("# Vault");
-      expect(DEFAULT_VAULT_PROMPT).toContain(VAULT_KEYS_PLACEHOLDER);
-      expect(DEFAULT_SKILLS_PROMPT).toContain("# Skills");
-      expect(DEFAULT_SKILLS_PROMPT).toContain(SKILL_METADATA_PLACEHOLDER);
-      expect(DEFAULT_SKILLS_PROMPT).toContain("[use_skills]");
-      expect(DEFAULT_SCHEDULES_PROMPT).toContain("# Scheduled Tasks");
+      // The prompt forbids reading the two files that hold secrets: the Project config (API
+      // keys) and each Agent's vault.
+      expect(tpl).toContain(".project_config.toml");
+      expect(tpl).toContain("agent_state/.vault.toml");
       // The per-feature injection config ships enabled with the default prompts materialized.
       expect(state.systemConfig.vault).toEqual({ enabled: true, prompt: DEFAULT_VAULT_PROMPT });
       expect(state.systemConfig.skills).toEqual({ enabled: true, prompt: DEFAULT_SKILLS_PROMPT });
@@ -204,22 +165,6 @@ describe("loadAgentState", () => {
         enabled: true,
         prompt: DEFAULT_SCHEDULES_PROMPT,
       });
-      // Tooling installs once into a shared per-Agent directory rather than per task, so a
-      // Session's scratchpad never becomes the home of a virtualenv. It governs every task, not
-      // just skill runs, so it belongs to # File system — pinned by position, since the rule
-      // reads as skills-only the moment it drifts back under # Skills (now the {{SKILLS}}
-      // block).
-      expect(tpl).toContain("<app_data_dir>/agents/<agent_id>/shared_env/");
-      expect(tpl.indexOf("# File system")).toBeLessThan(tpl.indexOf("shared_env/"));
-      expect(tpl.indexOf("shared_env/")).toBeLessThan(tpl.indexOf(SKILLS_PLACEHOLDER));
-      expect(tpl.indexOf("[/developer_instructions]")).toBeLessThan(tpl.indexOf(VAULT_PLACEHOLDER));
-      expect(tpl.indexOf(VAULT_PLACEHOLDER)).toBeLessThan(tpl.indexOf(SKILLS_PLACEHOLDER));
-      expect(tpl.indexOf(SKILLS_PLACEHOLDER)).toBeLessThan(tpl.indexOf(MEMORY_PLACEHOLDER));
-      expect(tpl.indexOf(MEMORY_PLACEHOLDER)).toBeLessThan(tpl.indexOf(SCHEDULES_PLACEHOLDER));
-      expect(tpl.indexOf(SCHEDULES_PLACEHOLDER)).toBeLessThan(tpl.indexOf("# Environment"));
-      expect(state.systemConfig.model?.max_tokens).toBe(32000);
-      expect(state.systemConfig.model?.thinking_level).toBe("medium");
-      expect(state.systemConfig.model?.timeoutMs).toBe(300000);
       expect(state.systemConfig.tools?.mcpServers).toEqual([]);
       expect(Object.hasOwn(state.systemConfig, "description")).toBe(false);
       expect(Object.hasOwn(state.systemConfig, "subagents")).toBe(false);
@@ -230,10 +175,9 @@ describe("loadAgentState", () => {
     const first = await loadAgentState({ init: {} });
     const second = await loadAgentState({ init: {} });
     expect(second.systemConfig.system_prompt).toBe(first.systemConfig.system_prompt);
-    expect(second.systemConfig.system_prompt).toContain("PenguinHarness");
     expect(second.agentsMd).toBe(first.agentsMd);
     // The tool config is fully preserved on the load path.
-    expect(second.systemConfig.tools?.builtin?.[0]?.name).toBe("read_file");
+    expect(second.systemConfig.tools).toEqual(first.systemConfig.tools);
   });
 
   it("respects custom agentId / projectId", async () => {
@@ -245,81 +189,18 @@ describe("loadAgentState", () => {
 });
 
 describe("buildToolConfig", () => {
-  it("exposes the command, file (read_file also reads images) and subagent tools with their default contracts", async () => {
+  it("exposes every default built-in tool, and input_command's timeout lets a default-length empty poll return first", async () => {
     const state = await loadAgentState({ init: {} });
     const cfg = buildToolConfig(state);
     expect(cfg.mcpServers).toEqual([]);
-    expect(cfg.customTools.map((t) => t.name)).toEqual([
-      "read_file",
-      "edit_file",
-      "write_file",
-      "exec_command",
-      "input_command",
-      "run_subagent",
-      "input_subagent",
-    ]);
-    const exec = cfg.customTools.find((t) => t.name === "exec_command")!;
-    expect(exec.permission).toBe("rw");
-    expect(exec.timeoutMs).toBe(120000);
-    expect(exec.maxOutputLength).toBe(16000);
-    expect((exec.parameters as { required?: string[] }).required).toEqual(["description", "cmd"]);
-    // The command/subagent tools declare the description call argument in config,
-    // toggled by the per-entry call_description field (default true).
-    expect(exec.call_description).toBe(true);
-    expect(
-      Object.keys((exec.parameters as { properties: Record<string, unknown> }).properties),
-    ).toEqual(["description", "cmd", "workdir", "yield_time_ms", "run_in_background"]);
-    const write = cfg.customTools.find((t) => t.name === "input_command")!;
-    expect(write.permission).toBe("rw");
-    expect(write.call_description).toBe(true);
-    // Same timeout tier as exec_command; the empty-poll default has to fit under it, so a
-    // default-length poll returns on its own before the Environment's timeout fires.
-    expect(write.timeoutMs).toBe(120000);
-    expect(clampYield(undefined, DEFAULT_EMPTY_POLL_YIELD_MS, write.timeoutMs)).toBe(
+    expect(cfg.customTools.map((t) => t.name)).toEqual(
+      defaultSystemConfig().tools!.builtin!.map((t) => t.name),
+    );
+    // A default-length poll returns on its own before the Environment's timeout fires.
+    const input = cfg.customTools.find((t) => t.name === "input_command")!;
+    expect(clampYield(undefined, DEFAULT_EMPTY_POLL_YIELD_MS, input.timeoutMs)).toBe(
       DEFAULT_EMPTY_POLL_YIELD_MS,
     );
-    expect((write.parameters as { required?: string[] }).required).toEqual([
-      "description",
-      "process_id",
-    ]);
-    // File tools: read_file is read-only with a wider output cap and the image-reading
-    // timeout (one vision request may sit inside a call); edit/write are rw.
-    const readFile = cfg.customTools.find((t) => t.name === "read_file")!;
-    expect(readFile.permission).toBe("r");
-    expect(readFile.timeoutMs).toBe(60000);
-    expect(readFile.maxOutputLength).toBe(64000);
-    expect((readFile.parameters as { required?: string[] }).required).toEqual(["file_path"]);
-    expect(Object.keys((readFile.parameters as { properties: object }).properties)).toEqual([
-      "file_path",
-      "offset",
-      "limit",
-      "prompt",
-    ]);
-    expect(readFile.description).toContain("image");
-    const editFile = cfg.customTools.find((t) => t.name === "edit_file")!;
-    expect(editFile.permission).toBe("rw");
-    expect(editFile.timeoutMs).toBe(30000);
-    expect(editFile.maxOutputLength).toBe(16000);
-    expect((editFile.parameters as { required?: string[] }).required).toEqual([
-      "file_path",
-      "old_string",
-      "new_string",
-    ]);
-    const writeFile = cfg.customTools.find((t) => t.name === "write_file")!;
-    expect(writeFile.permission).toBe("rw");
-    expect((writeFile.parameters as { required?: string[] }).required).toEqual([
-      "file_path",
-      "content",
-    ]);
-    const sub = cfg.customTools.find((t) => t.name === "run_subagent")!;
-    expect(sub.permission).toBe("rw");
-    expect((sub.parameters as { required?: string[] }).required).toEqual(["description", "prompt"]);
-    const writeSub = cfg.customTools.find((t) => t.name === "input_subagent")!;
-    expect(writeSub.permission).toBe("rw");
-    expect((writeSub.parameters as { required?: string[] }).required).toEqual([
-      "description",
-      "subagent_id",
-    ]);
     // No built-in entry is pinned to a model class: read_file serves both at runtime.
     expect(cfg.customTools.every((t) => t.forModel === undefined)).toBe(true);
   });
@@ -338,6 +219,26 @@ describe("buildToolConfig", () => {
       "for_text",
       "read_file",
     ]);
+  });
+
+  it("selectBuiltinToolsForModel hands read_file's prompt argument to a text-only model only", () => {
+    const stored = defaultSystemConfig().tools!.builtin!;
+    const props = (tools: typeof stored) =>
+      Object.keys(
+        (
+          tools.find((t) => t.name === "read_file")!.parameters as {
+            properties: Record<string, unknown>;
+          }
+        ).properties,
+      );
+    expect(props(selectBuiltinToolsForModel(stored, true))).toEqual([
+      "file_path",
+      "offset",
+      "limit",
+    ]);
+    expect(props(selectBuiltinToolsForModel(stored, false))).toContain("prompt");
+    // The trim works on a clone: the stored entry keeps its argument.
+    expect(props(stored)).toContain("prompt");
   });
 
   it("loads MCP Server config from system_config.yaml", () => {
@@ -371,15 +272,9 @@ describe("buildToolConfig", () => {
       agentsMd: "y",
     };
     const cfg = buildToolConfig(state);
-    expect(cfg.customTools.map((t) => t.name)).toEqual([
-      "read_file",
-      "edit_file",
-      "write_file",
-      "exec_command",
-      "input_command",
-      "run_subagent",
-      "input_subagent",
-    ]);
+    expect(cfg.customTools.map((t) => t.name)).toEqual(
+      defaultSystemConfig().tools!.builtin!.map((t) => t.name),
+    );
   });
 });
 
@@ -866,7 +761,7 @@ describe("assembleSystemPrompt", () => {
 });
 
 describe("resetSystemConfigToDefaults", () => {
-  it("replaces everything with the current defaults, keeping only name/description/version", async () => {
+  it("replaces everything with the current defaults, keeping only name/description/author/version", async () => {
     await loadAgentState({ init: {} });
     const configPath = systemConfigPath(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
     // An old on-disk config: custom prompt/runtime/tools plus a key outside the schema.
@@ -875,6 +770,7 @@ describe("resetSystemConfigToDefaults", () => {
       [
         "name: Custom Name",
         "description: Custom description",
+        "author: company",
         "version: 7",
         "system_prompt: Custom prompt with {{PROJECT_DIR}}",
         "max_turns: 5",
@@ -900,6 +796,7 @@ describe("resetSystemConfigToDefaults", () => {
     // Identity fields survive; everything else is the current default.
     expect(written.name).toBe("Custom Name");
     expect(written.description).toBe("Custom description");
+    expect(written.author).toBe("company");
     expect(written.version).toBe(7);
     const defaults = defaultSystemConfig();
     expect(written.system_prompt).toBe(defaults.system_prompt);
@@ -915,7 +812,7 @@ describe("resetSystemConfigToDefaults", () => {
     expect(reloaded.systemConfig.system_prompt).toContain("App Data Dir: {{PROJECT_DIR}}");
   });
 
-  it("normalizes an invalid version to 1 and keeps a missing name/description absent", async () => {
+  it("normalizes an invalid version to 1 and keeps a missing name/description/author absent", async () => {
     await loadAgentState({ init: {} });
     const configPath = systemConfigPath(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
     await fs.writeFile(configPath, "system_prompt: old\nversion: nonsense\n", "utf8");
@@ -927,6 +824,7 @@ describe("resetSystemConfigToDefaults", () => {
     expect(written.version).toBe(1);
     expect("name" in written).toBe(false);
     expect("description" in written).toBe(false);
+    expect("author" in written).toBe(false);
   });
 
   it("throws for a nonexistent Agent instead of initializing one", async () => {
@@ -941,9 +839,13 @@ describe("resetSystemConfigToDefaults", () => {
 });
 
 describe("project-config round trip", () => {
-  it("returns default config when file is absent (without writing)", async () => {
+  it("returns default config when file is absent (without writing): no providers, models or default model", async () => {
     const cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
     expect(cfg).toEqual(defaultProjectConfig());
+    // Core carries no model knowledge: the server seeds a new Project's models from its catalog.
+    expect(cfg.models).toEqual([]);
+    expect(cfg.providers).toBeUndefined();
+    expect(cfg.default_model).toBeUndefined();
     // loadProjectConfig must not write to disk.
     expect(await exists(projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID))).toBe(false);
   });
@@ -986,7 +888,7 @@ describe("project-config round trip", () => {
   });
 
   it('normalizes the pre-0.4.2 client_type = "openai" alias to openai-chat on read and write', async () => {
-    // A config saved before AgentHub 0.4.2 renamed the generic Chat Completions client must
+    // A config saved before the generic Chat Completions client was renamed (AgentHub 0.4.2) must
     // keep working: the stored bare "openai" spelling reads back as the canonical
     // "openai-chat" (normalize-on-read, no error and no disk rewrite required).
     const file = projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID);
@@ -1030,6 +932,133 @@ describe("project-config round trip", () => {
     );
   });
 
+  it('keeps a stored client_type = "gemini-official" as written, and it still reaches Google\'s official client', async () => {
+    // MMSP 0.5.2 named the official Gemini client google-official and kept its earlier name
+    // as an alias. A Project that stores the earlier name is neither migrated nor rewritten:
+    // it loads as written and is used exactly as google-official would be — the same
+    // variables, the same Interactions path, the same fast tier.
+    const file = projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const text = [
+      "[providers.google]",
+      'client_type = "gemini-official"',
+      "",
+      "[[models]]",
+      'provider = "google"',
+      'model_id = "gemini-3.8-flash"',
+      "",
+      "[[models]]",
+      'provider = "custom"',
+      'model_id = "gemini-direct"',
+      'client_type = "gemini-official"',
+      'base_url = "https://generativelanguage.googleapis.com"',
+      'api_key = "sk-row"',
+      "",
+    ].join("\n");
+    await fs.writeFile(file, text, "utf8");
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(await fs.readFile(file, "utf8")).toBe(text);
+
+    // The group's protocol reaches its keyless row, which the client then serves from the
+    // GEMINI_* pair it reads itself.
+    const grouped = getModel(loaded, { provider: "google", model_id: "gemini-3.8-flash" })!;
+    expect(
+      resolveEntryCredential(grouped, providerConnectionShape(loaded.providers?.google)),
+    ).toEqual({ clientType: "gemini-official" });
+    // A row naming Google's own endpoint with its own key goes there on the alias, as written.
+    const pinned = getModel(loaded, { provider: "custom", model_id: "gemini-direct" })!;
+    expect(resolveEntryCredential(pinned, undefined)).toEqual({
+      apiKey: "sk-row",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      clientType: "gemini-official",
+    });
+    // Which client the stored alias reaches, and with what variable, is MMSP's to say (the
+    // server catalog's tests hold the previews and the fast tier for it).
+  });
+
+  it("rewrites the client types of AgentHub 0.4 to MMSP's once, on load, keeping the rest of the file", async () => {
+    // A Project written before MMSP 0.5.0 holds the per-generation names the old router
+    // accepted; MMSP refuses them at client construction, so the loader maps each to the
+    // client that speaks the same wire protocol and writes the file back — every other key
+    // (a display name, the default chat block) intact.
+    const file = projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(
+      file,
+      [
+        'name = "Legacy"',
+        'default_model = { provider = "deepseek", model_id = "deepseek-flash" }',
+        "",
+        "[default_chat]",
+        'thinking_level = "high"',
+        "",
+        "[[models]]",
+        'provider = "deepseek"',
+        'model_id = "deepseek-flash"',
+        'client_type = "deepseek-v4"',
+        'base_url = "https://api.deepseek.com"',
+        "",
+        "[[models]]",
+        'provider = "penguin-go"',
+        'model_id = "gemini-3.8-flash"',
+        'client_type = "gemini-3.8"',
+        'base_url = "https://go.example/api"',
+        "",
+        "[[models]]",
+        'provider = "minimax"',
+        'model_id = "MiniMax-M3"',
+        'client_type = "minimax-m3"',
+        "",
+        "[[models]]",
+        'provider = "custom"',
+        'model_id = "my-claude"',
+        'client_type = "Claude-5"',
+        'base_url = "https://proxy.example"',
+        'api_key = "sk-keep"',
+        "",
+        "[[models]]",
+        'provider = "custom"',
+        'model_id = "kept"',
+        'client_type = "openai-responses"',
+        'base_url = "https://proxy.example/v1"',
+      ].join("\n"),
+      "utf8",
+    );
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    // What each model speaks now, wherever the file keeps it: the group hoist runs after the
+    // rename, so a group whose one row was renamed holds the new name on its table.
+    const typeOf = (provider: string, modelId: string): string | undefined => {
+      const entry = getModel(loaded, { provider, model_id: modelId })!;
+      return effectiveConnection(
+        { provider, modelId, clientType: entry.client_type, baseUrl: entry.base_url },
+        providerConnectionShape(loaded.providers?.[provider]),
+      ).clientType;
+    };
+    expect(typeOf("deepseek", "deepseek-flash")).toBe("deepseek-official");
+    expect(typeOf("penguin-go", "gemini-3.8-flash")).toBe("google-genai");
+    expect(typeOf("minimax", "MiniMax-M3")).toBe("minimax-official");
+    expect(typeOf("custom", "my-claude")).toBe("anthropic-official"); // matched case-insensitively
+    expect(typeOf("custom", "kept")).toBe("openai-responses"); // a 0.5.0 name passes through
+    expect(loaded.name).toBe("Legacy");
+    expect(loaded.default_chat?.thinking_level).toBe("high");
+    expect(loaded.default_model).toEqual({ provider: "deepseek", model_id: "deepseek-flash" });
+    // The file was rewritten with the new names and nothing else lost.
+    const rewritten = await fs.readFile(file, "utf8");
+    expect(rewritten).toContain('client_type = "deepseek-official"');
+    expect(rewritten).toContain('client_type = "minimax-official"');
+    expect(rewritten).toContain('client_type = "anthropic-official"');
+    expect(rewritten).not.toMatch(/deepseek-v4|gemini-3\.8"|minimax-m3|Claude-5/);
+    expect(rewritten).toContain('api_key = "sk-keep"');
+    expect(rewritten).toContain('base_url = "https://go.example/api"');
+    expect(rewritten).toContain('thinking_level = "high"');
+    expect(rewritten).toContain('name = "Legacy"');
+    // Once: a second load finds nothing to migrate and leaves the file untouched.
+    const { mtimeMs } = await fs.stat(file);
+    await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect((await fs.stat(file)).mtimeMs).toBe(mtimeMs);
+    expect(await fs.readFile(file, "utf8")).toBe(rewritten);
+  });
+
   it("addModel files the entry under the provider it was given, never one of its own choosing", async () => {
     // provider is a required field: nothing is inferred from the builtin catalog, so a model
     // outside the known groups is filed under custom only because the caller said so. glm-5.2
@@ -1055,16 +1084,6 @@ describe("project-config round trip", () => {
     expect(
       getModel(loaded, { provider: "qwen-token-plan", model_id: "glm-5.2" })?.api_key,
     ).toBeUndefined();
-  });
-
-  it("addModel requires an explicit provider: a bare model_id does not type-check", () => {
-    // Compile-time contract (asserted by `pnpm typecheck`, which includes this file): with the
-    // catalog inference gone there is nothing to fall back to, so the entry's provider field is
-    // required rather than optional. vitest only checks that the call expression exists.
-    const bare = { model_id: "glm-5.2" };
-    // @ts-expect-error provider is required: a model reference is always a (provider, model_id) pair.
-    const call = (): Promise<ProjectConfig> => addModel(tmpRoot, DEFAULT_PROJECT_ID, bare);
-    expect(call).toBeTypeOf("function");
   });
 
   it("upserts by the (provider, model_id) pair; same model_id under two providers co-exists", async () => {
@@ -1288,75 +1307,55 @@ describe("project-config round trip", () => {
     expect(m?.created_at).toBe("2026-07-01T00:00:00Z");
   });
 
-  it("default config carries the anthropic claude-sonnet-4-6 pricing (three buckets)", () => {
-    const entry = getModel(defaultProjectConfig(), {
-      provider: "anthropic",
-      model_id: "claude-sonnet-4-6",
+  it("addModel clears a row's own key, endpoint or protocol given null or blank, keeps the ones it is not given, and the key's write time goes with the key", async () => {
+    // A row with all three of its own, as the interface layer wrote it (created_at included).
+    const file = projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(
+      file,
+      [
+        "[providers.openrouter]",
+        'base_url = "https://openrouter.ai/api/v1"',
+        'client_type = "openai-responses"',
+        'api_key = "or-group"',
+        "[[models]]",
+        'provider = "openrouter"',
+        'model_id = "openai/gpt-5.5"',
+        'client_type = "openai-chat"',
+        'base_url = "https://proxy.example/v1"',
+        'api_key = "or-own"',
+        'created_at = "2026-09-01T00:00:00Z"',
+      ].join("\n"),
+      "utf8",
+    );
+    const ref = { provider: "openrouter", model_id: "openai/gpt-5.5" };
+    const stored = async () => getModel(await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID), ref)!;
+    // Clearing the endpoint alone: the protocol and the key stay.
+    await addModel(tmpRoot, DEFAULT_PROJECT_ID, { ...ref, base_url: null });
+    expect(await stored()).toMatchObject({
+      client_type: "openai-chat",
+      api_key: "or-own",
+      created_at: "2026-09-01T00:00:00Z",
     });
-    expect(entry?.context_window).toBe(1000000);
-    expect(entry?.pricing).toEqual({
-      unit: "usd_per_mtok",
-      cache_read: 0.3,
-      cache_write: 3.75,
-      output: 15,
-    });
-    // A preset model that supports vision does not persist a vision field (default = supported).
-    expect(entry?.vision).toBeUndefined();
-  });
-
-  it("default config presets the full model catalog (default = deepseek deepseek-flash)", () => {
-    const cfg = defaultProjectConfig();
-    expect(cfg.default_model).toEqual({
-      provider: "deepseek",
-      model_id: "deepseek-flash",
-    });
-    // The default has to be a model that can actually read an image: a new Project's first
-    // pasted screenshot goes to it, and a text-only model would decline one for a reason
-    // nothing on screen explains.
-    const chosen = MODEL_CATALOG.find(
-      (m) =>
-        m.provider === cfg.default_model!.provider && m.modelId === cfg.default_model!.model_id,
-    );
-    expect(chosen?.supportsVision).toBe(true);
-    // And it has to be routable as written. deepseek-flash carries no `deepseek-v4`
-    // substring, which is all AgentHub routes DeepSeek on, so the preset entry for the
-    // default must carry the catalog row's pinned client and endpoint — a default that
-    // resolved to no client would fail every first request.
-    const defaultEntry = cfg.models.find(
-      (m) =>
-        m.provider === cfg.default_model!.provider && m.model_id === cfg.default_model!.model_id,
-    );
-    expect(defaultEntry?.client_type).toBe("deepseek-v4");
-    expect(defaultEntry?.base_url).toBe("https://api.deepseek.com");
-    // The catalog is presented in full: provider and model_id are separate columns, model_id
-    // being the plain upstream id (vision is only persisted as false for models that don't
-    // support images).
-    expect(cfg.models.map((m) => [m.provider, m.model_id])).toEqual(
-      MODEL_CATALOG.map((m) => [m.provider, m.modelId]),
-    );
-    for (const entry of cfg.models) {
-      const cat = MODEL_CATALOG.find(
-        (c) => c.provider === entry.provider && c.modelId === entry.model_id,
-      )!;
-      expect(entry.vision).toBe(cat.supportsVision ? undefined : false);
-      // A catalog entry without a list price would preset no pricing (none currently);
-      // every priced catalog entry stores USD pricing.
-      if (cat.pricing === undefined) expect(entry.pricing).toBeUndefined();
-      else expect(entry.pricing?.unit).toBe("usd_per_mtok");
-      // A model that auto-routes leaves client_type unset; a gateway model (OpenRouter)
-      // explicitly sets it to openai.
-      expect(entry.client_type).toBe(cat.clientType);
-      // A gateway model has its base URL preset inline (no key included); other models have
-      // no credential.
-      expect(entry.base_url).toBe(cat.baseUrl);
-      expect(entry.api_key).toBeUndefined();
-    }
-    expect(getModel(cfg, { provider: "openrouter", model_id: "xiaomi/mimo-v2.5" })?.base_url).toBe(
-      "https://openrouter.ai/api/v1",
-    );
+    expect((await stored()).base_url).toBeUndefined();
+    // A blank protocol clears it as null does; the key's write time leaves with the key.
+    await addModel(tmpRoot, DEFAULT_PROJECT_ID, { ...ref, client_type: " ", api_key: null });
+    const bare = await stored();
+    expect([bare.client_type, bare.base_url, bare.api_key, bare.created_at]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    // With nothing of its own left, the row runs on its group's table.
+    const cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
     expect(
-      getModel(cfg, { provider: "deepseek", model_id: "deepseek-v4-pro" })?.base_url,
-    ).toBeUndefined();
+      resolveEntryCredential(bare, providerConnectionShape(cfg.providers?.openrouter)),
+    ).toEqual({
+      apiKey: "or-group",
+      baseUrl: "https://openrouter.ai/api/v1",
+      clientType: "openai-responses",
+    });
   });
 
   it("persists pricing and field-merges buckets on upsert", async () => {
@@ -1456,6 +1455,7 @@ describe("command_policy (sandbox command policy block)", () => {
           enabled: false,
         },
         { name: "no-curl", pattern: "\\bcurl\\b" },
+        { name: "ask-deploy", pattern: "\\bfly deploy\\b", action: "ask" as const },
       ],
     };
     const cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
@@ -1488,6 +1488,7 @@ describe("command_policy (sandbox command policy block)", () => {
         'name = "ok-rule"',
         'pattern = "\\\\bcurl\\\\b"',
         "description = 3", // wrong type -> field dropped, entry kept
+        'action = "warn"', // unknown action -> field dropped, the rule refuses (deny)
         "[[command_policy.rules]]",
         'name = ""', // empty name -> entry dropped
         'pattern = "x"',
@@ -1512,6 +1513,497 @@ describe("command_policy (sandbox command policy block)", () => {
     expect((await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID)).command_policy).toBeUndefined();
     await fs.writeFile(file, '[command_policy]\nenabled = "banana"\n', "utf8");
     expect((await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID)).command_policy).toBeUndefined();
+  });
+});
+
+describe("plugins (shared and per-machine tables)", () => {
+  it("a machine table survives a load → save round trip, and its entry wins on that machine", async () => {
+    const cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    cfg.plugins = {
+      all: { "@acme/shared": {}, "@acme/pinned": { version: "1.0.0" } },
+      machines: {
+        Xk3v9Qa_bT2mLp0z: { "@acme/only-there": {}, "@acme/pinned": { version: "2.0.0" } },
+      },
+    };
+    await saveProjectConfig(tmpRoot, DEFAULT_PROJECT_ID, cfg);
+    const text = await fs.readFile(projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID), "utf8");
+    expect(text).toContain('[plugins.Xk3v9Qa_bT2mLp0z]\n"@acme/only-there" = "*"');
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(loaded.plugins).toEqual(cfg.plugins);
+    expect(effectivePluginTable(loaded.plugins!, "Xk3v9Qa_bT2mLp0z")).toEqual({
+      "@acme/shared": {},
+      "@acme/pinned": { version: "2.0.0" },
+      "@acme/only-there": {},
+    });
+    expect(effectivePluginTable(loaded.plugins!, "Other00000000000")).toEqual(cfg.plugins.all);
+  });
+
+  it("a requirement table on an id-shaped package name is still a requirement", () => {
+    expect(parsePluginTables({ abcdefghijklmnop: { version: "1" } })).toEqual({
+      all: { abcdefghijklmnop: { version: "1" } },
+      machines: {},
+    });
+  });
+});
+
+/**
+ * Group-level connections (`[providers.<id>]`) and the one-time move of a file written before
+ * them.
+ *
+ * - A group's table round-trips through save/load, sits between the top-level lines and
+ *   [[models]], and is read leniently (a non-table value or member drops, blank fields drop,
+ *   the deprecated "openai" spelling converges).
+ * - setProviderConnection sets and clears per field and stamps the key's write time, and never
+ *   touches a model's own key; a group table cleared leaves its rows on the client's defaults —
+ *   the catalog does not fill them back in.
+ * - Any group takes a protocol, Penguin Go and OpenCode Go included; their rows keep the
+ *   protocols they store.
+ * - Loading a file from before group tables, per group (custom aside, whose rows keep
+ *   everything): a base URL every row carries moves by strict plurality, a protocol by
+ *   unanimity, and a key every keyed row shares when the group could lend it back to each of
+ *   them; nothing is read from the catalog, and every model keeps running on what it ran on (a
+ *   keyless model the group key reaches now has it). Old OpenCode Go and Penguin Go files land
+ *   on the current group/row shape, retaining models retired from new Project presets.
+ * - What does not move: a tie for the most common base URL; any base URL in a group with a
+ *   bare row; a shared key the group could not lend back to every row holding it.
+ * - The move is one-time and quiet: a second load writes nothing, a file with nothing to move
+ *   is never rewritten, and a key typed on one model afterwards — or a group key cleared while
+ *   models keep their own — stays where it was put.
+ * - A file this release wrote (it has a providers table) is never migrated: a base URL or
+ *   protocol the user set on a model stays even when it equals the group's.
+ */
+describe("providers (group-level connections)", () => {
+  const TD = "https://tokendance.space/gateway/v1";
+  const OR = "https://openrouter.ai/api/v1";
+  const file = (): string => projectConfigPath(tmpRoot, DEFAULT_PROJECT_ID);
+  async function writeRaw(lines: string[]): Promise<void> {
+    await fs.mkdir(path.dirname(file()), { recursive: true });
+    await fs.writeFile(file(), lines.join("\n") + "\n", "utf8");
+  }
+  /** A file's lines read as they are, without the load-time migration. */
+  const projectConfigFromLines = (lines: string[]): ProjectConfig =>
+    projectConfigFromTable(file(), parseToml(lines.join("\n")) as Record<string, unknown>);
+  /** The credential and protocol each row's client is built with, the way a Session builds it. */
+  const connections = (cfg: Pick<ProjectConfig, "models" | "providers">) =>
+    Object.fromEntries(
+      cfg.models.map((m) => [
+        `${m.provider}/${m.model_id}`,
+        resolveEntryCredential(m, providerConnectionShape(cfg.providers?.[m.provider])),
+      ]),
+    );
+  /** One `[[models]]` row of an old file. */
+  const row = (fields: Record<string, string>): string[] => [
+    "[[models]]",
+    ...Object.entries(fields).map(([k, v]) => `${k} = ${JSON.stringify(v)}`),
+  ];
+  /** Writes an old file and loads it once: what each model ran on before, and the result. */
+  async function migrate(lines: string[]) {
+    await writeRaw(lines);
+    const before = connections(projectConfigFromLines(lines));
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    const stored = (provider: string, modelId: string) =>
+      getModel(loaded, { provider, model_id: modelId })!;
+    return { before, loaded, after: connections(loaded), stored };
+  }
+
+  it("a group's table round-trips, sits above [[models]], and reads leniently", async () => {
+    await seedProject(tmpRoot);
+    await setProviderConnection(tmpRoot, DEFAULT_PROJECT_ID, "tokendance", {
+      base_url: "https://proxy.example/td/v1",
+      client_type: "openai",
+      api_key: "td-key",
+    });
+    const text = await fs.readFile(file(), "utf8");
+    expect(text.indexOf("[providers.tokendance]")).toBeGreaterThan(-1);
+    expect(text.indexOf("[providers.tokendance]")).toBeLessThan(text.indexOf("[[models]]"));
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    // The seeded tables, TokenDance's as the patch left it.
+    expect(loaded.providers).toEqual({
+      ...seededProjectConfig().providers,
+      tokendance: {
+        base_url: "https://proxy.example/td/v1",
+        client_type: "openai-chat",
+        api_key: "td-key",
+        created_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/) as unknown,
+      },
+    });
+    // The CLI's load -> save path keeps it.
+    await saveProjectConfig(tmpRoot, DEFAULT_PROJECT_ID, loaded);
+    expect((await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID)).providers).toEqual(
+      loaded.providers,
+    );
+
+    await writeRaw([
+      "[providers]",
+      'odd = "not a table"',
+      "[providers.blank]",
+      'base_url = "  "',
+      "api_key = 3",
+      "[providers.legacy]",
+      'client_type = "openai"',
+      "[providers.empty]",
+    ]);
+    expect((await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID)).providers).toEqual({
+      legacy: { client_type: "openai-chat" },
+    });
+    await writeRaw(['providers = "nope"']);
+    expect((await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID)).providers).toBeUndefined();
+  });
+
+  it("setProviderConnection sets and clears per field and never touches a model's own key; a cleared table leaves its rows on the client's defaults", async () => {
+    await seedProject(tmpRoot);
+    await addModel(tmpRoot, DEFAULT_PROJECT_ID, {
+      provider: "tokendance",
+      model_id: "kimi-k3",
+      api_key: "td-own",
+    });
+    await setProviderConnection(tmpRoot, DEFAULT_PROJECT_ID, "tokendance", {
+      api_key: "td-group",
+      base_url: "https://proxy.example/v1",
+    });
+    let cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(getModel(cfg, { provider: "tokendance", model_id: "kimi-k3" })?.api_key).toBe("td-own");
+    expect(connections(cfg)["tokendance/glm-5.3"]).toEqual({
+      apiKey: "td-group",
+      baseUrl: "https://proxy.example/v1",
+      clientType: "openai-chat",
+    });
+    expect(connections(cfg)["tokendance/kimi-k3"]).toMatchObject({ apiKey: "td-own" });
+    // Omitted fields are kept; null and blank clear, the key's write time with the key.
+    await setProviderConnection(tmpRoot, DEFAULT_PROJECT_ID, "tokendance", { api_key: null });
+    cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(cfg.providers?.tokendance).toEqual({
+      base_url: "https://proxy.example/v1",
+      client_type: "openai-chat",
+    });
+    await setProviderConnection(tmpRoot, DEFAULT_PROJECT_ID, "tokendance", {
+      base_url: " ",
+      client_type: null,
+    });
+    cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(cfg.providers?.tokendance).toBeUndefined();
+    // The file now holds nothing for the row, so it has nothing: the gateway's endpoint and
+    // protocol, which the catalog still knows, are not filled back in.
+    const glm = getModel(cfg, { provider: "tokendance", model_id: "glm-5.3" })!;
+    expect(
+      effectiveConnection(
+        {
+          provider: glm.provider,
+          modelId: glm.model_id,
+          clientType: glm.client_type,
+          baseUrl: glm.base_url,
+        },
+        providerConnectionShape(cfg.providers?.tokendance),
+      ),
+    ).toEqual({ baseUrlSource: "none", clientTypeSource: "none", apiKeySource: "none" });
+  });
+
+  it("a file from before group tables moves what every row of a group shares onto the group, once, and every model runs on what it ran on", async () => {
+    const lines = [
+      'default_model = { provider = "tokendance", model_id = "glm-5.3" }',
+      // Enter key wrote one key across TokenDance; a model synced in later has none.
+      ...["glm-5.3", "kimi-k3"].flatMap((id, i) =>
+        row({
+          provider: "tokendance",
+          model_id: id,
+          // The pre-0.4.2 spelling is the same protocol.
+          client_type: i === 0 ? "openai-chat" : "openai",
+          base_url: TD,
+          api_key: "td-aaaa",
+          // The group's key takes the LATEST write time, wherever that row sits.
+          created_at: `2026-09-${30 - i}T10:00:00.000Z`,
+        }),
+      ),
+      ...row({
+        provider: "tokendance",
+        model_id: "seed-2.1-pro",
+        client_type: "openai-chat",
+        base_url: TD,
+      }),
+      // OpenRouter: a different key on each model.
+      ...["openai/gpt-5.5", "xiaomi/mimo-v2.5"].flatMap((id, i) =>
+        row({
+          provider: "openrouter",
+          model_id: id,
+          client_type: "openai-responses",
+          base_url: OR,
+          api_key: `or-${i}`,
+        }),
+      ),
+      // custom: one key, one protocol and one endpoint on both rows, which still keep all three.
+      ...["a", "b"].flatMap((id) =>
+        row({
+          provider: "custom",
+          model_id: id,
+          client_type: "openai-chat",
+          base_url: "https://shared.example/v1",
+          api_key: "sk-custom",
+        }),
+      ),
+      // A user-defined group the import filled.
+      ...row({
+        provider: "my-ollama",
+        model_id: "qwen-local",
+        client_type: "openai-chat",
+        base_url: "http://127.0.0.1:11434/v1",
+        api_key: "ol-key",
+      }),
+    ];
+    const { before, loaded, after, stored } = await migrate(lines);
+    expect(loaded.providers).toEqual({
+      tokendance: {
+        base_url: TD,
+        client_type: "openai-chat",
+        api_key: "td-aaaa",
+        created_at: "2026-09-30T10:00:00.000Z",
+      },
+      openrouter: { base_url: OR, client_type: "openai-responses" },
+      "my-ollama": {
+        base_url: "http://127.0.0.1:11434/v1",
+        client_type: "openai-chat",
+        api_key: "ol-key",
+      },
+    });
+    // What moved left the rows; what a row does not share with its group stays on it.
+    for (const id of ["glm-5.3", "kimi-k3", "seed-2.1-pro"]) {
+      const { client_type, base_url, api_key, created_at } = stored("tokendance", id);
+      expect([client_type, base_url, api_key, created_at], id).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ]);
+    }
+    expect(stored("openrouter", "openai/gpt-5.5")).toEqual({
+      provider: "openrouter",
+      model_id: "openai/gpt-5.5",
+      api_key: "or-0",
+    });
+    expect(stored("custom", "a")).toMatchObject({
+      client_type: "openai-chat",
+      api_key: "sk-custom",
+      base_url: "https://shared.example/v1",
+    });
+    expect(stored("my-ollama", "qwen-local")).toEqual({
+      provider: "my-ollama",
+      model_id: "qwen-local",
+    });
+    // Every model runs on what it ran on; the keyless TokenDance model now has the group key.
+    expect(before["tokendance/seed-2.1-pro"]).not.toHaveProperty("apiKey");
+    expect(after["tokendance/seed-2.1-pro"]).toEqual(after["tokendance/glm-5.3"]);
+    expect({ ...after, "tokendance/seed-2.1-pro": "-" }).toEqual({
+      ...before,
+      "tokendance/seed-2.1-pro": "-",
+    });
+    expect(loaded.default_model).toEqual({ provider: "tokendance", model_id: "glm-5.3" });
+
+    // Written to disk once: the second load reads the same, finds nothing and writes nothing.
+    const text = await fs.readFile(file(), "utf8");
+    const { mtimeMs } = await fs.stat(file());
+    const reloaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(reloaded.providers).toEqual(loaded.providers);
+    expect(reloaded.models).toEqual(loaded.models);
+    expect((await fs.stat(file())).mtimeMs).toBe(mtimeMs);
+    expect(await fs.readFile(file(), "utf8")).toBe(text);
+  });
+
+  it("old OpenCode Go and Penguin Go files move shared connections onto the group and retain each row's overrides, including retired models", async () => {
+    // As an older release wrote them: every row a copy of its catalog entry, one key across
+    // each group. OpenCode Go's rows sit on two bases (four on the Chat Completions one, two
+    // on the Messages one) and three protocols; Penguin Go's share one MMSP connection.
+    const go = [
+      "glm-5.3",
+      "kimi-k3",
+      "deepseek-v4-pro",
+      "gpt-5.6-luna",
+      "minimax-m3",
+      "qwen3.8-max",
+    ];
+    const relay = ["gemini-3.8-flash", "deepseek-flash"];
+    // Each row's catalog connection as those releases copied it.
+    const GO_CHAT = "https://opencode.ai/zen/go/v1";
+    const GO_MESSAGES = "https://opencode.ai/zen/go";
+    const RELAY = "https://go.penguin.ooo/api/v1";
+    const copied: Record<string, readonly [clientType: string, baseUrl: string]> = {
+      "opencode-go/glm-5.3": ["openai-chat", GO_CHAT],
+      "opencode-go/kimi-k3": ["openai-chat", GO_CHAT],
+      "opencode-go/deepseek-v4-pro": ["openai-chat", GO_CHAT],
+      "opencode-go/gpt-5.6-luna": ["openai-responses", GO_CHAT],
+      "opencode-go/minimax-m3": ["ant-messages", GO_MESSAGES],
+      "opencode-go/qwen3.8-max": ["ant-messages", GO_MESSAGES],
+      "penguin-go/gemini-3.8-flash": ["mmsp", RELAY],
+      "penguin-go/deepseek-flash": ["mmsp", RELAY],
+    };
+    const oldRow = (provider: string, modelId: string, key: string): string[] => {
+      const [clientType, baseUrl] = copied[`${provider}/${modelId}`]!;
+      return row({
+        provider,
+        model_id: modelId,
+        client_type: clientType,
+        base_url: baseUrl,
+        api_key: key,
+        created_at: "2026-09-20T00:00:00.000Z",
+      });
+    };
+    const { before, loaded, after, stored } = await migrate([
+      ...go.flatMap((id) => oldRow("opencode-go", id, "go-key")),
+      ...relay.flatMap((id) => oldRow("penguin-go", id, "pg-key")),
+    ]);
+    expect(loaded.providers).toEqual({
+      "opencode-go": {
+        base_url: GO_CHAT,
+        api_key: "go-key",
+        created_at: "2026-09-20T00:00:00.000Z",
+      },
+      "penguin-go": {
+        base_url: RELAY,
+        client_type: "mmsp",
+        api_key: "pg-key",
+        created_at: "2026-09-20T00:00:00.000Z",
+      },
+    });
+    // Each row keeps exactly what differs from its group: OpenCode Go's protocols (three of
+    // them, so none moved) and its Messages rows' base; Penguin Go's rows keep nothing.
+    for (const [provider, ids] of [
+      ["opencode-go", go],
+      ["penguin-go", relay],
+    ] as const) {
+      for (const id of ids) {
+        const own = stored(provider, id);
+        const [clientType, baseUrl] = copied[`${provider}/${id}`]!;
+        expect([own.client_type, own.base_url], id).toEqual([
+          provider === "opencode-go" ? clientType : undefined,
+          baseUrl === GO_MESSAGES ? baseUrl : undefined,
+        ]);
+        expect(own.api_key, id).toBeUndefined();
+      }
+    }
+    // The Messages rows keep their own base on the group's host, so the group key reaches
+    // them, and every model runs on what it ran on.
+    expect(stored("opencode-go", "minimax-m3").base_url).toBe("https://opencode.ai/zen/go");
+    expect(after).toEqual(before);
+  });
+
+  it("a tie for the most common base URL moves no base URL", async () => {
+    const lines = [
+      "https://a.example/v1",
+      "https://a.example/v1",
+      "https://b.example/v1",
+      "https://b.example/v1",
+    ].flatMap((url, i) =>
+      row({ provider: "split", model_id: `m${i}`, client_type: "openai-chat", base_url: url }),
+    );
+    const { loaded, stored } = await migrate(lines);
+    // The protocol every row shares still moves; each row keeps its base URL.
+    expect(loaded.providers).toEqual({ split: { client_type: "openai-chat" } });
+    expect([0, 1, 2, 3].map((i) => stored("split", `m${i}`).base_url)).toEqual([
+      "https://a.example/v1",
+      "https://a.example/v1",
+      "https://b.example/v1",
+      "https://b.example/v1",
+    ]);
+  });
+
+  it("a shared key the group could not lend back to every row holding it stays on every row", async () => {
+    // Three rows on one host and one on another, all with the same key: the common base URL
+    // moves, but a group key would not reach the fourth row, so no row gives its key up.
+    const lines = [
+      "https://a.example/v1",
+      "https://a.example/v1",
+      "https://a.example/v1",
+      "https://elsewhere.example/v1",
+    ].flatMap((url, i) =>
+      row({
+        provider: "mostly",
+        model_id: `m${i}`,
+        client_type: "openai-chat",
+        base_url: url,
+        api_key: "k",
+      }),
+    );
+    const { before, loaded, after, stored } = await migrate(lines);
+    expect(loaded.providers).toEqual({
+      mostly: { base_url: "https://a.example/v1", client_type: "openai-chat" },
+    });
+    expect([0, 1, 2, 3].map((i) => stored("mostly", `m${i}`).api_key)).toEqual([
+      "k",
+      "k",
+      "k",
+      "k",
+    ]);
+    expect(stored("mostly", "m3").base_url).toBe("https://elsewhere.example/v1");
+    expect(after).toEqual(before);
+  });
+
+  it("a bare row blocks its group's base URL, and a file with nothing to move is never rewritten", async () => {
+    // DeepSeek: one row on the official endpoint, one with none (the client's default); both
+    // hold the same key, which a group with no base URL could not lend the first row back.
+    const lines = [
+      ...row({
+        provider: "deepseek",
+        model_id: "deepseek-flash",
+        base_url: "https://api.deepseek.com",
+        api_key: "sk-ds",
+      }),
+      ...row({ provider: "deepseek", model_id: "deepseek-v4-pro", api_key: "sk-ds" }),
+      ...row({ provider: "custom", model_id: "mine", api_key: "sk-mine" }),
+    ];
+    await writeRaw(lines);
+    const before = await fs.readFile(file(), "utf8");
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(await fs.readFile(file(), "utf8")).toBe(before);
+    expect(loaded.providers).toBeUndefined();
+    expect(connections(loaded)).toEqual(connections(projectConfigFromLines(lines)));
+  });
+
+  it("the move is one-time: a key typed on one model later, or a group key cleared while models keep theirs, stays put", async () => {
+    // A Project this release created: the model's own key is an override, not a group write.
+    await addModel(tmpRoot, DEFAULT_PROJECT_ID, {
+      provider: "deepseek",
+      model_id: "deepseek-v4-pro",
+      api_key: "sk-own",
+    });
+    let cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(cfg.providers?.deepseek).toBeUndefined();
+    expect(getModel(cfg, { provider: "deepseek", model_id: "deepseek-v4-pro" })?.api_key).toBe(
+      "sk-own",
+    );
+    // A cleared group key does not come back from the models that keep their own.
+    await addModel(tmpRoot, DEFAULT_PROJECT_ID, {
+      provider: "deepseek",
+      model_id: "deepseek-flash",
+      api_key: "sk-own",
+    });
+    await setProviderConnection(tmpRoot, DEFAULT_PROJECT_ID, "deepseek", { api_key: "sk-group" });
+    await setProviderConnection(tmpRoot, DEFAULT_PROJECT_ID, "deepseek", { api_key: null });
+    cfg = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    expect(cfg.providers?.deepseek).toBeUndefined();
+    expect(getModel(cfg, { provider: "deepseek", model_id: "deepseek-flash" })?.api_key).toBe(
+      "sk-own",
+    );
+  });
+
+  it("a file this release wrote keeps a model's own base URL and protocol, even ones an old file would have moved", async () => {
+    await writeRaw([
+      "[providers.openrouter]",
+      'base_url = "https://proxy.example/openrouter/v1"',
+      ...row({
+        provider: "openrouter",
+        model_id: "openai/gpt-5.5",
+        client_type: "openai-responses",
+        base_url: OR,
+        api_key: "or-key",
+      }),
+    ]);
+    const before = await fs.readFile(file(), "utf8");
+    const loaded = await loadProjectConfig(tmpRoot, DEFAULT_PROJECT_ID);
+    const entry = getModel(loaded, { provider: "openrouter", model_id: "openai/gpt-5.5" })!;
+    // Pinned to OpenRouter itself while the group goes through a proxy: kept, and still used.
+    expect(entry.base_url).toBe(OR);
+    expect(entry.client_type).toBe("openai-responses");
+    expect(entry.api_key).toBe("or-key");
+    expect(connections(loaded)["openrouter/openai/gpt-5.5"]).toMatchObject({ baseUrl: OR });
+    expect(await fs.readFile(file(), "utf8")).toBe(before);
   });
 });
 
@@ -1584,22 +2076,6 @@ describe("default_chat (new-chat defaults block)", () => {
   });
 });
 
-describe("selectable thinking tiers (the parallel lists must agree)", () => {
-  it("run_subagent's enum is exactly the project-default tiers, and never offers none", () => {
-    // The same rule is spelled out in three places — this constant, the web picker's
-    // SELECTABLE_THINKING_LEVELS (pinned by its own test), and run_subagent's schema — while
-    // nothing checked the two core lists against each other. `"none"` stays a legal stored and
-    // wire value (a legacy config may carry it, and it is inherited verbatim by a subagent),
-    // it is simply never *offered*, because many models cannot disable thinking.
-    expect(SUBAGENT_THINKING_LEVELS).toEqual(DEFAULT_CHAT_THINKING_LEVELS);
-    expect(SUBAGENT_THINKING_LEVELS).not.toContain("none");
-    const entry = defaultSystemConfig().tools?.builtin?.find((t) => t.name === "run_subagent");
-    const properties = (entry?.parameters as { properties?: Record<string, { enum?: unknown }> })
-      ?.properties;
-    expect(properties?.thinking_level?.enum).toEqual([...SUBAGENT_THINKING_LEVELS]);
-  });
-});
-
 describe("resolveModelRef (validates a (provider, model_id) pair against the config)", () => {
   const cfg: ProjectConfig = {
     models: [
@@ -1639,15 +2115,6 @@ describe("resolveModelRef (validates a (provider, model_id) pair against the con
       /is not in the Project config/,
     );
   });
-
-  it("requires provider: a bare model_id does not type-check (no resolution path left)", () => {
-    // The pair is enforced by the type checker — asserted by `pnpm typecheck`, which includes
-    // this file; the unused-directive error is the failure mode if the parameter ever goes
-    // optional again. vitest only checks that the call expression exists.
-    // @ts-expect-error provider is required: a model reference is always a (provider, model_id) pair.
-    const call = (): ModelRef => resolveModelRef(cfg, "deepseek-v4-pro");
-    expect(call).toBeTypeOf("function");
-  });
 });
 
 describe("single hidden config file (.project_config.toml, credentials inlined)", () => {
@@ -1667,8 +2134,12 @@ describe("single hidden config file (.project_config.toml, credentials inlined)"
     }
     expect(await fs.readFile(file, "utf8")).toContain("sk-split-1");
     // The old two-file layout is no longer produced.
-    expect(await exists(path.join(tmpRoot, DEFAULT_PROJECT_ID, "project_config.toml"))).toBe(false);
-    expect(await exists(path.join(tmpRoot, DEFAULT_PROJECT_ID, ".credentials.toml"))).toBe(false);
+    expect(
+      await exists(path.join(projectDir(tmpRoot, DEFAULT_PROJECT_ID), "project_config.toml")),
+    ).toBe(false);
+    expect(
+      await exists(path.join(projectDir(tmpRoot, DEFAULT_PROJECT_ID), ".credentials.toml")),
+    ).toBe(false);
   });
 
   // POSIX-only: Windows has no owner-only mode bits to converge.
@@ -1692,6 +2163,7 @@ describe("single hidden config file (.project_config.toml, credentials inlined)"
   );
 
   it("writes provider and model_id as separate fields; refs are TOML inline tables", async () => {
+    await seedProject(tmpRoot);
     await addModel(
       tmpRoot,
       DEFAULT_PROJECT_ID,

@@ -2,14 +2,17 @@
  * The floating launcher for the workbench — an AssistiveTouch-style ball floating clear of
  * the chat body's right edge while no dock surface is up, so the dock's panels stay
  * discoverable for a user who never notices the toolbar's toggle. The ball carries a short
- * caption, and a click fans out one round button per panel kind (plus the terminal) onto a
- * tight ring centred on it and opening leftward. The entries are glyphs alone; the caption
+ * caption, and a click fans out one round button per panel the registry offers here (the
+ * terminal among them) onto a tight ring centred on it and opening leftward. The entries are
+ * glyphs alone; the caption
  * under the ball is where their names are read — it shows the hovered or focused entry's
  * name — because seven name pills floating around the ball is what pushed the ring far
- * enough out to stop reading as one object. Nothing carries a tooltip: every name is already
- * on screen. Picking an entry opens its panel: in the right dock on a wide window, in the
- * merged bottom surface on a narrow one, which makes that surface visible and unmounts the
- * launcher. The arc's last entry puts the launcher away for good, remembered as a global
+ * enough out to stop reading as one object. The ball is that readout's other half: it draws
+ * the pointed-at entry's glyph, an expand mark while the pointer or focus is on the ball
+ * itself, and the workbench tiles the rest of the time. Nothing carries a tooltip: every name
+ * is already on screen. Picking an entry opens its panel: in the right dock on a wide window,
+ * in the merged bottom surface on a narrow one, which makes that surface visible and unmounts
+ * the launcher. The arc's last entry puts the launcher away for good, remembered as a global
  * preference and turned back on from Appearance settings. The ball drags along the edge —
  * another global preference, a ratio of the body's height — and springs back onto it when
  * let go; Esc, a press elsewhere or a scroll folds the fan.
@@ -18,7 +21,9 @@
  * to its own container is what keeps it off both, and its right edge is the chat column's
  * (the dock row's, while the dock is hidden). The position is written to the node directly
  * — a transform driven by two spring drivers — rather than through React state, because a
- * drag moves it every frame. The decisions live in dock-launcher-state.ts.
+ * drag moves it every frame. The decisions live in dock-launcher-state.ts; the ball and the
+ * fan are drawn by the UI package (`LauncherBall`, `LauncherFan`), and this container holds
+ * their motion, their gestures and what each entry opens.
  */
 import {
   useCallback,
@@ -27,37 +32,35 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from "react";
-import type {
-  CSSProperties,
-  FocusEvent as ReactFocusEvent,
-  KeyboardEvent as ReactKeyboardEvent,
-  ReactNode,
-} from "react";
-import { S } from "../../lib/strings";
-import { GlyphIcon } from "../../components/ui/glyph-icon";
-import { CloseIcon, NAV_ICONS, WORKBENCH_ICON } from "../../components/ui/icons";
-import { toastInfo } from "../../components/ui/toast";
-import { usePrefersReducedMotion } from "../../components/ui/use-reduced-motion";
-import { ICON_SIZE } from "../../lib/icon-scale";
-import { toneDot, toneInk } from "../../lib/tone";
-import { scrollMovesAnchor } from "../../lib/context-menu";
-import { SPRING_DEFAULT, SPRING_MOMENTUM, createSpringDriver } from "../../lib/spring";
-import type { SpringDriver } from "../../lib/spring";
-import { subscribeTerminals, terminalApiSupported } from "../terminal/terminal-list";
-import { openTerminalInDock } from "./dock-terminal";
-import { panelGlyph, panelLabel } from "./panel-meta";
+
 import {
-  PANEL_KINDS,
-  dockVersion,
-  isDockVisible,
-  isNarrow,
-  openPanel,
-  subscribeDock,
-} from "./dock-state";
-import { usePointerDrag } from "./use-pointer-drag";
+  GlyphIcon,
+  ICONS,
+  ICON_SIZE,
+  LauncherBall,
+  LauncherFan,
+  SPRING_DEFAULT,
+  SPRING_MOMENTUM,
+  createSpringDriver,
+  scrollMovesAnchor,
+  usePointerDrag,
+  usePrefersReducedMotion,
+  type SpringDriver,
+} from "@prismshadow/penguin-ui";
+
+import { useSessionPanelOpener } from "./session-panel-opener";
+import { S } from "../../lib/strings";
+import { toneInk } from "../../lib/tone";
+import { useSessionShortcuts } from "./session-shortcuts";
+import { useDockPanels } from "./panel-registry";
+import { dockVersion, isDockVisible, isNarrow, subscribeDock } from "./dock-state";
 import {
   FAN_ENTRY_SIZE,
+  LAUNCHER_BODY_MIN_HEIGHT,
   LAUNCHER_CAPTION_HEIGHT,
   LAUNCHER_SIZE,
   clampLauncherTop,
@@ -70,14 +73,13 @@ import {
   readLauncherRatio,
   shouldShowLauncher,
   subscribeLauncherHidden,
-  writeLauncherHidden,
   writeLauncherRatio,
 } from "./dock-launcher-state";
 
 /**
  * The ball's inset from the body's right edge (px): the ball floats well clear of the edge
  * rather than sitting against it, and that room is what keeps the caption centred. A caption
- * centred under the ball may be up to LAUNCHER_SIZE + 2·EDGE_INSET − 12 ≈ 96px wide before
+ * centred under the ball may be up to LAUNCHER_SIZE + 2·EDGE_INSET − 12 ≈ 108px wide before
  * it touches the body's edge — wider than the longest name it shows ("Hide launcher"), so
  * nothing has to slide sideways to stay inside.
  */
@@ -86,13 +88,6 @@ const EDGE_INSET = 32;
 const DRAG_THRESHOLD = 4;
 /** The fan's exit animation, after which its entries unmount (`.launcher-fan-out` in styles.css). */
 const FAN_EXIT_MS = 140;
-/**
- * Delay between one entry's entrance and the next, the topmost entry first (ms). Short
- * enough that the ring arrives as one shape rather than as a trickle of circles.
- */
-const FAN_STAGGER_MS = 16;
-/** Gap between the ball and its caption (px); the pill takes the rest of LAUNCHER_CAPTION_HEIGHT. */
-const CAPTION_GAP = 4;
 
 export interface DockLauncherProps {
   /** A pending approval inside a subagent: the amber dot rides the ball and the agents entry. */
@@ -101,9 +96,9 @@ export interface DockLauncherProps {
 
 /** Renders the ball while no dock surface holds its room and the user has not put it away. */
 export function DockLauncher({ agentsPending }: DockLauncherProps) {
+  useSessionPanelOpener();
   useSyncExternalStore(subscribeDock, dockVersion);
   useSyncExternalStore(subscribeLauncherHidden, launcherHiddenVersion);
-  const terminalSupported = useSyncExternalStore(subscribeTerminals, terminalApiSupported);
   const narrow = isNarrow();
   const visible = shouldShowLauncher({
     rightDockVisible: isDockVisible("right"),
@@ -112,58 +107,43 @@ export function DockLauncher({ agentsPending }: DockLauncherProps) {
     hidden: readLauncherHidden(),
   });
   if (!visible) return null;
-  return (
-    <LauncherBall
-      agentsPending={agentsPending}
-      terminalSupported={terminalSupported}
-      narrow={narrow}
-    />
-  );
+  return <FloatingLauncher agentsPending={agentsPending} narrow={narrow} />;
 }
 
-interface FanState {
+interface LauncherSpace {
+  bodyHeight: number;
+  bodyWidth: number;
+  listHeight: number;
+}
+
+interface FanState extends LauncherSpace {
   /** "closing" keeps the entries mounted through their exit animation. */
   phase: "open" | "closing";
-  /** The geometry the arc was laid out for, frozen at the moment it opened. */
   top: number;
-  bodyHeight: number;
 }
 
 interface FanEntry {
   key: string;
   label: string;
-  glyph: ReactNode;
+  /** Drawn twice at two sizes: ICON_SIZE.launcherEntry in the fan, ICON_SIZE.launcherBall in the ball while this entry is pointed at. */
+  glyphAt: (size: number) => ReactNode;
   badge: boolean;
   testId: string;
   choose: () => void;
 }
 
-// Every entry's box sits on the ball's centre; --fan-x / --fan-y carry it out to its place
-// on the arc, as both the resting transform and the entrance animation's end state.
-const ENTRY_CLASS =
-  "absolute flex items-center justify-center rounded-full border border-gray-200/80 bg-white/90 text-gray-600 shadow-[0_2px_8px_rgba(0,0,0,0.10)] backdrop-blur-md transition-colors duration-150 hover:bg-white hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-bg)] dark:border-white/10 dark:bg-gray-900/90 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-gray-100";
-
-/**
- * The one always-visible name, under the ball: a small pill on the same glass, with no
- * colour of its own, so it follows the ball's resting-to-hover ink. It reads out whichever
- * entry is hovered or focused, and the launcher's own caption the rest of the time.
- */
-const CAPTION_CLASS =
-  "pointer-events-none absolute whitespace-nowrap rounded-md border border-gray-200/80 bg-white/85 px-1.5 py-0.5 text-[11px] font-medium leading-4 shadow-[0_1px_4px_rgba(0,0,0,0.08)] backdrop-blur-md transition-colors duration-150 dark:border-white/10 dark:bg-gray-900/85";
-
-const BALL_CLASS =
-  "anim-pop relative flex touch-none select-none items-center justify-center rounded-full border border-gray-200/80 text-gray-500 shadow-[0_2px_10px_rgba(0,0,0,0.10)] backdrop-blur-md transition-[background-color,color,opacity,box-shadow] duration-150 hover:bg-white/95 hover:text-gray-800 hover:opacity-100 hover:shadow-[0_4px_16px_rgba(0,0,0,0.14)] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-bg)] dark:border-white/10 dark:text-gray-400 dark:hover:bg-gray-800/95 dark:hover:text-gray-100";
-
-function LauncherBall({
+function FloatingLauncher({
   agentsPending,
-  terminalSupported,
   narrow,
 }: {
   agentsPending: boolean;
-  terminalSupported: boolean;
   /** Below the breakpoint the docks merge, so an entry names no dock and lets the store pick. */
   narrow: boolean;
 }) {
+  // The panels offered here, in registry order (the built-in browser only in the desktop app's
+  // own window): one fan entry each.
+  const panels = useDockPanels();
+  const shortcuts = useSessionShortcuts(panels, narrow ? undefined : "right");
   const reducedMotion = usePrefersReducedMotion();
   const reducedMotionRef = useRef(reducedMotion);
   reducedMotionRef.current = reducedMotion;
@@ -173,7 +153,7 @@ function LauncherBall({
   const fanRef = useRef<HTMLDivElement | null>(null);
   /** The resting position — the stored preference — as a ratio of the body's height. */
   const ratioRef = useRef(readLauncherRatio());
-  const bodyHeightRef = useRef(0);
+  const space = useRef<LauncherSpace>({ bodyHeight: 0, bodyWidth: 0, listHeight: 0 });
   const draggingRef = useRef(false);
   const [dragging, setDragging] = useState(false);
   /** Set by a completed drag so the click the browser fires on release does not toggle the fan. */
@@ -202,10 +182,13 @@ function LauncherBall({
   // --------------------------------------------------------------------------------- fan
   const [fan, setFanState] = useState<FanState | null>(null);
   /**
-   * The entry the pointer or focus is on, read out by the caption under the ball. Null is
-   * nothing pointed at, and the caption falls back to the launcher's own word.
+   * The entry the pointer or focus is on: the caption under the ball reads out its name and the
+   * ball draws its glyph. The key rather than the label, because the ball redraws the same mark
+   * one rung larger than the fan does. Null is nothing pointed at.
    */
-  const [hoveredName, setHoveredName] = useState<string | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  /** The pointer or focus is on the ball itself: it offers to open rather than naming itself. */
+  const [ballActive, setBallActive] = useState(false);
   // Mirrored in a ref so event handlers that fire before the next render read the latest.
   const fanNow = useRef<FanState | null>(null);
   const exitTimer = useRef(0);
@@ -220,14 +203,14 @@ function LauncherBall({
     setFan({
       phase: "open",
       top: drivers.current?.y.value ?? 0,
-      bodyHeight: bodyHeightRef.current,
+      ...space.current,
     });
   }, [setFan]);
 
   /** Folds the fan; `refocus` returns focus to the ball (Esc) so a keyboard user is not stranded. */
   const closeFan = useCallback(
     (refocus: boolean) => {
-      setHoveredName(null);
+      setHoveredKey(null);
       const current = fanNow.current;
       if (current !== null && current.phase === "open") {
         if (reducedMotionRef.current) {
@@ -281,30 +264,64 @@ function LauncherBall({
     };
   }, [fanOpen, closeFan]);
 
-  // ----------------------------------------------------------------------------- caption
-  const captionText = hoveredName ?? S.dock.launcherCaption;
-
-  // The body's height bounds the travel: measured on mount and on every resize, and the
-  // ball re-placed from its stored ratio (unless a drag is holding it) — a taller or
-  // shorter body moves the resting point, and a fan opened for the old geometry folds.
+  // A composer notice, rotation or soft keyboard can change the available space between
+  // opening the shortcuts and choosing one. Keep the ball and its entries in the visible
+  // part of the body, including on browsers where the keyboard only shrinks visualViewport.
   useLayoutEffect(() => {
-    const body = rootRef.current?.parentElement;
+    const root = rootRef.current;
+    const body = root?.parentElement;
     const d = drivers.current;
-    if (!body || !d) return;
-    let lastHeight = -1;
+    if (!root || !body || !d) return;
+    // The transcript and composer share this Session column in both chat layouts.
+    const column = body.parentElement;
+    const viewport = window.visualViewport;
     const place = () => {
-      const height = body.clientHeight;
-      if (height === lastHeight) return;
-      lastHeight = height;
-      bodyHeightRef.current = height;
-      if (!draggingRef.current) d.y.set(launcherTopFromRatio(ratioRef.current, height));
-      closeFan(false);
+      const bounds = body.getBoundingClientRect();
+      const viewportBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const top = Math.max(0, (viewport?.offsetTop ?? 0) - bounds.top);
+      const right = viewport ? Math.max(0, bounds.right - viewport.offsetLeft - viewport.width) : 0;
+      const bottom = Math.max(0, bounds.bottom - viewportBottom);
+      const left = Math.max(0, (viewport?.offsetLeft ?? 0) - bounds.left);
+      const height = Math.max(0, body.clientHeight - top - bottom);
+      const width = Math.max(0, body.clientWidth - left - right);
+      root.style.top = `${top}px`;
+      root.style.right = `${EDGE_INSET + right}px`;
+      // When the transcript cannot even hold the ball and caption, allow the open list
+      // to cover the composer down to the visible bottom of this Session column.
+      const listHeight =
+        height < LAUNCHER_BODY_MIN_HEIGHT && column
+          ? Math.max(
+              height,
+              Math.min(column.getBoundingClientRect().bottom, viewportBottom) - bounds.top - top,
+            )
+          : height;
+      const previous = space.current;
+      if (
+        height === previous.bodyHeight &&
+        width === previous.bodyWidth &&
+        listHeight === previous.listHeight
+      )
+        return;
+      if (height !== previous.bodyHeight && !draggingRef.current) {
+        d.y.set(launcherTopFromRatio(ratioRef.current, height));
+      }
+      space.current = { bodyHeight: height, bodyWidth: width, listHeight };
+      if (fanNow.current?.phase === "open") {
+        setFan({ ...space.current, phase: "open", top: d.y.value });
+      }
     };
     place();
     const observer = new ResizeObserver(place);
     observer.observe(body);
-    return () => observer.disconnect();
-  }, [closeFan]);
+    if (column) observer.observe(column);
+    viewport?.addEventListener("resize", place);
+    viewport?.addEventListener("scroll", place);
+    return () => {
+      observer.disconnect();
+      viewport?.removeEventListener("resize", place);
+      viewport?.removeEventListener("scroll", place);
+    };
+  }, [setFan]);
 
   // -------------------------------------------------------------------------------- drag
 
@@ -317,7 +334,7 @@ function LauncherBall({
     setDragging(false);
     const d = drivers.current;
     if (!d) return;
-    const bodyHeight = bodyHeightRef.current;
+    const bodyHeight = space.current.bodyHeight;
     let top: number;
     if (persist) {
       top = clampLauncherTop(d.y.value, bodyHeight);
@@ -357,7 +374,7 @@ function LauncherBall({
         payload.startTop,
         event.clientX - payload.clientX,
         event.clientY - payload.clientY,
-        bodyHeightRef.current,
+        space.current.bodyHeight,
       );
       d.x.set(x);
       d.y.set(top);
@@ -416,55 +433,64 @@ function LauncherBall({
 
   // ------------------------------------------------------------------------------ render
 
-  // Wide: the launcher stands in for the right dock, so it names that dock. Narrow: the two
-  // render as one merged surface, so it names none and the store lands the tab where the
-  // toolbar's own panel buttons land it.
-  const target = narrow ? undefined : "right";
-  const entries: FanEntry[] = PANEL_KINDS.map((kind) => ({
-    key: kind,
-    label: panelLabel(kind),
-    glyph: panelGlyph(kind, ICON_SIZE.iconButton),
-    badge: kind === "agents" && agentsPending,
-    testId: `dock-launcher-open-${kind}`,
-    // The dock becomes visible with the tab, and the launcher unmounts with it.
-    choose: () => openPanel(kind, target),
-  }));
-  if (terminalSupported) {
-    entries.push({
-      key: "terminal",
-      label: S.terminal.title,
-      glyph: <GlyphIcon d={NAV_ICONS.terminal} size={ICON_SIZE.iconButton} />,
-      badge: false,
-      testId: "dock-launcher-open-terminal",
-      // The dock picker's terminal action: adopt a live shell no conversation holds, or
-      // start one. Async, so the fan folds first.
-      choose: () => {
-        closeFan(false);
-        void openTerminalInDock(target);
-      },
-    });
-  }
-  entries.push({
-    key: "hide",
-    label: S.dock.launcherHide,
-    // The close cross at its own 14px grid — a two-stroke mark aliases when scaled off it —
-    // in the muted ink, so it reads as a lesser thing than the panels above it.
-    glyph: <CloseIcon className={toneInk.muted} />,
-    badge: false,
-    testId: "dock-launcher-hide",
-    // Writing the preference unmounts the launcher under its own click, so the toast is
-    // what is left on screen: it says where the ball comes back from.
+  const entries: FanEntry[] = shortcuts.map((entry) => ({
+    key: entry.key,
+    label: entry.label,
+    glyphAt: (size) => (
+      <GlyphIcon
+        d={entry.glyph}
+        size={size}
+        className={entry.key === "hide" ? toneInk.muted : undefined}
+      />
+    ),
+    badge: entry.key === "agents" && agentsPending,
+    testId: entry.key === "hide" ? "dock-launcher-hide" : `dock-launcher-open-${entry.key}`,
     choose: () => {
       closeFan(false);
-      writeLauncherHidden(true);
-      toastInfo(S.dock.launcherHiddenToast);
+      entry.choose();
     },
-  });
+  }));
 
-  const label = agentsPending ? `${S.dock.launcher} · ${S.dock.launcherPending}` : S.dock.launcher;
-  // Where each entry sits on the arc, for the geometry the fan opened with. The count is
+  // Where each entry sits on the arc in the space available now. The count is
   // the one being rendered, so a terminal appearing or leaving mid-fan re-spreads the arc.
   const slots = fan === null ? [] : fanLayout(fan.top, fan.bodyHeight, entries.length);
+  const listWidth = fan ? fan.bodyWidth - EDGE_INSET - LAUNCHER_SIZE - 16 : 0;
+  const needsList = slots.some(({ x, y }, i) => {
+    const prior = slots[i - 1];
+    return (
+      -x + FAN_ENTRY_SIZE / 2 > listWidth + LAUNCHER_SIZE / 2 ||
+      (prior && Math.hypot(x - prior.x, y - prior.y) < FAN_ENTRY_SIZE)
+    );
+  });
+
+  // What the ball shows, in the one place the states cannot contradict each other: an entry being
+  // pointed at wins, then the ball's own hover — which names what the NEXT CLICK does, not what
+  // the ball is, so an open fan offers to close and a closed one offers to open — and the resting
+  // workbench mark last. A fan merely standing open is not a hover.
+  // List rows already show their names beside the glyph.
+  const hovered = needsList ? null : entries.find((entry) => entry.key === hoveredKey);
+  const ballAction = fanOpen ? S.dock.launcherClose : S.dock.launcherOpen;
+  const captionText = hovered?.label ?? (ballActive ? ballAction : S.dock.launcherCaption);
+  const ballGlyph = hovered ? (
+    hovered.glyphAt(ICON_SIZE.launcherBall)
+  ) : (
+    <GlyphIcon
+      d={ballActive ? (fanOpen ? ICONS.cornersIn : ICONS.cornersOut) : ICONS.tiles}
+      size={ICON_SIZE.launcherBall}
+    />
+  );
+
+  const label = agentsPending ? `${S.dock.launcher} · ${S.dock.launcherPending}` : S.dock.launcher;
+  useLayoutEffect(() => {
+    const list = fanRef.current;
+    const focused = list?.querySelector<HTMLElement>(":focus");
+    if (!needsList || !list || !focused) return;
+    focused.scrollIntoView({ block: "nearest" });
+    const box = list.getBoundingClientRect();
+    const item = focused.getBoundingClientRect();
+    if (item.bottom > box.bottom - 4) list.scrollTop += Math.ceil(item.bottom - (box.bottom - 4));
+    else if (item.top < box.top + 4) list.scrollTop -= Math.ceil(box.top + 4 - item.top);
+  }, [needsList, fan?.listHeight, fan?.bodyWidth]);
 
   return (
     <div
@@ -473,106 +499,72 @@ function LauncherBall({
       data-fan={fan?.phase ?? "closed"}
       onKeyDown={onRootKeyDown}
       onBlur={onRootBlur}
-      className="absolute top-0 z-30"
+      className="absolute top-0 z-window-overlay"
       style={{ right: EDGE_INSET, width: LAUNCHER_SIZE, height: LAUNCHER_SIZE }}
     >
       {fan !== null && (
-        // A zero-size anchor on the ball's centre: the entries are placed by their own
-        // transforms, so nothing here may size or clip the arc.
-        <div
-          ref={fanRef}
-          role="group"
-          aria-label={S.dock.launcherPanels}
-          data-testid="dock-launcher-fan"
-          className="absolute left-1/2 top-1/2 h-0 w-0"
-        >
-          {entries.map((entry, index) => {
-            // One slot per entry by construction; the guard is only the index type's.
-            const slot = slots[index];
-            if (slot === undefined) return null;
-            return (
-              <button
-                key={entry.key}
-                type="button"
-                data-testid={entry.testId}
-                // The glyph carries no text, so the name lives in the accessible name and in
-                // the caption under the ball, which reads out whatever is pointed at. No
-                // tooltip: it would only repeat the caption a few pixels away.
-                aria-label={entry.label}
-                onClick={entry.choose}
-                onMouseEnter={() => setHoveredName(entry.label)}
-                onMouseLeave={() => setHoveredName((name) => (name === entry.label ? null : name))}
-                onFocus={() => setHoveredName(entry.label)}
-                onBlur={() => setHoveredName((name) => (name === entry.label ? null : name))}
-                className={`${ENTRY_CLASS} ${
-                  fan.phase === "closing" ? "launcher-fan-out" : "launcher-fan-in"
-                }`}
-                style={
-                  {
-                    width: FAN_ENTRY_SIZE,
-                    height: FAN_ENTRY_SIZE,
-                    left: -FAN_ENTRY_SIZE / 2,
-                    top: -FAN_ENTRY_SIZE / 2,
-                    transform: "translate(var(--fan-x), var(--fan-y))",
-                    // Entrance runs down the arc from the top; the exit runs all at once.
-                    animationDelay: fan.phase === "closing" ? "0ms" : `${index * FAN_STAGGER_MS}ms`,
-                    "--fan-x": `${slot.x.toFixed(1)}px`,
-                    "--fan-y": `${slot.y.toFixed(1)}px`,
-                  } as CSSProperties
+        <LauncherFan
+          listBounds={
+            needsList
+              ? {
+                  top: 4 - fan.top,
+                  width: Math.max(0, Math.min(220, listWidth)),
+                  maxHeight: Math.max(0, fan.listHeight - 8),
                 }
-              >
-                {entry.glyph}
-                {entry.badge && (
-                  <span
-                    aria-hidden
-                    className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-white dark:ring-gray-950 ${toneDot.attention}`}
-                  />
-                )}
-              </button>
-            );
+              : undefined
+          }
+          fanRef={fanRef}
+          label={S.dock.launcherPanels}
+          phase={fan.phase}
+          entrySize={FAN_ENTRY_SIZE}
+          // One slot per entry by construction; the guard is only the index type's.
+          entries={entries.flatMap((entry, index) => {
+            const slot = slots[index];
+            return slot === undefined
+              ? []
+              : [
+                  {
+                    key: entry.key,
+                    // The glyph carries no text, so the name lives in the accessible name and
+                    // in the caption under the ball, which reads out whatever is pointed at.
+                    label: entry.label,
+                    glyph: entry.glyphAt(ICON_SIZE.launcherEntry),
+                    badge: entry.badge,
+                    testId: entry.testId,
+                    x: slot.x,
+                    y: slot.y,
+                    onChoose: entry.choose,
+                  },
+                ];
           })}
-        </div>
+          onPoint={setHoveredKey}
+          onLeave={(left) => setHoveredKey((key) => (key === left ? null : key))}
+        />
       )}
-      <button
-        ref={ballRef}
-        type="button"
+      <LauncherBall
+        buttonRef={ballRef}
         {...dragProps}
         onClick={onBallClick}
+        onMouseEnter={() => setBallActive(true)}
+        onMouseLeave={() => setBallActive(false)}
+        onFocus={() => setBallActive(true)}
+        onBlur={() => setBallActive(false)}
         // No tooltip: the caption under the ball already says what it opens, and the drag is
         // discovered by dragging.
-        aria-label={label}
+        label={label}
         aria-expanded={fanOpen}
-        data-testid="dock-launcher-ball"
-        style={{ width: LAUNCHER_SIZE, height: LAUNCHER_SIZE }}
-        className={`${BALL_CLASS} ${
-          fanOpen || dragging
-            ? "bg-white/95 text-gray-800 opacity-100 dark:bg-gray-800/95 dark:text-gray-100"
-            : "bg-white/75 opacity-80 dark:bg-gray-900/75"
-        } ${dragging ? "cursor-grabbing" : "cursor-pointer"}`}
-      >
-        <GlyphIcon d={WORKBENCH_ICON} size={ICON_SIZE.sectionMark} />
-        {/* The caption hangs below the ball's circle: the launcher's own word at rest, the
-            pointed-at entry's name while the fan is open. It is the visible readout only —
-            every button carries its own accessible name — so it is hidden from assistive
-            technology and never folded into the ball's. Its height is spelled from the
-            constant the vertical clamp reserves, so the two cannot drift apart. */}
-        <span
-          aria-hidden
-          className={`${CAPTION_CLASS} left-1/2 -translate-x-1/2`}
-          style={{
-            top: LAUNCHER_SIZE + CAPTION_GAP,
-            height: LAUNCHER_CAPTION_HEIGHT - CAPTION_GAP,
-          }}
-        >
-          {captionText}
-        </span>
-        {agentsPending && (
-          <span
-            aria-hidden
-            className={`absolute right-0.5 top-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-gray-950 ${toneDot.attention}`}
-          />
-        )}
-      </button>
+        size={LAUNCHER_SIZE}
+        // Spelled from the constant the vertical clamp reserves, so the two cannot drift apart.
+        captionHeight={LAUNCHER_CAPTION_HEIGHT}
+        glyph={ballGlyph}
+        // The launcher's own word at rest, "open" while the ball itself is pointed at, and the
+        // pointed-at entry's name while the fan is open — the ball drawing that entry's mark
+        // meanwhile.
+        caption={captionText}
+        lit={fanOpen || dragging}
+        dragging={dragging}
+        badge={agentsPending}
+      />
     </div>
   );
 }

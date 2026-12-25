@@ -18,38 +18,49 @@
  * Memory tab — owner-only, like the table edits. The prompt teaches the model to manage
  * task files itself; the toggle never stops the server from firing configured tasks.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import type {
   ScheduleItem,
   SchedulesResponse,
   ScheduleStatus,
 } from "@prismshadow/penguin-server/api";
+import {
+  Badge,
+  Button,
+  ConfirmModal,
+  HelpFold,
+  SettingsEmpty,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  Waiting,
+  toastSuccess,
+  type BadgeStyle,
+} from "@prismshadow/penguin-ui";
+
 import * as api from "../../api/endpoints";
 import { S } from "../../lib/strings";
-import { apiErrorText } from "../../lib/api-error";
 import { formatDateTime } from "../../lib/format";
 import { useProject } from "../../state/project";
-import { Badge, type BadgeTone } from "../../components/ui/badge";
-import { Button } from "../../components/ui/button";
-import { ConfirmModal } from "../../components/ui/confirm-modal";
-import { SettingsEmpty } from "../../components/ui/empty-state";
-import { SkeletonList } from "../../components/ui/skeleton";
-import { toastError, toastSuccess } from "../../components/ui/toast";
-import { AiCreateModal, CreateButtons } from "../ai-create";
-import { ScheduleFormModal } from "../schedules/schedule-form-modal";
-import { ScheduleSuggestions, scheduleExamples } from "../schedules/schedule-suggestions";
-import { toggleBody } from "../schedules/schedule-upsert";
+import { useAgentLocation } from "../../lib/agent-location";
+import { useAgentsOn } from "../../lib/machine-agent-lists";
+import { AiCreateModal, AiCreateButtons } from "../ai-create";
+import { ScheduleFormModal, ScheduleSuggestions, scheduleExamples, toggleBody } from "../schedules";
 import { usePromptInjection } from "./prompt-injection-controls";
-import { HelpFold } from "../../components/ui/help-fold";
+import { toastApiError } from "../../lib/toast-api-error";
+import { failureNode } from "../../lib/failure";
 
-/** Display status → badge tone. */
-const STATUS_TONE: Record<ScheduleStatus, BadgeTone> = {
-  active: "green",
-  disabled: "gray",
-  expired: "amber",
-  done: "brand",
-  missed: "amber",
-  invalid: "red",
+/** Display status → badge. A finished one-off is settled: a neutral tag, solid so it still reads. */
+const STATUS_BADGE: Record<ScheduleStatus, BadgeStyle> = {
+  active: { tone: "success" },
+  disabled: { tone: "neutral" },
+  expired: { tone: "attention" },
+  done: { tone: "neutral", variant: "solid" },
+  missed: { tone: "attention" },
+  invalid: { tone: "danger" },
 };
 
 export function SchedulesTab({
@@ -60,9 +71,12 @@ export function SchedulesTab({
   /** Config writes (toggle / prompt / placeholder insert) happen here directly, so the settings page must refetch its own copy — otherwise a later Prompt-tab save from stale data would silently revert them. */
   onConfigChanged?: () => void;
 }) {
-  const { currentProject, agents, reloadAgents } = useProject();
+  const { currentProject, reloadAgents } = useProject();
   const projectId = currentProject?.projectId ?? null;
   const isOwner = currentProject?.role === "owner";
+  /** The machine the Agent lives on (null: this server), and the Agents that server runs. */
+  const machineId = useAgentLocation();
+  const agents = useAgentsOn(machineId);
   // Prompt-injection controls follow the tab's existing gate: owner-only edits.
   const { applyConfig, toggleCard, alertStrip, promptSection } = usePromptInjection({
     agentId,
@@ -74,7 +88,7 @@ export function SchedulesTab({
 
   const [data, setData] = useState<SchedulesResponse | null>(null);
   // Tab-level error is only the initial list load failure; row/edit actions report via toast.
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ReactNode>(null);
   const [busy, setBusy] = useState(false);
   // Form dialog: non-null means open (editing that row, or null for a new task).
   const [form, setForm] = useState<{ editing: ScheduleItem | null } | null>(null);
@@ -83,22 +97,23 @@ export function SchedulesTab({
   // Name of the task pending deletion confirmation (non-null shows the confirm modal).
   const [deleting, setDeleting] = useState<string | null>(null);
 
+  // A read after a change refreshes in place: the table on screen stays until the answer
+  // replaces it, so a toggle or a delete never drops the tab back to its wait.
   const load = useCallback(async () => {
     if (!projectId || !agentId) return;
-    setData(null);
     setError(null);
     try {
       // The injection controls' state loads in parallel with the tab's own table.
       const [schedules, configView] = await Promise.all([
-        api.listSchedules(projectId, agentId),
-        api.getAgentConfig(projectId, agentId),
+        api.listSchedules(projectId, agentId, machineId),
+        api.getAgentConfig(projectId, agentId, machineId),
       ]);
       setData(schedules);
       applyConfig(configView.config);
     } catch (e) {
-      setError(apiErrorText(e));
+      setError(failureNode(e, { what: "an Agent's schedules could not be loaded" }));
     }
-  }, [projectId, agentId, applyConfig]);
+  }, [projectId, agentId, machineId, applyConfig]);
 
   useEffect(() => {
     void load();
@@ -107,7 +122,7 @@ export function SchedulesTab({
   /** After a create, update or delete: the table, and the agent card's schedule count. */
   const changed = () => {
     void load();
-    void reloadAgents();
+    if (machineId === null) void reloadAgents();
   };
 
   /** Toggle: whole-file-replace semantics — resend original fields, only flip enabled. */
@@ -115,11 +130,17 @@ export function SchedulesTab({
     if (!projectId) return;
     setBusy(true);
     try {
-      await api.updateSchedule(projectId, agentId, item.name, toggleBody(item, !item.enabled));
+      await api.updateSchedule(
+        projectId,
+        agentId,
+        item.name,
+        toggleBody(item, !item.enabled),
+        machineId,
+      );
       toastSuccess(item.enabled ? S.schedule.toastDisabled : S.schedule.toastEnabled);
       await load();
     } catch (e) {
-      toastError(apiErrorText(e));
+      toastApiError(e);
     } finally {
       setBusy(false);
     }
@@ -130,11 +151,11 @@ export function SchedulesTab({
     if (!projectId || deleting === null) return;
     setBusy(true);
     try {
-      await api.deleteSchedule(projectId, agentId, deleting);
+      await api.deleteSchedule(projectId, agentId, deleting, machineId);
       if (form?.editing?.name === deleting) setForm(null);
       changed();
     } catch (e) {
-      toastError(apiErrorText(e));
+      toastApiError(e);
     } finally {
       setBusy(false);
       setDeleting(null);
@@ -160,17 +181,20 @@ export function SchedulesTab({
 
       {/* Create entry point at the head of the table, right-aligned (the skills tab's slot): the
           two buttons offer the AI path and the form side by side; a member, who cannot write
-          files here, gets the AI button alone — asking the agent is a message, not a write. */}
-      <div className="flex justify-end">
-        <CreateButtons
-          size="sm"
-          onAi={() => openAi("")}
-          {...(isOwner ? { onManual: () => setForm({ editing: null }) } : {})}
-        />
-      </div>
+          files here, gets the AI button alone — asking the agent is a message, not a write. It
+          arrives with the switch above it, so neither moves the other. */}
+      {data !== null && (
+        <div className="flex justify-end">
+          <AiCreateButtons
+            size="sm"
+            onAi={() => openAi("")}
+            {...(isOwner ? { onManual: () => setForm({ editing: null }) } : {})}
+          />
+        </div>
+      )}
 
       {data === null ? (
-        <SkeletonList rows={4} />
+        error === null && <Waiting rows={4} />
       ) : schedules.length === 0 ? (
         <div className="space-y-4">
           <SettingsEmpty>{S.schedule.empty}</SettingsEmpty>
@@ -178,106 +202,104 @@ export function SchedulesTab({
           <ScheduleSuggestions mode="agent" onPick={openAi} />
         </div>
       ) : (
-        <div className="overflow-x-auto overflow-y-clip rounded-md border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-          <table className="w-full min-w-[720px] text-left text-sm">
-            <thead>
-              <tr className="border-b border-gray-200 bg-gray-50/80 text-xs text-gray-500 dark:border-gray-800 dark:bg-gray-900">
-                <th className="whitespace-nowrap px-3 py-2.5">{S.common.name}</th>
-                <th className="whitespace-nowrap px-3 py-2.5">{S.schedule.colStatus}</th>
-                <th className="whitespace-nowrap px-3 py-2.5">{S.schedule.colPeriod}</th>
-                <th className="whitespace-nowrap px-3 py-2.5">{S.schedule.colTarget}</th>
-                <th className="whitespace-nowrap px-3 py-2.5">{S.schedule.colFireTimes}</th>
-                <th className="whitespace-nowrap px-3 py-2.5">{S.schedule.colQueued}</th>
-                {isOwner && <th className="px-3 py-2.5" />}
-              </tr>
-            </thead>
-            <tbody>
-              {schedules.map((item) => (
-                <tr
-                  key={item.name}
-                  className="border-b border-gray-100 transition-colors duration-150 last:border-b-0 hover:bg-gray-50 dark:border-gray-800/60 dark:hover:bg-gray-800/40"
+        <Table tableClassName="min-w-[720px]">
+          <TableHead>
+            <TableHeaderCell>{S.common.name}</TableHeaderCell>
+            <TableHeaderCell>{S.schedule.colStatus}</TableHeaderCell>
+            <TableHeaderCell>{S.schedule.colPeriod}</TableHeaderCell>
+            <TableHeaderCell>{S.schedule.colTarget}</TableHeaderCell>
+            <TableHeaderCell>{S.schedule.colFireTimes}</TableHeaderCell>
+            <TableHeaderCell>{S.schedule.colQueued}</TableHeaderCell>
+            {isOwner && <TableHeaderCell />}
+          </TableHead>
+          <TableBody>
+            {schedules.map((item) => (
+              <TableRow key={item.name}>
+                {/* Long text columns truncate with the full value on hover instead of wrapping. */}
+                <TableCell
+                  className="max-w-40 truncate font-mono text-xs"
+                  data-tooltip={item.name}
+                  data-tooltip-content="code"
                 >
-                  {/* Long text columns truncate with the full value on hover instead of wrapping. */}
-                  <td className="max-w-40 truncate px-3 py-2 font-mono text-xs" title={item.name}>
-                    {item.name}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    {/* invalid reason is folded into the hover title. */}
-                    <span title={item.invalidReason}>
-                      <Badge tone={STATUS_TONE[item.status]}>
-                        {S.schedule.statusNames[item.status] ?? item.status}
-                      </Badge>
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-                    {item.period !== undefined ? (
-                      <span className="font-mono">{item.period}</span>
-                    ) : (
-                      S.schedule.once
-                    )}
-                  </td>
-                  <td
-                    className="max-w-36 truncate px-3 py-2 text-xs text-gray-500 dark:text-gray-400"
-                    title={item.sessionId}
-                  >
-                    {item.sessionId !== undefined ? (
-                      <span className="font-mono">{item.sessionId}</span>
-                    ) : (
-                      S.schedule.newSession
-                    )}
-                  </td>
-                  {/* Deliberate two-line stack — top: next fire time; bottom: last fired time
-                      (both show — when absent); nowrap keeps each line whole. */}
-                  <td className="whitespace-nowrap px-3 py-2 text-xs">
-                    <span className="block text-gray-600 dark:text-gray-300">
-                      {item.nextFireAt ? formatDateTime(item.nextFireAt) : "—"}
-                    </span>
-                    <span className="block text-gray-400 dark:text-gray-500">
-                      {item.lastFiredAt ? formatDateTime(item.lastFiredAt) : "—"}
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    {item.queued && <Badge tone="brand">{S.schedule.queued}</Badge>}
-                  </td>
-                  {isOwner && (
-                    <td className="whitespace-nowrap px-3 py-2 text-right">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={() => void toggle(item)}
-                      >
-                        {item.enabled ? S.schedule.disable : S.schedule.enable}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={() => setForm({ editing: item })}
-                      >
-                        {S.common.edit}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={() => setDeleting(item.name)}
-                      >
-                        {S.common.delete}
-                      </Button>
-                    </td>
+                  {item.name}
+                </TableCell>
+                <TableCell nowrap>
+                  {/* invalid reason is folded into the hover title. */}
+                  <span data-tooltip={item.invalidReason} data-tooltip-extra>
+                    <Badge {...STATUS_BADGE[item.status]}>
+                      {S.schedule.statusNames[item.status] ?? item.status}
+                    </Badge>
+                  </span>
+                </TableCell>
+                <TableCell nowrap className="text-xs text-gray-500 dark:text-gray-400">
+                  {item.period !== undefined ? (
+                    <span className="font-mono">{item.period}</span>
+                  ) : (
+                    S.schedule.once
                   )}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                </TableCell>
+                <TableCell
+                  className="max-w-36 truncate text-xs text-gray-500 dark:text-gray-400"
+                  data-tooltip={item.sessionId}
+                  data-tooltip-content="text"
+                >
+                  {item.sessionId !== undefined ? (
+                    <span className="font-mono">{item.sessionId}</span>
+                  ) : (
+                    S.schedule.newSession
+                  )}
+                </TableCell>
+                {/* Deliberate two-line stack — top: next fire time; bottom: last fired time
+                    (both show — when absent); nowrap keeps each line whole. */}
+                <TableCell nowrap className="text-xs">
+                  <span className="block text-gray-600 dark:text-gray-300">
+                    {item.nextFireAt ? formatDateTime(item.nextFireAt) : "—"}
+                  </span>
+                  <span className="block text-gray-400 dark:text-gray-500">
+                    {item.lastFiredAt ? formatDateTime(item.lastFiredAt) : "—"}
+                  </span>
+                </TableCell>
+                <TableCell nowrap>
+                  {item.queued && <Badge variant="solid">{S.schedule.queued}</Badge>}
+                </TableCell>
+                {isOwner && (
+                  <TableCell align="right" nowrap>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => void toggle(item)}
+                    >
+                      {item.enabled ? S.schedule.disable : S.schedule.enable}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => setForm({ editing: item })}
+                    >
+                      {S.common.edit}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => setDeleting(item.name)}
+                    >
+                      {S.common.delete}
+                    </Button>
+                  </TableCell>
+                )}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
       )}
 
       {invalidFiles.length > 0 && (
         <div className="text-xs text-red-600 dark:text-red-400">
           <p className="font-medium">{S.schedule.invalidFiles}</p>
-          <ul className="mt-0.5 space-y-0.5 font-mono">
+          <ul className="mt-0.5 space-y-1 font-mono">
             {invalidFiles.map((f) => (
               <li key={f.name}>
                 {f.name}: {f.error}
@@ -309,6 +331,7 @@ export function SchedulesTab({
         examples={scheduleExamples("agent")}
         tail={S.schedule.aiCreateTail(agentId)}
         agents={agents}
+        machineId={machineId}
       />
 
       {/* Delete confirmation (shared ConfirmModal, same pattern as Vault / Agent deletion). */}
@@ -318,6 +341,8 @@ export function SchedulesTab({
         busy={busy}
         onClose={() => setDeleting(null)}
         onConfirm={() => void confirmRemove()}
+        confirmLabel={S.common.delete}
+        cancelLabel={S.common.cancel}
       >
         <p className="text-sm text-gray-600 dark:text-gray-300">
           {deleting !== null ? S.schedule.deleteConfirm(deleting) : ""}

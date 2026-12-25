@@ -1,25 +1,36 @@
 /**
  * Commander's parse failures, driven through `cli()`: the raw English line is gone, what
  * the user reads is one localized sentence plus the failing command's own usage — for a
- * positional (`logs`, once its argument is required again by `schedule rm`) and for a
- * flag (`schedule add`), in both locales. Exit codes stay commander's.
+ * positional (`schedule rm`), for a flag (`schedule add`) and for an unknown option on a
+ * grouped subcommand (`session ls`), in both locales. Exit codes stay commander's.
  */
 import { Command } from "commander";
+import { mkdtemp, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cli } from "../src/index.js";
-import { getMessages } from "../src/i18n.js";
+import { getMessages } from "@prismshadow/penguin-server/cli";
 import { commandForArgv } from "../src/usage-error.js";
 
 let stdout: string[];
 let stderr: string[];
 let outSpy: { mockRestore(): void };
 let errSpy: { mockRestore(): void };
-let priorLang: string | undefined;
+let priorEnv: NodeJS.ProcessEnv;
+let tmpHome: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   stdout = [];
   stderr = [];
-  priorLang = process.env.PENGUIN_LANG;
+  priorEnv = process.env;
+  tmpHome = await mkdtemp(join(tmpdir(), "penguin-test-"));
+  process.env = {
+    ...priorEnv,
+    PENGUIN_HOME: tmpHome,
+  };
+  delete process.env.PENGUIN_API_URL;
+  delete process.env.PENGUIN_API_TOKEN;
   outSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
     stdout.push(String(chunk));
     return true;
@@ -29,11 +40,11 @@ beforeEach(() => {
     return true;
   });
 });
-afterEach(() => {
+afterEach(async () => {
   outSpy.mockRestore();
   errSpy.mockRestore();
-  if (priorLang === undefined) delete process.env.PENGUIN_LANG;
-  else process.env.PENGUIN_LANG = priorLang;
+  process.env = priorEnv;
+  await rm(tmpHome, { recursive: true, force: true });
 });
 
 const err = () => stderr.join("");
@@ -84,9 +95,9 @@ describe("unknown option and unknown command", () => {
       const t = getMessages(lang);
 
       stderr.length = 0;
-      expect(await cli(["ls", "--nope"])).toBe(1);
+      expect(await cli(["session", "ls", "--nope"])).toBe(1);
       expect(err()).toContain(t.usage.unknownOption("--nope"));
-      expect(err()).toContain("penguin ls");
+      expect(err()).toContain("penguin session ls");
 
       stderr.length = 0;
       expect(await cli(["nosuchthing"])).toBe(1);

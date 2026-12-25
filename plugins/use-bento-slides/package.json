@@ -1,21 +1,45 @@
 {
   "name": "@penguinharness/use-bento-slides",
-  "version": "0.2.11",
-  "description": "Create and edit Bento presentations \u2014 self-contained .bento.html decks whose document is JSON. Use whenever the user wants a slide deck or presentation: from scratch, from source material, or by improving an existing file.",
+  "version": "0.2.26",
+  "description": "Bento slide decks: the Slides workbench, where you edit a deck while the Agent edits the same deck and both sides' edits are kept, and a Skill that authors decks there or as self-contained .bento.html files.",
+  "keywords": [
+    "penguin-plugin",
+    "penguinharness",
+    "skills",
+    "workbench",
+    "slides",
+    "presentation"
+  ],
   "license": "Apache-2.0",
+  "author": {
+    "name": "Prism-Shadow",
+    "url": "https://github.com/Prism-Shadow"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Prism-Shadow/penguin-harness.git",
     "directory": "plugins/use-bento-slides"
   },
   "files": [
-    "plugin.json",
     "icon.svg",
     "skills",
+    "workbenches",
     "hooks",
-    "LICENSE"
+    "ifaces.json",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md",
+    "README.zh.md"
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "build": "node ../../scripts/gen-ifaces.mjs --project tsconfig.json --out ifaces.json"
+  },
+  "devDependencies": {
+    "@prismshadow/penguin-core": "workspace:*",
+    "@prismshadow/skills": "workspace:*",
+    "vitest": "^4.1.12"
   }
 }

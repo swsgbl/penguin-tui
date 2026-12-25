@@ -12,10 +12,14 @@ import {
   assistantText,
   compactionBegin,
   compactionEnd,
+  hookEvent,
   imageUrlMessage,
   requestBegin,
   requestEnd,
   sessionMeta,
+  sessionUpdate,
+  taskBegin,
+  taskEnd,
   thinkingMessage,
   tokenUsage,
   toolCall,
@@ -23,7 +27,7 @@ import {
   toolListReady,
   userText,
 } from "@prismshadow/penguin-core";
-import type { OmniMessage, SessionMetaPayload, ToolDefinition } from "@prismshadow/penguin-core";
+import type { AmspRecord, SessionMetaPayload, ToolDefinition } from "@prismshadow/penguin-core";
 import {
   buildContextBreakdown,
   compactionThresholdFor,
@@ -43,6 +47,7 @@ function metaPayload(systemPrompt: string): SessionMetaPayload {
     system_prompt: systemPrompt,
     agent_state: `/data/${P}/agents/${A}`,
     workspace: "/data/ws",
+    source: "user",
   };
 }
 
@@ -60,7 +65,7 @@ describe("buildContextBreakdown", () => {
       thinkingMessage("the config lives in the workspace root"),
       assistantText("reading it now"),
       toolCall({ name: "read_file", arguments: '{"path":"config.toml"}', toolCallId: "c1" }),
-      toolCallOutput({ output: "port = 8080", toolCallId: "c1" }),
+      toolCallOutput({ output: "port = 8080", toolCallId: "c1", status: "completed" }),
     ]);
 
     expect(b.systemPrompt).toBe(approximateTokens("You are a helpful agent."));
@@ -100,23 +105,23 @@ describe("buildContextBreakdown", () => {
   });
 
   it("ranks tools by their calls plus their results, capped at five", () => {
-    const messages: OmniMessage[] = [];
+    const messages: AmspRecord[] = [];
     // Sizes are engineered so the ranking is unambiguous: exec_command's single result dwarfs
     // everything else, and read_file's three small calls still beat the one-off tools.
     messages.push(
       toolCall({ name: "exec_command", arguments: "{}", toolCallId: "e1" }),
-      toolCallOutput({ output: "x".repeat(4000), toolCallId: "e1" }),
+      toolCallOutput({ output: "x".repeat(4000), toolCallId: "e1", status: "completed" }),
     );
     for (let i = 0; i < 3; i++) {
       messages.push(
         toolCall({ name: "read_file", arguments: "{}", toolCallId: `r${i}` }),
-        toolCallOutput({ output: "y".repeat(400), toolCallId: `r${i}` }),
+        toolCallOutput({ output: "y".repeat(400), toolCallId: `r${i}`, status: "completed" }),
       );
     }
     for (const name of ["grep", "write_file", "list_dir", "web_fetch"]) {
       messages.push(
         toolCall({ name, arguments: "{}", toolCallId: `${name}-1` }),
-        toolCallOutput({ output: "z".repeat(40), toolCallId: `${name}-1` }),
+        toolCallOutput({ output: "z".repeat(40), toolCallId: `${name}-1`, status: "completed" }),
       );
     }
 
@@ -135,23 +140,23 @@ describe("buildContextBreakdown", () => {
       sessionMeta(metaPayload("prompt")),
       // Three spellings of one file: relative, explicitly relative, absolute inside the Workspace.
       toolCall({ name: "read_file", arguments: '{"file_path":"src/a.ts"}', toolCallId: "a1" }),
-      toolCallOutput({ output: "x".repeat(4000), toolCallId: "a1" }),
+      toolCallOutput({ output: "x".repeat(4000), toolCallId: "a1", status: "completed" }),
       toolCall({
         name: "edit_file",
         arguments: '{"file_path":"./src/a.ts","old_string":"1","new_string":"2"}',
         toolCallId: "a2",
       }),
-      toolCallOutput({ output: "edited", toolCallId: "a2" }),
+      toolCallOutput({ output: "edited", toolCallId: "a2", status: "completed" }),
       toolCall({
         name: "write_file",
         arguments: '{"file_path":"/data/ws/src/a.ts","content":"3"}',
         toolCallId: "a3",
       }),
-      toolCallOutput({ output: "written", toolCallId: "a3" }),
+      toolCallOutput({ output: "written", toolCallId: "a3", status: "completed" }),
       toolCall({ name: "read_file", arguments: '{"file_path":"README.md"}', toolCallId: "r1" }),
-      toolCallOutput({ output: "y".repeat(400), toolCallId: "r1" }),
+      toolCallOutput({ output: "y".repeat(400), toolCallId: "r1", status: "completed" }),
       toolCall({ name: "read_file", arguments: '{"file_path":"README.md"}', toolCallId: "r2" }),
-      toolCallOutput({ output: "y".repeat(400), toolCallId: "r2" }),
+      toolCallOutput({ output: "y".repeat(400), toolCallId: "r2", status: "completed" }),
     ]);
     expect(b.topFiles.map((f) => f.path)).toEqual([path.join("src", "a.ts"), "README.md"]);
     expect(b.topFiles[0]!.ops).toEqual({ read: 1, edit: 1, write: 1 });
@@ -171,7 +176,7 @@ describe("buildContextBreakdown", () => {
         arguments: JSON.stringify({ file_path: filePath }),
         toolCallId: id,
       }),
-      toolCallOutput({ output: "1", toolCallId: id }),
+      toolCallOutput({ output: "1", toolCallId: id, status: "completed" }),
     ];
     const b = buildContextBreakdown([
       sessionMeta(metaPayload("prompt")),
@@ -195,13 +200,13 @@ describe("buildContextBreakdown", () => {
     const b = buildContextBreakdown([
       sessionMeta(metaPayload("prompt")),
       toolCall({ name: "read_file", arguments: "{", toolCallId: "x1" }),
-      toolCallOutput({ output: "…", toolCallId: "x1" }),
+      toolCallOutput({ output: "…", toolCallId: "x1", status: "completed" }),
       toolCall({ name: "read_file", arguments: "{}", toolCallId: "x2" }),
-      toolCallOutput({ output: "…", toolCallId: "x2" }),
+      toolCallOutput({ output: "…", toolCallId: "x2", status: "completed" }),
       toolCall({ name: "edit_file", arguments: '{"file_path":""}', toolCallId: "x3" }),
       toolCall({ name: "write_file", arguments: '{"file_path":7}', toolCallId: "x4" }),
       toolCall({ name: "exec_command", arguments: '{"file_path":"src/a.ts"}', toolCallId: "x5" }),
-      toolCallOutput({ output: "…", toolCallId: "x5" }),
+      toolCallOutput({ output: "…", toolCallId: "x5", status: "completed" }),
     ]);
     expect(b.topFiles).toEqual([]);
     // The calls still count as tool traffic: only the file attribution is dropped.
@@ -210,7 +215,7 @@ describe("buildContextBreakdown", () => {
   });
 
   it("names at most five files", () => {
-    const messages: OmniMessage[] = [sessionMeta(metaPayload("prompt"))];
+    const messages: AmspRecord[] = [sessionMeta(metaPayload("prompt"))];
     for (let i = 0; i < 6; i++) {
       messages.push(
         toolCall({
@@ -218,7 +223,11 @@ describe("buildContextBreakdown", () => {
           arguments: JSON.stringify({ file_path: `f${i}.ts` }),
           toolCallId: `f${i}`,
         }),
-        toolCallOutput({ output: "z".repeat(100 * (i + 1)), toolCallId: `f${i}` }),
+        toolCallOutput({
+          output: "z".repeat(100 * (i + 1)),
+          toolCallId: `f${i}`,
+          status: "completed",
+        }),
       );
     }
     const b = buildContextBreakdown(messages);
@@ -240,8 +249,8 @@ describe("buildContextBreakdown", () => {
   });
 
   it("excludes the compaction request's own messages from the composition", () => {
-    const base: OmniMessage[] = [userText("hi"), assistantText("hello")];
-    const withCompaction: OmniMessage[] = [
+    const base: AmspRecord[] = [userText("hi"), assistantText("hello")];
+    const withCompaction: AmspRecord[] = [
       ...base,
       compactionBegin({ reason: "context", mode: "summarize", context: 1000, turns: 4 }),
       requestBegin(),
@@ -267,6 +276,58 @@ describe("buildContextBreakdown", () => {
       compactionEnd({ reason: "manual", mode: "summarize", status: "completed" }),
     ]);
     expect(b.contextClosed).toBe(true);
+  });
+
+  it("keeps the context closed when the Task records written after the compaction follow it", () => {
+    // The Task that ended on the compaction closes, and the next one opens, in this shard:
+    // Task records never open the next file.
+    const b = buildContextBreakdown([
+      taskBegin(),
+      userText("hi"),
+      compactionBegin({ reason: "context", mode: "summarize", context: 1000, turns: 4 }),
+      compactionEnd({ reason: "context", mode: "summarize", status: "completed" }),
+      taskEnd(),
+      taskBegin(),
+    ]);
+    expect(b.contextClosed).toBe(true);
+  });
+
+  it("keeps the context closed when a stop hook's record follows the compaction", () => {
+    const b = buildContextBreakdown([
+      userText("hi"),
+      compactionBegin({ reason: "context", mode: "summarize", context: 1000, turns: 4 }),
+      compactionEnd({ reason: "context", mode: "summarize", status: "completed" }),
+      hookEvent({ hook: "stop", name: "goal", output: { round: 2 } }),
+      taskEnd(),
+    ]);
+    expect(b.contextClosed).toBe(true);
+  });
+
+  it("reports contextClosed for a shard a completed switch left with its session_update pending", () => {
+    // No compaction: the switch left a context whose model could not be reached.
+    const b = buildContextBreakdown([
+      userText("hi"),
+      requestBegin(),
+      assistantText("hello"),
+      requestEnd("completed"),
+      taskEnd(),
+      sessionUpdate({ provider: "openai", model_id: "gpt-5.2" }),
+    ]);
+    expect(b.contextClosed).toBe(true);
+  });
+
+  it("reopens once a request_begin follows the closing point", () => {
+    const b = buildContextBreakdown([
+      userText("hi"),
+      compactionBegin({ reason: "manual", mode: "summarize", context: 1000, turns: 4 }),
+      compactionEnd({ reason: "manual", mode: "summarize", status: "completed" }),
+      sessionUpdate({ provider: "openai", model_id: "gpt-5.2" }),
+      userText("next"),
+      requestBegin(),
+      assistantText("sure"),
+      requestEnd("completed"),
+    ]);
+    expect(b.contextClosed).toBe(false);
   });
 });
 
@@ -321,8 +382,9 @@ describe("TraceService.contextBreakdown", () => {
 
 describe("compactionThresholdFor", () => {
   it("caps the configured threshold at what the window leaves room for", () => {
-    // 2048 tokens of headroom: the compaction request's own prompt and summary have to fit.
-    expect(compactionThresholdFor(256_000, 200_000)).toBe(197_952);
+    // An eighth of a 200k window stays free under it: the turn's pending outputs, the compaction
+    // request's own prompt and the summary have to fit.
+    expect(compactionThresholdFor(256_000, 200_000)).toBe(175_000);
     // Configured below the cap: taken as configured.
     expect(compactionThresholdFor(100_000, 1_000_000)).toBe(100_000);
   });
@@ -332,7 +394,7 @@ describe("compactionThresholdFor", () => {
   });
 
   it("derives from the assumed window when the model configures none", () => {
-    expect(compactionThresholdFor(256_000, undefined)).toBe(125_952);
+    expect(compactionThresholdFor(256_000, undefined)).toBe(112_000);
   });
 
   it("has nothing to mark when compaction is off or the threshold is not inside the window", () => {

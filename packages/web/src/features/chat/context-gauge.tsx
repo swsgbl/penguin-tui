@@ -1,5 +1,7 @@
 /**
- * Context usage gauge in the composer toolbar, and the composition panel behind it.
+ * Context usage gauge in the composer toolbar, and the composition panel behind it. The ring is
+ * the UI package's `ContextRing`; this module decides what it fills against, names it, and opens
+ * the panel from it.
  *
  * The resting state is the ring alone: a **single-colour** indicator of total occupancy (no
  * bucketing), turning amber past 80% and red past 95%. The exact `used/basis` figures are not
@@ -42,7 +44,11 @@
  * derivation, so they differ only when the Agent's config changed after this page loaded. The
  * parts subdivide the filled run; their exact shares are the legend's job, since at low
  * occupancy the run is only a few pixels wide. Hovering a segment or its legend row links the
- * two: the row lights up and the other segments fade.
+ * two: the row lights up and the other segments fade, and clicking either pins that link until
+ * it is clicked again or another part is picked — the pinned legend row carries a ring as well
+ * as the wash, so it does not read as a hover that happened to stay. The stretch past the
+ * cutter is hatched rather than plain: it is room the model has but compaction fires before the
+ * Session can use, and it follows the pending value while the cutter is dragged.
  *
  * The cutter is also the control that moves the threshold. Dragging it (or focusing it and
  * using the arrow keys) proposes a value on a 1,000-token lattice, and the release opens a
@@ -60,14 +66,19 @@
  * streaming reply leaves it open. It opens upward on its own: the composer sits at the bottom of
  * the page, so there is never room below.
  */
-import { useEffect, useId, useRef, useState } from "react";
-import type { RefObject } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
+
 import { createPortal } from "react-dom";
 import type { SessionContextResponse } from "@prismshadow/penguin-server/api";
+import {
+  ConfirmModal,
+  ContextRing,
+  Input,
+  Legend,
+  usePointerDrag,
+  usePortalPanel,
+} from "@prismshadow/penguin-ui";
 import { getSessionContext } from "../../api/endpoints";
-import { ConfirmModal } from "../../components/ui/confirm-modal";
-import { Input } from "../../components/ui/input";
-import { usePortalPanel } from "../../components/ui/use-portal-panel";
 import {
   MIN_COMPACTION_THRESHOLD,
   THRESHOLD_STEP,
@@ -80,10 +91,8 @@ import {
 } from "../../lib/context";
 import { formatPercent, humanizeTokens } from "../../lib/format";
 import { S } from "../../lib/strings";
-import { toneInk } from "../../lib/tone";
-import { usePointerDrag } from "../dock/use-pointer-drag";
-import { contextComposition } from "./context-parts";
-import type { ContextPartKey } from "./context-parts";
+import { failureNode } from "../../lib/failure";
+import { contextComposition, type ContextPartKey } from "./context-parts";
 
 /**
  * Panel geometry. The width is applied inline rather than as a `w-*` class because the same
@@ -115,7 +124,9 @@ const CUTTER_HIT_PX = 14;
 const ARROW_MULTIPLIER = 10;
 
 type PanelState =
-  { status: "loading" } | { status: "failed" } | { status: "ready"; data: SessionContextResponse };
+  | { status: "loading" }
+  | { status: "failed"; failure: ReactNode }
+  | { status: "ready"; data: SessionContextResponse };
 
 /** Which Top 5 the panel's ranking lists. */
 type RankingView = "tools" | "files";
@@ -213,70 +224,26 @@ export function ContextGauge({
     }
   };
 
-  const color =
-    unknown || pct <= 0.8
-      ? "text-gray-400 dark:text-gray-500"
-      : pct > 0.95
-        ? toneInk.danger
-        : toneInk.attention;
   // The ring draws no numbers, so its accessible name carries them: the ratio AND the figures it
   // was computed from, which is all the subagent composer's panel-less ring can offer.
   const usageText = unknown
     ? S.chat.contextUnknown
     : `${S.chat.contextUsage} ${Math.round(pct * 100)}% · ${humanizeTokens(now)}/${humanizeTokens(basis)}`;
-  const R = 5;
-  const C = 2 * Math.PI * R;
-  const gauge = (
-    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden className="block shrink-0">
-      <circle
-        cx="7"
-        cy="7"
-        r={R}
-        fill="none"
-        stroke="currentColor"
-        strokeOpacity="0.25"
-        strokeWidth="2"
-      />
-      <circle
-        cx="7"
-        cy="7"
-        r={R}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeDasharray={`${C * pct} ${C}`}
-        transform="rotate(-90 7 7)"
-      />
-    </svg>
-  );
-  // Same box as every other icon control on this toolbar (h-8 w-8, matching the model selector
-  // and the send button): a 14px ring in a 23px hit area sat visibly short of its neighbours.
-  const shell = `flex h-8 w-8 shrink-0 items-center justify-center ${color}`;
 
   if (sessionId === undefined) {
-    return (
-      <span title={usageText} aria-label={usageText} role="img" className={shell}>
-        {gauge}
-      </span>
-    );
+    return <ContextRing ratio={pct} unknown={unknown} label={usageText} />;
   }
   return (
     <>
-      {/* Hover paints only a background, not the ink its neighbours also change: the ring's colour
-          is the warning ladder, and a hover tone would overwrite the very thing it reports. */}
-      <button
+      <ContextRing
         ref={triggerRef}
-        type="button"
-        title={usageText}
-        aria-label={usageText}
-        aria-expanded={open}
-        aria-controls={panelId}
+        ratio={pct}
+        unknown={unknown}
+        label={usageText}
+        expanded={open}
+        controls={panelId}
         onClick={() => (open ? closePanel() : setOpen(true))}
-        className={`${shell} rounded-md transition-colors duration-150 hover:bg-gray-100 dark:hover:bg-gray-800`}
-      >
-        {gauge}
-      </button>
+      />
       {open &&
         position &&
         createPortal(
@@ -294,7 +261,7 @@ export function ContextGauge({
               maxWidth: PANEL_MAX_WIDTH,
               maxHeight: PANEL_MAX_HEIGHT,
             }}
-            className="anim-pop z-[60] overflow-y-auto rounded-md border border-gray-200 bg-white p-2.5 text-xs shadow-lg dark:border-gray-700 dark:bg-gray-900"
+            className="anim-pop z-popover overflow-y-auto rounded-md border border-gray-200 bg-white p-3 text-xs shadow-lg dark:border-gray-700 dark:bg-gray-900"
           >
             <ContextPanel
               sessionId={sessionId}
@@ -367,6 +334,13 @@ function ContextPanel({
   // below. One piece of state for both lists, so a hovered ranking row cannot also dim the bar
   // it has no segment in.
   const [hovered, setHovered] = useState<string | null>(null);
+  // A click pins a part's highlight — the segment and its legend row together — until the
+  // same part is clicked again or another one is picked, so a reader can hold a highlight
+  // while moving the pointer elsewhere; a hover still wins while it lasts.
+  const [pinned, setPinned] = useState<string | null>(null);
+  const togglePinned = (key: string): void =>
+    setPinned((current) => (current === key ? null : key));
+  const lit = hovered ?? pinned;
   const [ranking, setRanking] = useState<RankingView>(lastRankingView);
   const pickRanking = (view: RankingView) => {
     lastRankingView = view;
@@ -379,8 +353,16 @@ function ContextPanel({
       (data) => {
         if (!cancelled) setState({ status: "ready", data });
       },
-      () => {
-        if (!cancelled) setState({ status: "failed" });
+      (err: unknown) => {
+        if (!cancelled) {
+          setState({
+            status: "failed",
+            failure: failureNode(err, {
+              text: S.chat.contextBreakdownFailed,
+              what: "the context composition could not be read",
+            }),
+          });
+        }
       },
     );
     return () => {
@@ -409,7 +391,14 @@ function ContextPanel({
   // rather than zero, so both render `—` instead of describing a context that no longer exists.
   const unmeasured = unknown || data?.contextClosed === true;
   const composition = data === null ? null : contextComposition(data, now);
-  const hoveredPart = composition?.parts.some((p) => p.key === hovered) ? hovered : null;
+  const litPart = composition?.parts.some((p) => p.key === lit) ? lit : null;
+  // The room past the compaction threshold, as a fraction of the bar: hatched below the fills
+  // so it reads as room the model has but compaction fires before the Session can use —
+  // distinct from the plain free run left of the cutter — and it follows the pending value
+  // while the cutter is dragged.
+  const shownThreshold = pendingThreshold ?? threshold;
+  const beyondFraction =
+    shownThreshold === null ? null : thresholdFraction(shownThreshold, windowTokens);
 
   return (
     <>
@@ -432,7 +421,7 @@ function ContextPanel({
       ) : state.status === "loading" ? (
         <p className="mt-2 text-gray-400 dark:text-gray-500">{S.common.loading}</p>
       ) : state.status === "failed" ? (
-        <p className="mt-2 text-gray-400 dark:text-gray-500">{S.chat.contextBreakdownFailed}</p>
+        <p className="mt-2 text-gray-400 dark:text-gray-500">{state.failure}</p>
       ) : composition === null ? (
         <p className="mt-2 text-gray-400 dark:text-gray-500">{S.chat.contextBreakdownEmpty}</p>
       ) : (
@@ -452,6 +441,13 @@ function ContextPanel({
             style={{ marginBottom: MARK_OVERHANG_PX }}
           >
             <div aria-hidden className="absolute inset-0 bg-gray-200 dark:bg-gray-800">
+              {beyondFraction !== null && beyondFraction < 1 && (
+                <div
+                  data-tooltip={S.chat.contextBeyondThreshold}
+                  className="context-hatch absolute inset-y-0 right-0"
+                  style={{ left: `${beyondFraction * 100}%` }}
+                />
+              )}
               <div
                 className="absolute inset-y-0 left-0 flex overflow-hidden"
                 style={{ width: `${fill * 100}%`, minWidth: now > 0 ? MIN_FILL_PX : 0 }}
@@ -460,12 +456,13 @@ function ContextPanel({
                   p.tokens > 0 ? (
                     <span
                       key={p.key}
-                      title={`${PART_LABELS[p.key]()} ~${humanizeTokens(p.tokens)} · ${p.percent}%`}
+                      data-tooltip={`${PART_LABELS[p.key]()} ~${humanizeTokens(p.tokens)} · ${p.percent}%`}
                       onMouseEnter={() => setHovered(p.key)}
                       onMouseLeave={() => setHovered(null)}
+                      onClick={() => togglePinned(p.key)}
                       style={{ flexGrow: p.tokens, flexBasis: 0 }}
-                      className={`h-full transition-opacity duration-150 ${p.color} ${
-                        hoveredPart !== null && hoveredPart !== p.key ? "opacity-25" : ""
+                      className={`h-full cursor-default transition-opacity duration-150 ${p.color} ${
+                        litPart !== null && litPart !== p.key ? "opacity-25" : ""
                       }`}
                     />
                   ) : null,
@@ -497,19 +494,23 @@ function ContextPanel({
             {S.chat.contextWindowIs(humanizeTokens(windowTokens))}
           </p>
 
-          <ul className="mt-1.5 space-y-0.5">
-            {composition.parts.map((p) => (
-              <ShareRow
-                key={p.key}
-                label={PART_LABELS[p.key]()}
-                swatch={p.color}
-                tokens={p.tokens}
-                percent={p.percent}
-                highlighted={hovered === p.key}
-                onHover={(on) => setHovered(on ? p.key : null)}
-              />
-            ))}
-          </ul>
+          {/* The bar's segments sit inside its aria-hidden track and stay mouse-only, so this
+              legend is the only surface pinning can be reached from at all: each row is a
+              toggle button carrying the pin's state. */}
+          <Legend
+            layout="list"
+            className="mt-1.5"
+            items={composition.parts.map((p) => ({
+              key: p.key,
+              label: PART_LABELS[p.key](),
+              paint: { ink: "", swatch: p.color },
+              value: <ShareFigures tokens={p.tokens} percent={p.percent} />,
+            }))}
+            active={lit}
+            pinned={pinned}
+            onHover={setHovered}
+            onSelect={togglePinned}
+          />
 
           {composition.tools.length > 0 && (
             <>
@@ -519,9 +520,11 @@ function ContextPanel({
                   keeps the switch, so the Files view can say so itself. */}
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-gray-100 pt-1.5 dark:border-gray-800">
                 <p
-                  title={
+                  data-tooltip={
                     ranking === "tools" ? S.chat.contextTopToolsHint : S.chat.contextTopFilesHint
                   }
+                  data-tooltip-content="text"
+                  data-tooltip-extra
                   className="min-w-0 truncate text-gray-400 dark:text-gray-500"
                 >
                   {ranking === "tools" ? S.chat.contextTopTools : S.chat.contextTopFiles}
@@ -529,7 +532,7 @@ function ContextPanel({
                 <div
                   role="group"
                   aria-label={S.chat.contextRankLabel}
-                  className="flex shrink-0 items-center gap-0.5"
+                  className="flex shrink-0 items-center gap-1"
                 >
                   {RANKING_VIEWS.map(({ view, label }) => (
                     <button
@@ -537,7 +540,7 @@ function ContextPanel({
                       type="button"
                       aria-pressed={ranking === view}
                       onClick={() => pickRanking(view)}
-                      className={`rounded px-1 text-xs leading-4 transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-gray-400/60 ${
+                      className={`whitespace-nowrap rounded px-1 text-xs leading-4 transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-gray-400/60 ${
                         ranking === view
                           ? "font-medium text-gray-700 dark:text-gray-200"
                           : "text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
@@ -548,41 +551,41 @@ function ContextPanel({
                   ))}
                 </div>
               </div>
+              {/* The rankings share the parts' rows, without a swatch (they have no segment)
+                  and without a pin: hovering one only lights its own row. */}
               {ranking === "tools" ? (
-                <ul className="mt-1 space-y-0.5">
-                  {composition.tools.map((t) => (
-                    <ShareRow
-                      key={t.name}
-                      label={t.name}
-                      mono
-                      tokens={t.tokens}
-                      percent={t.percent}
-                      highlighted={hovered === `tool:${t.name}`}
-                      onHover={(on) => setHovered(on ? `tool:${t.name}` : null)}
-                    />
-                  ))}
-                </ul>
+                <Legend
+                  layout="list"
+                  mono
+                  className="mt-1"
+                  items={composition.tools.map((t) => ({
+                    key: `tool:${t.name}`,
+                    label: t.name,
+                    value: <ShareFigures tokens={t.tokens} percent={t.percent} />,
+                  }))}
+                  active={hovered}
+                  onHover={setHovered}
+                />
               ) : composition.files.length === 0 ? (
                 <p className="mt-1 text-gray-400 dark:text-gray-500">
                   {S.chat.contextNoFileTraffic}
                 </p>
               ) : (
-                <ul className="mt-1 space-y-0.5">
-                  {composition.files.map((f) => (
-                    <ShareRow
-                      key={f.path}
-                      label={f.name}
-                      // Two files can share a name; the path settles which is which on hover
-                      // rather than trailing after every row.
-                      title={f.path}
-                      mono
-                      tokens={f.tokens}
-                      percent={f.percent}
-                      highlighted={hovered === `file:${f.path}`}
-                      onHover={(on) => setHovered(on ? `file:${f.path}` : null)}
-                    />
-                  ))}
-                </ul>
+                <Legend
+                  layout="list"
+                  mono
+                  className="mt-1"
+                  items={composition.files.map((f) => ({
+                    key: `file:${f.path}`,
+                    label: f.name,
+                    // Two files can share a name; the path settles which is which on hover
+                    // rather than trailing after every row.
+                    title: f.path,
+                    value: <ShareFigures tokens={f.tokens} percent={f.percent} />,
+                  }))}
+                  active={hovered}
+                  onHover={setHovered}
+                />
               )}
             </>
           )}
@@ -701,7 +704,7 @@ function ThresholdCutter({
           aria-valuemax={Math.max(windowTokens, shown)}
           aria-valuenow={shown}
           aria-valuetext={humanizeTokens(shown)}
-          title={S.chat.contextThresholdHover(humanizeTokens(shown))}
+          data-tooltip={S.chat.contextThresholdHover(humanizeTokens(shown))}
           onFocus={() => setFocused(true)}
           onBlur={() => {
             setFocused(false);
@@ -719,7 +722,7 @@ function ThresholdCutter({
         // decorative, naming the threshold on hover, and nothing to focus.
         <div
           aria-hidden
-          title={S.chat.contextThresholdHover(humanizeTokens(shown))}
+          data-tooltip={S.chat.contextThresholdHover(humanizeTokens(shown))}
           style={box}
           className="absolute flex justify-center"
         >
@@ -735,7 +738,7 @@ function ThresholdCutter({
           style={
             fraction > 0.5 ? { right: `${(1 - fraction) * 100}%` } : { left: `${fraction * 100}%` }
           }
-          className="absolute -bottom-5 rounded bg-gray-900 px-1 py-px font-mono text-[10px] whitespace-nowrap text-white dark:bg-gray-100 dark:text-gray-900"
+          className="absolute -bottom-6 rounded bg-gray-900 px-1.5 py-0.5 font-mono text-xs whitespace-nowrap text-white dark:bg-gray-100 dark:text-gray-900"
         >
           {humanizeTokens(shown)}
         </span>
@@ -783,6 +786,7 @@ function ThresholdDialog({
       title={S.chat.contextThresholdTitle}
       tone="primary"
       confirmLabel={S.common.save}
+      cancelLabel={S.common.cancel}
       confirmDisabled={!valid}
       busy={busy}
       onClose={onClose}
@@ -795,6 +799,7 @@ function ThresholdDialog({
       </p>
       <div className="mt-3">
         <Input
+          size="sm"
           label={S.chat.contextThresholdField}
           type="text"
           inputMode="numeric"
@@ -822,52 +827,20 @@ const PART_LABELS: Record<ContextPartKey, () => string> = {
   toolResults: () => S.chat.contextPartToolResults,
 };
 
-/** One `swatch · label · ~tokens · percent` line, shared by the six parts and both rankings. */
-function ShareRow({
-  label,
-  title,
-  swatch,
-  tokens,
-  percent,
-  mono = false,
-  highlighted = false,
-  onHover,
-}: {
-  label: string;
-  /** Tooltip of the label, when it should say more than the label does; the label is its own otherwise. */
-  title?: string;
-  /** Legend colour of the matching bar segment; absent for the rankings, which have no segment. */
-  swatch?: string;
-  tokens: number;
-  /** Already a whole percent (apportioned for the parts, rounded for the rankings) — not re-rounded here. */
-  percent: number;
-  mono?: boolean;
-  highlighted?: boolean;
-  onHover?: (on: boolean) => void;
-}) {
+/**
+ * A share's figures after its label in the legend rows (the six parts and both rankings): the
+ * estimate, and the whole percent — apportioned for the parts, rounded for the rankings, and not
+ * re-rounded here.
+ */
+function ShareFigures({ tokens, percent }: { tokens: number; percent: number }) {
   return (
-    <li
-      onMouseEnter={() => onHover?.(true)}
-      onMouseLeave={() => onHover?.(false)}
-      className={`-mx-1 flex items-center gap-1.5 rounded px-1 py-px transition-colors duration-150 ${
-        highlighted ? "bg-gray-100 dark:bg-gray-800" : ""
-      }`}
-    >
-      {swatch !== undefined && (
-        <span aria-hidden className={`h-2 w-2 shrink-0 rounded-[2px] ${swatch}`} />
-      )}
-      <span
-        title={title ?? label}
-        className={`min-w-0 flex-1 truncate text-gray-600 dark:text-gray-300 ${mono ? "font-mono" : ""}`}
-      >
-        {label}
-      </span>
+    <>
       <span className="shrink-0 font-mono font-medium text-gray-900 dark:text-gray-100">
         ~{humanizeTokens(tokens)}
       </span>
       <span className="w-8 shrink-0 text-right font-mono text-gray-400 dark:text-gray-500">
         {percent}%
       </span>
-    </li>
+    </>
   );
 }

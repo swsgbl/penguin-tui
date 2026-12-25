@@ -5,7 +5,7 @@
 # step on the Windows runners — 21s typical and 63s at its worst against ~5s on
 # ubuntu — while `corepack enable` is a shim install with no download of its own.
 # It has to run before setup-node, whose `cache: pnpm` resolves the store path by
-# executing pnpm.
+# executing pnpm, so it runs once more after setup-node: see "Run pnpm on Node 24".
 name: Set up pnpm, Node and dependencies
 description: Enables pnpm via corepack, installs Node 24 with a warm pnpm store, and runs a frozen install.
 
@@ -15,6 +15,13 @@ inputs:
       pnpm --filter arguments naming what to build, comma separated (e.g.
       "@prismshadow/penguin-core..."). Empty builds nothing — a job that only reads
       sources, such as the Prettier gate, needs no dist at all.
+    required: false
+    default: ""
+  alongside:
+    description: >-
+      A command run in the background while the build runs, which the step then waits for: a
+      download that waits on the network while the build waits on the CPU (the gallery job's
+      Chromium). Its output is printed only when it fails, and the step fails with it.
     required: false
     default: ""
 
@@ -47,9 +54,22 @@ runs:
         node-version: 24
         cache: pnpm
 
+    # The first `corepack enable` ran on the runner's preinstalled Node and put its shims
+    # next to that node. On Windows a shim starts the node.exe in its own directory, so pnpm
+    # kept running on Node 22 after setup-node put 24 first on PATH. Enabling again from
+    # Node 24 puts shims in its directory, which PATH now finds first.
+    - name: Run pnpm on Node 24
+      shell: bash
+      env:
+        COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      run: |
+        corepack enable
+        pnpm --version
+
+    # engine-strict turns "pnpm is running on an older Node" from a warning into a failure.
     - name: Install dependencies
       shell: bash
-      run: pnpm install --frozen-lockfile
+      run: pnpm install --frozen-lockfile --config.engine-strict=true
 
     # Only the requested packages and their dependencies. A shard that tests core
     # alone does not pay for the desktop bundle, which is the slowest target here.
@@ -63,16 +83,26 @@ runs:
       shell: bash
       env:
         BUILD_FILTERS: ${{ inputs.build }}
+        ALONGSIDE: ${{ inputs.alongside }}
       run: |
+        if [ -n "$ALONGSIDE" ]; then
+          echo "Alongside the build: $ALONGSIDE"
+          bash -c "$ALONGSIDE" >"$RUNNER_TEMP/alongside.log" 2>&1 &
+          alongside=$!
+        fi
         if [ -z "$BUILD_FILTERS" ]; then
           echo "No build requested for this job."
-          exit 0
+        else
+          args=""
+          IFS=','
+          for f in $BUILD_FILTERS; do
+            args="$args --filter $f"
+          done
+          unset IFS
+          echo "pnpm$args --if-present build"
+          pnpm --config.verify-deps-before-run=false $args --if-present build
         fi
-        args=""
-        IFS=','
-        for f in $BUILD_FILTERS; do
-          args="$args --filter $f"
-        done
-        unset IFS
-        echo "pnpm$args build"
-        pnpm --config.verify-deps-before-run=false $args build
+        if [ -n "$ALONGSIDE" ]; then
+          wait "$alongside" || { cat "$RUNNER_TEMP/alongside.log"; exit 1; }
+          echo "Alongside the build: done"
+        fi

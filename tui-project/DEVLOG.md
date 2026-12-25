@@ -3,6 +3,49 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-11-26/27 — rebased onto upstream v0.2.19 (unreleased; tui-v0.4.0 candidate)
+
+- Eight upstream releases in one hop (914 commits: App Center, plugin market, theme
+  packs, the amsp marker package, the kernel/component CLI). Three architecture
+  changes each forced a real port decision:
+  - **Component commands**: commander registration is gone; each command is a
+    `@Component` class collected by a generated table. `commands/tui.ts` became one
+    (`cli.tui`), and the register function now configures **the host-provided node**
+    (`node(command)` then `.option/.action`) — the first PTY run died showing the
+    command's own help because the old body still called `.command("tui")`, mounting
+    `penguin tui tui`.
+  - **i18n moved into the server package**, which the bundle keeps **external**: at
+    runtime the Messages object comes from npm's `@prismshadow/penguin-server`, which
+    has no TUI group — `t.tui.desc` crashed at registration. The group now lives on
+    the CLI side (`tui/messages.ts`) and `runTui` merges it (`withTuiGroup`), the same
+    pattern a shipped plugin's CLI module uses. The upstream server file stays
+    pristine (zero-diff).
+  - **Markers moved to `@prismshadow/amsp`** — all three builders the TUI uses
+    survived (`buildHandoffMessage`/`buildModelSwitchMessage`/`buildSkillsMessage` in
+    `@prismshadow/amsp/markers`); amsp had to become a direct cli dependency (pnpm
+    isolation makes transitive imports unresolvable).
+- Sync method when the tarball download keeps dying mid-stream (~15MB over a flaky
+  link): the **Trees API** — diff the v0.2.11 and v0.2.19 trees by blob SHA, fetch
+  only the 7195 changed files from raw.githubusercontent (CDN, resumable), verify
+  each file's git blob SHA1, delete the 339 upstream-removed files. Faster and
+  stronger-checked than a tarball.
+- Ops traps this round: pnpm 11 ignores `package.json`'s `pnpm` field — build
+  allowlists live in `pnpm-workspace.yaml` (`allowBuilds:` map, the upstream shape);
+  `corepack pnpm` in scripts needs corepack shims first on PATH (`corepack enable
+  --install-directory`); node-pty 1.1.0 ships **prebuilds** (no node-gyp). A stray
+  `.git/logs` with a broken ACL (files owned Administrators-only) blocked commits —
+  the reflog tree can be deleted and recreated with reflog off
+  (`core.logAllUpdates false`).
+- v0.2.19 also runs a **data-root layout migration** at server start (projects move
+  one level down); a held-open workspace directory (an elevated shell's CWD) blocks
+  it with EPERM — released when that shell closed, service then came up clean.
+- Verification: workspace typecheck green; CLI suite 706/716 (the two fails: a
+  hardcoded command list needing `tui` added — fixed; a desktop-app prompt test
+  that exercises the deployed binary — green after deploy); PTY e2e 8/8 on the
+  deployed v0.2.19 including a real model round trip; upstream patch regenerated
+  from git (`git diff dfb44e819..feat/tui -- packages/cli`, 3757 lines, 16 files)
+  and `git apply --check`-verified in a scratch worktree of the upstream tag.
+
 ## 2026-09-13/14 — rebased onto upstream v0.2.11 (unreleased; tui-v0.3.1 candidate)
 
 - Upstream v0.2.10 was a landmark release (hooks, goal mode as a plugin, machines,

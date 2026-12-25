@@ -15,24 +15,26 @@
  */
 import { createPortal } from "react-dom";
 import type { CSSProperties } from "react";
-import { panelWidth } from "../chat/use-panel-width";
-import { DOCK_MIN_HEIGHT_PX, DOCK_RATIO_MAX, bottomRatio, type DockPosition } from "./dock-state";
+import { dockWidthFor, panelWidth } from "./use-panel-width";
+import { bottomDockHeight } from "./bottom-dock-size";
+import { composerHeight } from "./composer-height";
+import { bottomRatio, type DockPosition } from "./dock-state";
 
 /** Fraction of the host's width/height that counts as an edge band for direct drops. */
 const EDGE_BAND = 0.45;
 
-function dockHostRect(): DOMRect | null {
-  return document.querySelector("[data-dock-host]")?.getBoundingClientRect() ?? null;
-}
-
 /** Resolves the drop candidate for a pointer position: widget rectangles first, then edge bands. */
-export function dockDropCandidate(x: number, y: number): DockPosition | null {
+export function dockDropCandidate(
+  x: number,
+  y: number,
+  host: HTMLElement | null,
+): DockPosition | null {
   const overTarget = document
     .elementFromPoint(x, y)
     ?.closest?.("[data-dock-pos]") as HTMLElement | null;
   if (overTarget?.dataset.dockPos) return overTarget.dataset.dockPos as DockPosition;
 
-  const rect = dockHostRect();
+  const rect = host?.getBoundingClientRect();
   if (!rect || x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return null;
   const fractions: Array<[DockPosition, number]> = [
     ["right", (rect.right - x) / rect.width],
@@ -46,33 +48,31 @@ export function dockDropCandidate(x: number, y: number): DockPosition | null {
 /**
  * The exact region a dock at `position` would occupy after the drop — measured from the
  * live layout, not assumed: an already-open dock contributes its rendered rect; otherwise
- * the stored sizes apply, clamped exactly like the docks' own CSS. Only an OPEN dock
+ * the stored sizes apply, clamped exactly as the docks clamp them. Only an OPEN dock
  * counts: a hidden one stays in the tree at zero size, and measuring that would preview a
- * region of nothing. The right region's top is the main row (`[data-dock-row]`, below the
- * chat toolbar), the row the right dock really renders in.
+ * region of nothing. The right edge spans the whole Session and the bottom stays in its column.
  */
-function previewStyle(host: DOMRect, position: DockPosition): CSSProperties {
+function previewStyle(element: HTMLElement, position: DockPosition): CSSProperties {
+  const host = element.getBoundingClientRect();
   const existing =
-    document
+    element
       .querySelector<HTMLElement>(
         `[data-testid='dock'][data-position='${position}'][data-open='true']`,
       )
       ?.getBoundingClientRect() ?? null;
   if (position === "bottom") {
-    const height = Math.min(
+    const area = element.querySelector("[data-dock-bottom-area]")?.getBoundingClientRect() ?? host;
+    const height =
       existing?.height ??
-        Math.max(
-          DOCK_MIN_HEIGHT_PX,
-          Math.min(DOCK_RATIO_MAX * host.height, bottomRatio() * host.height),
-        ),
-      host.height,
-    );
-    return { left: host.left, top: host.bottom - height, width: host.width, height };
+      bottomDockHeight(bottomRatio(), {
+        host: host.height,
+        area: area.height,
+        composer: composerHeight(),
+      });
+    return { left: area.left, top: area.bottom - height, width: area.width, height };
   }
-  const row = document.querySelector("[data-dock-row]")?.getBoundingClientRect() ?? host;
-  const top = Math.max(host.top, row.top);
-  const width = Math.min(existing?.width ?? panelWidth(), host.width);
-  return { left: host.right - width, top, width, height: row.bottom - top };
+  const width = existing?.width ?? dockWidthFor(panelWidth(), host.width);
+  return { left: host.right - width, top: host.top, width, height: host.height };
 }
 
 /** One drop rectangle. A div, not a button: it is only ever "clicked" by a pointer release. */
@@ -86,7 +86,7 @@ function DropTarget(props: {
     <div
       data-dock-pos={props.position}
       data-testid="dock-layout-target"
-      className={`${props.shape} rounded-[3px] border transition-colors duration-100 ${
+      className={`${props.shape} rounded-[3px] border transition-colors duration-150 ${
         active
           ? "border-sky-400 bg-sky-500/60"
           : "border-gray-400/70 bg-gray-500/10 dark:border-white/30 dark:bg-white/10"
@@ -99,9 +99,15 @@ function DropTarget(props: {
  * Rendered (through a body portal) only while a tab/header drag is in flight. `candidate`
  * is what the drag currently points at; `null` means "release changes nothing".
  */
-export function DockDragOverlay({ candidate }: { candidate: DockPosition | null }) {
-  const host = dockHostRect();
-  if (!host) return null;
+export function DockDragOverlay({
+  candidate,
+  element,
+}: {
+  candidate: DockPosition | null;
+  element: HTMLElement | null;
+}) {
+  if (!element) return null;
+  const host = element.getBoundingClientRect();
 
   return createPortal(
     <>
@@ -113,15 +119,15 @@ export function DockDragOverlay({ candidate }: { candidate: DockPosition | null 
           data-testid="dock-layout-preview"
           data-pos={candidate}
           aria-hidden
-          className="pointer-events-none fixed z-[65] rounded-sm border border-sky-400/70 bg-sky-500/20"
-          style={previewStyle(host, candidate)}
+          className="pointer-events-none fixed z-drag-preview rounded-sm border border-sky-400/70 bg-sky-500/20"
+          style={previewStyle(element, candidate)}
         />
       )}
 
       {/* Drop-target widget, kept a comfortable margin off the host's corner. */}
       <div
         data-testid="dock-layout-widget"
-        className="fixed z-[70] flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white/95 p-2.5 shadow-lg dark:border-white/20 dark:bg-gray-900/90"
+        className="fixed z-drag-preview flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white/95 p-2 shadow-lg dark:border-white/20 dark:bg-gray-900/90"
         style={{ left: host.right - 108, top: host.bottom - 96 }}
       >
         <DropTarget position="bottom" candidate={candidate} shape="h-4 w-9" />

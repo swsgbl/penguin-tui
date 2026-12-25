@@ -3,79 +3,168 @@
  *
  * Responsibilities:
  *   - get-or-resume-or-heal: use it directly on an active-table hit; with a Trace,
- *     recover via `agent.resumeSession`; a stale Session that was created but never run
- *     and survived a process restart (no Trace) **self-heals** — recreated via
- *     createSession using the index row's workspace/modelId, yielding a new session_id
- *     and updating the index's primary key; the Task response body always returns the
- *     current actual id;
+ *     recover via `agent.resumeSession`; a Session that was created but never run and has
+ *     lost its runtime object since (a process restart, an idle eviction) has no Trace and
+ *     **self-heals** — recreated via createSession from the index row's workspace and model,
+ *     under the row's own session_id, so everything keyed by that id (a messaging binding, a
+ *     terminal, the client's route) stays attached to it; the Task response body returns the
+ *     id the Session runs under;
  *   - Credential effectiveness: a Project's models/credentials change bumps every affected
  *     Agent's config generation (invalidateProjectRuntimes); runtimes built earlier are
  *     discarded on their next idle access and re-resumed, so the next Task runs with the
  *     new api_key / base_url. Agent State changes (vault, AGENTS.md, tools, …) take no
  *     such shortcut: core assembles them into the next model context — at the Session's
  *     next compaction — exactly as the CLI does, so a running context never changes;
- *   - Per-Session mutual exclusion: only one Task/compaction may be in progress at a
- *     time;
- *   - run/compact drive: consumes the output stream in the background, publishing each
- *     message to the SSE channel and handing it to usage-recorder for persistence;
+ *   - Per-Session mutual exclusion: only one Task/compaction/model switch may be in
+ *     progress at a time;
+ *   - run/compact/switch drive: consumes the output stream in the background, publishing
+ *     each message to the SSE channel and handing it to usage-recorder for persistence;
  *     on completion (including errors) resets to idle and pushes a `task_state` server
- *     event;
+ *     event. A model switch (startSwitch) is a compaction whose next context opens on
+ *     another model: the entry's (provider, modelId) — the pair usage is attributed to —
+ *     and the index row follow the runtime, moving as the new context's session_meta passes
+ *     through the drive;
  *   - Approval registration and interrupt convergence: each approval decision re-reads
  *     approval_mode from the DB (takes effect immediately); an interrupt first
- *     converges pending approvals to deny, then aborts.
+ *     converges pending approvals to deny, then aborts. An organization's sessions have
+ *     nobody to ask, so a call their mode would hand to a person is denied at once
+ *     (see entryApprove).
  *
  * The underlying implementation of get-or-resume-or-heal is injected via
  * `SessionLoader`: production uses the core SDK (createCoreSessionLoader), tests inject
  * a fake Session (issuing no real LLM requests).
  */
+import type {
+  PendingFollowUpInfo,
+  PendingSteeringInfo,
+  SessionStatus,
+  AgentState,
+  SessionIndex,
+  SessionOrigins,
+  PendingSteeringEntry,
+  QueuedFollowUp,
+  RecallStore,
+  RecallableFile,
+  RunOpts,
+  RuntimeEntry,
+  RuntimeSession,
+  SessionBackgroundTasks,
+  SwitchModelOpts,
+  SessionSandbox,
+  ApprovalMode,
+} from "@prismshadow/penguin-library-session";
+import type {
+  Access,
+  ServerEvent,
+  ProjectConfigStore,
+  ProjectEvents,
+} from "@prismshadow/penguin-library-project";
+import type {
+  UsageContext,
+  Errors,
+  UsageRecording,
+} from "@prismshadow/penguin-library-observability";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
   createAgent,
   findLatestTraceFile,
+  getModel,
+  isHookContinue,
   isHookInput,
   isSessionMeta,
+  ModelSwitchRefusedError,
+  normalizeSessionSource,
+  parseInPlaceModelSwitch,
   parseUserSteeringText,
   tracesDir,
+  updatedModel,
   userText,
 } from "@prismshadow/penguin-core";
 import type {
   ApproveFn,
   BackgroundCommandInfo,
   BackgroundSubagentInfo,
+  HostedSubagentAccess,
   CompactAvailability,
   ControlEnvContext,
-  OmniMessage,
+  AgentAssembly,
+  AmspRecord,
   ProxyEnvPolicy,
+  SpawnConfiner,
   SessionMetaPayload,
   SessionTitleResult,
+  StopReason,
   SubagentMessageOptions,
   SubagentMessageOutcome,
   TextPayload,
   ThinkingLevelName,
+  ToolDetachResult,
 } from "@prismshadow/penguin-core";
-import type {
-  PendingFollowUpInfo,
-  PendingSteeringInfo,
-  ServerEvent,
-  SessionBackgroundTasks,
-  SessionStatus,
-} from "../api/types.js";
-import type { RecallableFile } from "../services/task-attachments.js";
+import type { ModelRefDto } from "@prismshadow/penguin-library-agent-api";
+import { cliShimDir } from "../services/cli-shim.js";
 import { HttpError, isMissingCredential, modelCredentialMissing } from "../http/errors.js";
-import type { SessionRow, SessionsRepo } from "../db/repos/sessions.js";
+import type { SessionRow } from "@prismshadow/penguin-library-session/repos/sessions";
 import { ApprovalRegistry, makeApprove } from "./approvals.js";
 import { goalOutcomeOf, goalProgressOf } from "./goal-events.js";
-import type { PendingApproval } from "./approvals.js";
+import { InputEcho } from "./input-echo.js";
+import type { SessionActivity } from "./session-activity.js";
+import { goalPluginNotInstalled, hasGoalHookPackage } from "./goal-plugin.js";
+import { withPromptHooks } from "./prompt-hooks.js";
+import type { Approvals, PendingApproval } from "./approvals.js";
 import type { ChannelHub } from "./channel.js";
 import type { ErrorSink } from "./error-recorder.js";
-import { LiveTailTracker } from "./live-tail.js";
-import { asSessionSource } from "./session-sources.js";
-import type { SessionSources } from "./session-sources.js";
+import { AgentStateStore } from "./agent-state.js";
+import type { LiveRun, LiveTail } from "./live-tail.js";
+import { unrunSource } from "./session-sources.js";
 import { StreamErrorWatcher } from "./stream-error-watcher.js";
+import { decodeCursor } from "../services/message-window.js";
 import type { TitleNotifier } from "./title-generator.js";
-import type { UsageContext } from "./usage-recorder.js";
+import {
+  Component,
+  Interface,
+  Module,
+  Provide,
+  Use,
+  type ClassCtx,
+  type Json,
+  type Opaque,
+} from "@prismshadow/penguin-core/kernel";
+import { Sandbox, SandboxModule } from "../sandbox/service.js";
+import { agentWritableRoots } from "../workbenches/data-dirs.js";
+import { SANDBOX_GROUP } from "../sandbox/settings-store.js";
+import { sandboxEnabledOf, sandboxPresetsOf, sandboxStartOf } from "../sandbox/settings-policy.js";
+import { PluginConfig } from "../plugin/config.js";
+import {
+  SessionService,
+  type ArchivedRow,
+  type SessionListOrder,
+  type SessionListPaging,
+  type SessionService as SessionServiceImpl,
+} from "../services/session-service.js";
+import { ModelScopeAuth } from "../services/modelscope-auth-service.js";
+import { TitleGenerator } from "./title-generator.js";
+import { loopbackHostRoles } from "../services/preview-token.js";
+import { agentNoProxy } from "../net/proxy.js";
+import type { SandboxService } from "../sandbox/service.js";
+import type { SandboxSettings } from "@prismshadow/penguin-core/plugin";
+import type { SessionSource } from "@prismshadow/amsp";
+import type { SessionCategory, SessionCategoryCounts, SessionInfo } from "../api/types.js";
+import type { ListingView } from "@prismshadow/penguin-library-trace/listing";
+import type { AuthState, Channels, Clock, Config, Log } from "../hmr/capabilities.js";
+import type {
+  MessageCursor,
+  MessagesPageResult,
+  TraceIndex,
+  TraceIndexStore,
+  Traces,
+} from "@prismshadow/penguin-library-trace";
+import type { Settings } from "@prismshadow/penguin-library-setting";
+import type { MessagingBindings } from "@prismshadow/penguin-library-messaging";
+import type { OrgCache } from "@prismshadow/penguin-library-organization";
+import { enabledMessagingChannel } from "@prismshadow/penguin-library-messaging/enabled-channel";
+import { MODELSCOPE_PROVIDER_ID } from "../model-catalog/catalog.js";
 
 /**
  * 409 for when there's nothing to compact: give the specific reason rather than a
@@ -108,109 +197,83 @@ function compactUnavailable(why: Exclude<CompactAvailability, "ok">): HttpError 
   return new HttpError(409, code, message);
 }
 
-/** Minimal interface for a runtime Session (satisfied by core Session; tests may inject a fake implementation). */
-export interface RuntimeSession {
-  readonly sessionId: string;
-  run(
-    newMessages: OmniMessage[],
-    opts: {
-      approve: ApproveFn;
-      signal: AbortSignal;
-    },
-  ): AsyncGenerator<OmniMessage>;
-  compact(opts: { signal: AbortSignal }): AsyncGenerator<OmniMessage>;
-  /**
-   * The Session's thinking level (core `Session.thinkingLevel`, plain state): soft-limited —
-   * an assignment applies from the Session's very next LLM request. Optional: test fakes may
-   * omit it.
-   */
-  thinkingLevel?: ThinkingLevelName;
-  /** Whether compaction is possible and why; when not ok, compact() yields no messages (see core ContextEngine.compactability). */
-  compactability(): CompactAvailability;
-  /** Queues a mid-run steering input (core `Session.steer`); false when no Task is running. */
-  steer(input: OmniMessage[]): boolean;
-  /**
-   * Withdraws a steering input queued via `steer` before core delivers it (core
-   * `Session.unsteer`, matched by input-list identity); false when it is no longer queued —
-   * already delivered, or the run exited. Optional: test fakes may omit it, in which case
-   * every recall reports "already delivered".
-   */
-  unsteer?(input: OmniMessage[]): boolean;
-  /** Skips the in-progress reconnect backoff, firing the next retry immediately (core `Session.skipReconnectWait`); false when no wait is in progress. */
-  skipReconnectWait(): boolean;
-  /**
-   * Runs the named package's `user_prompt` hook (core `Session.runUserPromptHook` — hooks
-   * run in core and nowhere else); null = the package is not installed or names no such
-   * command. Optional: test fakes may omit it, reading as not installed.
-   */
-  runUserPromptHook?(
-    name: string,
-    prompt: string,
-    extras?: Record<string, string | number | boolean>,
-  ): Promise<{ context?: string } | null>;
-  /** A tool's permission level from the running context's toolset (core `Session.toolPermission`; strict-tier — rebuilt at rotation). */
-  toolPermission(name: string): "r" | "rw" | undefined;
-  /**
-   * Out-of-band one-shot request for title generation (core `Session.generateTitle`,
-   * writes no history/Trace). Material defaults to what the Session collects itself
-   * (the first Task's text gathered during run); `material` overrides this for
-   * subagents.
-   */
-  generateTitle(args?: {
-    material?: { userText: string; assistantText: string };
-    signal?: AbortSignal;
-  }): Promise<SessionTitleResult>;
-  /**
-   * Subscribes the idle-arrival signal for background-task completion notices (core
-   * `Session.onBackgroundNotice`): fired when a `run_in_background` launch settles while no
-   * Task is running — the manager then takes the queue and submits it as an ordinary task.
-   * Optional: test fakes may omit it.
-   */
-  onBackgroundNotice?(listener: () => void): void;
-  /** Takes the queued background completion notices as task input (core `Session.takeBackgroundNotices`). Optional, like onBackgroundNotice. */
-  takeBackgroundNotices?(): OmniMessage[];
-  /** Whether completion notices are still queued (core `Session.hasPendingBackgroundNotices`); pins the entry against idle eviction. Optional, like onBackgroundNotice. */
-  hasPendingBackgroundNotices?(): boolean;
-  /** Refreshes the listen-port probes behind the process list's `serviceUrl` (core `Session.probeBackgroundCommandServices`). Optional: test fakes may omit it. */
-  probeBackgroundCommandServices?(): Promise<void>;
-  /** Subscribes live-forwarded background-subagent messages (core `Session.onBackgroundMessage`); the manager publishes them to the session channel. Optional: test fakes may omit it. */
-  onBackgroundMessage?(listener: (msg: OmniMessage) => void): void;
-  /** Background command processes owned by the Session's environment (core `Session.listBackgroundCommands`). Optional: test fakes may omit it. */
-  listBackgroundCommands?(): BackgroundCommandInfo[];
-  /** Kills one background command process (core `Session.killBackgroundCommand`); false when the id is unknown. Optional, like listBackgroundCommands. */
-  killBackgroundCommand?(processId: string): boolean;
-  /** Whether a background subagent is mid-round (core `Session.hasRunningBackgroundSubagents`); pins the entry against idle eviction. Optional, like listBackgroundCommands. */
-  hasRunningBackgroundSubagents?(): boolean;
-  /** All live subagent child sessions of the Session's environment (core `Session.listBackgroundSubagents`). Optional, like listBackgroundCommands. */
-  listBackgroundSubagents?(): BackgroundSubagentInfo[];
-  /** Host message to one child session — steering mid-run, a follow-up run when idle, a revival when released (core `Session.sendToBackgroundSubagent`). Optional. */
-  sendToBackgroundSubagent?(
-    childSessionId: string,
-    messages: OmniMessage[],
-    opts?: SubagentMessageOptions,
-  ): Promise<SubagentMessageOutcome>;
-  /** Subscribes the host's session-lifetime fallback approval sink for child sessions (core `Session.setSubagentApprovalFallback`). Optional. */
-  setSubagentApprovalFallback?(approve: ApproveFn): void;
-  /** Aborts one child session's current run, keeping the session (core `Session.abortBackgroundSubagentRun`); false when unknown or idle. Optional. */
-  abortBackgroundSubagentRun?(childSessionId: string): boolean;
-  /** Pins one live child session's thinking level (core `Session.setBackgroundSubagentThinkingLevel`); false when the child is not live. Optional. */
-  setBackgroundSubagentThinkingLevel?(childSessionId: string, level: ThinkingLevelName): boolean;
-  /** Subscribes subagent run-state changes (core `Session.onSubagentState`): the manager republishes `task_state` with the fresh live listing. Optional. */
-  onSubagentState?(listener: () => void): void;
-  /** Subscribes background-task state changes (core `Session.onBackgroundState`): the manager re-counts the live registries and publishes `session_background` when the counts moved. Optional. */
-  onBackgroundState?(listener: () => void): void;
-  /** Releases environment resources — kills the remaining background processes (core `Session.dispose`). Optional, idempotent. */
-  dispose?(): void;
+/**
+ * Core's refusal of a model switch — a typed `ModelSwitchRefusedError`, thrown before its
+ * first event (see `Session.switchModel`) — as the 409 the HTTP contract names for it: each
+ * reason is its own code (see `SessionSwitchModelRequest`). A missing credential reads as the
+ * remedy the Web App can act on rather than the loader's own wording. Anything else core
+ * throws is not a refusal but a failure — an Agent State that no longer parses, a bootstrap
+ * that broke — and is rethrown, so it reaches the 500 path and its logging instead of being
+ * dressed up as a target problem.
+ */
+function switchRefusal(err: unknown, ref: ModelRefDto): HttpError {
+  if (!(err instanceof ModelSwitchRefusedError)) throw err;
+  const message =
+    err.reason === "model_unavailable" && isMissingCredential(err)
+      ? `Model ${ref.modelId} has no API key yet. Configure it on the Models page first.`
+      : err.message;
+  return new HttpError(409, err.reason, message);
 }
 
+/** Finish the accepted switch's stream and retain its outcome before the driver announces idle. */
+async function* resumeSwitch(
+  head: AmspRecord,
+  rest: AsyncGenerator<AmspRecord, StopReason>,
+  failed: () => void,
+): AsyncGenerator<AmspRecord> {
+  yield head;
+  try {
+    if ((yield* rest) === "fatal") failed();
+  } catch (error) {
+    failed();
+    throw error;
+  }
+}
+
+// The runtime-state shapes moved to @prismshadow/penguin-library-session (the AgentState
+// closed shape reaches them); re-exported here for the existing import paths.
+export type {
+  PendingSteeringEntry,
+  QueuedFollowUp,
+  RecallStore,
+  RecallableFile,
+  RunOpts,
+  RuntimeEntry,
+  RuntimeSession,
+  SessionBackgroundTasks,
+  SwitchModelOpts,
+};
+
+/** The model a runtime Session reports itself on, or null for one that reports none (test fakes). */
+function runtimeModelOf(session: RuntimeSession): ModelRefDto | null {
+  const { provider, modelId } = session;
+  if (provider === undefined || modelId === undefined) return null;
+  return { provider, modelId };
+}
+
+/**
+ * Refuses work on a runtime loaded for a model switch alone while it is still on the model it
+ * cannot reach (see `RuntimeEntry.stranded`), with the ordinary load's own refusal.
+ */
+function assertNotStranded(entry: RuntimeEntry): void {
+  if (!entry.stranded) return;
+  const { status, code, message } = entry.stranded;
+  throw new HttpError(status, code, message);
+}
 /** The underlying loader behind get-or-resume-or-heal. */
 export interface SessionLoader {
   /**
    * Load a runtime Session from an index row: recover (with a Trace) or self-heal
-   * rebuild (no Trace, session_id will change). Throws HttpError(409) for unrecoverable
+   * rebuild (no Trace, under the row's session_id). Throws HttpError(409) for unrecoverable
    * cases such as a missing Workspace.
+   *
+   * `switchTo`: the ordinary load refused this Session, and this one is for a model switch to
+   * that model alone (see `SessionManager.startSwitch`). A Session whose model can no longer be
+   * reached recovers anyway — the switch sends that model nothing and hands the history over
+   * by Trace path — and one that left no Trace is rebuilt on the target directly, which is all
+   * a never-run Session's switch is; the target's own refusals are then the switch's 409s.
    */
-  load(row: SessionRow): Promise<RuntimeSession>;
+  load(row: SessionRow, opts?: { switchTo?: ModelRefDto }): Promise<RuntimeSession>;
 }
 
 /**
@@ -228,15 +291,18 @@ export interface SessionLoader {
  */
 export function createCoreSessionLoader(
   root: string,
-  sources?: SessionSources,
+  sources?: SessionOrigins,
   opts: {
     proxyEnv?: () => ProxyEnvPolicy | null;
     controlEnv?: (ctx: ControlEnvContext) => Record<string, string>;
     pathPrepend?: () => string[];
+    confineSpawn?: (ctx: ControlEnvContext) => SpawnConfiner | null;
+    assembly?: AgentAssembly;
   } = {},
 ): SessionLoader {
   return {
-    async load(row: SessionRow): Promise<RuntimeSession> {
+    async load(row: SessionRow, loadOpts = {}): Promise<RuntimeSession> {
+      const { switchTo } = loadOpts;
       const agent = await createAgent({
         root,
         projectId: row.projectId,
@@ -244,6 +310,8 @@ export function createCoreSessionLoader(
         ...(opts.proxyEnv ? { proxyEnv: opts.proxyEnv } : {}),
         ...(opts.controlEnv ? { controlEnv: opts.controlEnv } : {}),
         ...(opts.pathPrepend ? { pathPrepend: opts.pathPrepend } : {}),
+        ...(opts.confineSpawn ? { confineSpawn: opts.confineSpawn } : {}),
+        ...(opts.assembly ? { assembly: opts.assembly } : {}),
       });
       const located = await findLatestTraceFile(
         tracesDir(root, row.projectId, row.agentId),
@@ -256,7 +324,10 @@ export function createCoreSessionLoader(
         // config / Trace missing session_meta, etc.) are converged to 409, preserving
         // the original message rather than bubbling up as 500.
         try {
-          const session = await agent.resumeSession({ sessionId: row.sessionId });
+          const session = await agent.resumeSession({
+            sessionId: row.sessionId,
+            ...(switchTo ? { allowUnreachableModel: true } : {}),
+          });
           // The row's stored level — the knob position the user last chose — restored onto
           // the runtime as a plain assignment: it rides the resumed Session's requests.
           if (row.thinkingLevel) session.thinkingLevel = row.thinkingLevel;
@@ -268,8 +339,17 @@ export function createCoreSessionLoader(
           throw toUnrecoverableError(err);
         }
       }
-      // No Trace (created but never run, and the process has restarted since): self-heal
-      // rebuild. A missing Workspace → 409.
+      if (sources?.get(row.sessionId) === "subagent") {
+        throw new HttpError(
+          409,
+          "session_unrecoverable",
+          "The subagent's original Trace is missing.",
+        );
+      }
+      // No Trace (created but never run, and the runtime object is gone since): self-heal
+      // rebuild under the row's own id — a new one would leave behind everything keyed by the
+      // old (a messaging binding whose replies would never go out, a terminal, the client's
+      // route). A missing Workspace → 409.
       try {
         const stat = await fs.stat(row.workspace);
         if (!stat.isDirectory()) throw new Error("not a directory");
@@ -280,19 +360,44 @@ export function createCoreSessionLoader(
           `This Session's Workspace no longer exists: ${row.workspace}, so it cannot continue. Create a new Session.`,
         );
       }
-      const knownSource = sources?.get(row.sessionId);
+      // The source this process recorded at creation, else the one the row stands for: the
+      // organization runtime's are `company`, the Agent API's `api` (unrunSource), the list's
+      // reading of the same row.
+      const knownSource = sources?.get(row.sessionId) ?? unrunSource(row.client);
+      // A switch rebuilds it on the target: the model the row names could not be loaded, and a
+      // Session that never ran has no context on it to close.
+      const model = switchTo ?? { provider: row.provider, modelId: row.modelId };
+      if (
+        switchTo &&
+        !getModel(agent.projectConfig, { provider: switchTo.provider, model_id: switchTo.modelId })
+      ) {
+        throw switchRefusal(
+          new ModelSwitchRefusedError(
+            "model_not_configured",
+            `Model is not in the Project config: ${switchTo.provider}/${switchTo.modelId}.`,
+          ),
+          switchTo,
+        );
+      }
       try {
         return await agent.createSession({
+          sessionId: row.sessionId,
           workspaceDir: row.workspace,
-          modelId: row.modelId,
-          provider: row.provider,
-          // The rebuilt Session re-records a known origin in its fresh session_meta, and
-          // starts its first context at the row's pinned level.
-          ...(knownSource != null ? { source: knownSource } : {}),
+          modelId: model.modelId,
+          provider: model.provider,
+          // The rebuilt Session records that source in its fresh session_meta (an unknown one
+          // is core's default, `user`), and starts its first context at the row's pinned level.
+          ...(knownSource !== undefined ? { source: knownSource } : {}),
           ...(row.thinkingLevel ? { thinkingLevel: row.thinkingLevel } : {}),
         });
       } catch (err) {
-        if (isMissingCredential(err)) throw modelCredentialMissing(row.modelId);
+        if (switchTo && isMissingCredential(err)) {
+          throw switchRefusal(
+            new ModelSwitchRefusedError("model_unavailable", String(err)),
+            switchTo,
+          );
+        }
+        if (isMissingCredential(err)) throw modelCredentialMissing(model.modelId);
         throw toUnrecoverableError(err);
       }
     },
@@ -310,21 +415,38 @@ function toUnrecoverableError(err: unknown): HttpError {
 }
 
 export interface UsageRecorderLike {
-  record(ctx: UsageContext, msg: OmniMessage): Promise<void>;
+  record(ctx: UsageContext, msg: AmspRecord): Promise<void>;
 }
 
 export interface SessionManagerDeps {
-  sessions: SessionsRepo;
+  traces?: Pick<Traces, "ownedSubagents"> & Partial<Pick<Traces, "readMessagesPage">>;
+  access?: Pick<Access, "canAccess">;
+  /** Read a child origin from its actual registered Trace when this process has not seen it. */
+  recordedChild?: (row: SessionRow) => Promise<boolean>;
+  /** The in-memory state this manager works on (see agent-state.ts). Optional: a manager built without one — unit tests — gets an empty state of its own. */
+  state?: AgentStateStore;
+  sessions: SessionIndex;
   channels: ChannelHub;
   loader: SessionLoader;
   /** Session-origin registry (session_meta is the single source of truth; subagent registration records the forwarded meta's source here). */
-  sources: SessionSources;
+  sources: SessionOrigins;
   recorder: UsageRecorderLike;
+  /**
+   * The data root, for what is read off an Agent's state on disk before a Session is loaded
+   * (startGoal's goal-plugin check). Optional: a manager built without one — unit tests on a
+   * fake loader — skips those reads, and the loaded Session's own answer decides.
+   */
+  root?: string;
   /** Automatic Session title generation (optional: not injected in tests or when disabled). */
   titles?: TitleNotifier;
   /** Error persistence (optional: without it, only logs — same as before this was wired up). */
   errors?: ErrorSink;
+  /** Provider auth refresh (optional for tests that do not exercise external model credentials). */
+  modelScopeAuth?: ModelScopeAuth;
+  /** The Project config's mtime-gated reads, for noticing edits made outside this server (optional like `modelScopeAuth`). */
+  projectConfig?: Pick<ProjectConfigStore, "readRaw">;
   log?: (line: string) => void;
+  /** Goal run-state persistence (optional like `titles`: without it, goals run but leave no restorable record). */
   /**
    * Publishes a Session-scoped event on the user-level channel of everyone who can see the
    * Project. The audience lookup (owner + members) and the `user:<id>` channel binding stay in
@@ -339,124 +461,49 @@ export interface SessionManagerDeps {
    * backfill assumes when it reads MAX(ts) as a session's last activity.
    */
   now?: () => Date;
+  /**
+   * Called when a Task starts (or is queued) from a PERSON's input — a message typed in the
+   * Web App, the CLI or a bound messaging bot, as opposed to one the harness injected
+   * (`sender: "server"` / `"harness"`). Company mode uses it to reset the desk's @-chain
+   * accounting: a person's message opens a fresh chain (hop 0), whatever mention last woke
+   * the desk. Optional; unit tests that do not wire it get nothing.
+   */
+  onHumanInput?: (sessionId: string) => void;
 }
 
 /**
- * A queued message's original content, held while it waits in a queue so a recall (DELETE
- * /steer/:id, DELETE /follow-ups/:id) can hand it back to the composer for editing (#287).
- * `text` and `images` are the same strings the queued input already references (no extra
- * copy); files stay on disk in the Session scratchpad and are read back only at recall.
+ * Whether a Task's input came from a person: every text payload either carries no sender or
+ * `sender: "user"`. A harness-injected turn (`"server"`, `"harness"`, `"parent_agent"`) on any
+ * message makes the whole input non-human — the org scheduler's trigger and a subagent's
+ * prompt both arrive that way.
  */
-export interface RecallStore {
-  text: string;
-  images: string[];
-  files: RecallableFile[];
+export function isHumanInput(input: readonly AmspRecord[]): boolean {
+  return input.every((m) => {
+    const p = m.payload as { sender?: string };
+    return p.sender === undefined || p.sender === "user";
+  });
 }
 
-/** One queued follow-up task (`queueIfBusy`): the task input, held until the session is idle. */
-interface QueuedFollowUp {
-  /** Recall handle (PendingFollowUpInfo.id), assigned at queue time. */
-  id: string;
-  input: OmniMessage[];
-  /**
-   * Original content for recall, and the content `task_state` shows on the queued line.
-   * Always present: a caller that knows more than the input carries (the HTTP route, which
-   * also knows where the file attachments landed on disk) supplies it, and every other
-   * queueing path gets it derived from the input — what can be recalled must not depend on
-   * which door the message came through.
-   */
-  recall: RecallStore;
-}
-
-/** One undelivered steering entry: the display info broadcast on task_state, plus what a recall needs — the exact input list core queued (its unsteer handle) and the original content. */
-interface PendingSteeringEntry {
-  info: PendingSteeringInfo;
-  input: OmniMessage[];
-  recall: RecallStore;
-}
-
-/** Active-table entry: a loaded runtime Session plus its running state. */
-interface RuntimeEntry {
-  sessionId: string;
-  projectId: string;
-  agentId: string;
-  /** Vendor grouping for the Session's model (paired with modelId to form a model reference). */
-  provider: string;
-  modelId: string;
-  session: RuntimeSession;
-  status: SessionStatus;
-  approvals: ApprovalRegistry;
-  abort: AbortController | null;
-  /** The in-flight drive Promise (awaited during graceful shutdown). */
-  running: Promise<void> | null;
-  /**
-   * Agent config generation this runtime was built under (see
-   * invalidateAgentRuntimes): once it falls behind the Agent's current generation,
-   * the entry is discarded on its next idle access and re-resumed via the loader.
-   */
-  generation: number;
-  /**
-   * Queued follow-up tasks (`queueIfBusy`): task inputs accepted while a Task/compaction was
-   * in progress, auto-started one at a time (in order) once the session returns to idle —
-   * ordinary tasks with normal semantics, unlike the mid-run steering queue.
-   * Deliberately NOT discarded on abort: they are future tasks the user explicitly queued.
-   */
-  followUps: QueuedFollowUp[];
-  /**
-   * The running Task's input messages, held from launch until the run ends. The engine
-   * writes these exact envelopes to the Trace only after the session bootstrap (MCP
-   * connect + discovery on the first run), so a history read during that window would
-   * miss the user's own message — and the draft flow subscribes to the stream only after
-   * the input publish, so the live channel cannot backfill it either. GET /messages
-   * appends the ones the Trace has not caught up to yet (exact-envelope dedup).
-   */
-  pendingInputs: OmniMessage[];
-  /**
-   * The running Task's streamed bootstrap records (mcp_connect begin/end,
-   * tool_list_ready), held until the run ends. Their Trace writes are deferred by the
-   * engine until after the input lands (turn attribution), and the draft flow subscribes
-   * only after they were published — so a history rebuild during the MCP connect would
-   * otherwise show nothing at all (a silent blank while a slow server times out).
-   * GET /messages appends whichever of them the Trace has not caught up to.
-   */
-  pendingBootstrap: OmniMessage[];
-  /**
-   * Steering messages queued on core but not yet delivered to the model — a display mirror
-   * of core's steering queue (same FIFO order), so the composer's "steering queued" hint and
-   * its content survive reloads: pushed on `steer`, shifted as each `[user_steering]`
-   * message appears on the drive stream, dropped wholesale when the run exits (core
-   * discards undelivered steering on abort/completion). The `info` halves are broadcast on
-   * every `task_state`; the rest is the recall handle (see recallSteering).
-   */
-  pendingSteering: PendingSteeringEntry[];
-  /**
-   * Steering the run ended without ever delivering — handed back to the user instead of
-   * discarded (#287 follow-up). An interrupt mid-tool-call is the ordinary way to get here:
-   * core drops its queue when the run exits, so the message would otherwise vanish with the
-   * text the user had already typed.
-   *
-   * Entries move here from `pendingSteering` when the run exits and stay recallable by the
-   * same handle, so the composer pulls them back into its draft (auto-recall on observing
-   * them, a reload included). They are deliberately NOT cleared when the next run starts:
-   * the message was never delivered whatever happens later, and dropping it there would
-   * reintroduce exactly the loss this list exists to prevent. Only a recall — or the entry's
-   * idle eviction — removes one.
-   */
-  returnedSteering: PendingSteeringEntry[];
-  /** Timestamp of last activity (refreshed on load / status flip / drive completion / background-task change), used for idle-eviction checks. */
-  lastActivityMs: number;
-  /**
-   * Background-task counts as last read from the runtime — at entry creation, then on every
-   * background-state ping. The baseline `session_background` is published against: a ping
-   * that leaves the counts where they were (a foreground-window child settling, an exited
-   * process being removed from the list) publishes nothing.
-   */
-  backgroundTasks: SessionBackgroundTasks;
+function hasBackgroundWork(runtime: RuntimeSession): boolean {
+  return !!(
+    runtime.hasRunningBackgroundSubagents?.() ||
+    runtime.listBackgroundCommands?.().some((command) => command.running)
+  );
 }
 
 /** Active-table idle eviction: same convention as the SSE channel (an idle entry with no activity for 30 minutes releases its memory). */
 const ENTRY_IDLE_MS = 30 * 60 * 1000;
 const ENTRY_SWEEP_INTERVAL_MS = 60 * 1000;
+
+/**
+ * Queue depth cap per session. Every queued follow-up is a full model run waiting to
+ * happen, and the queue has no other brake: org triggers always ask to queue
+ * (queueIfBusy), so a mention storm or an @all fan-out against a busy desk would grow it
+ * without bound and then replay every entry as a model call. The cap refuses the overflow
+ * loudly instead (429 queue_full): the org trigger path records org_dispatch_failed, and
+ * the HTTP caller sees the refusal directly.
+ */
+export const FOLLOW_UP_QUEUE_LIMIT = 16;
 
 /** Composite Agent key (used as a Set key, avoiding projectId/agentId concatenation ambiguity). */
 function agentKey(projectId: string, agentId: string): string {
@@ -479,6 +526,17 @@ function backgroundTaskCounts(session: RuntimeSession): SessionBackgroundTasks {
   return { processes, subagents };
 }
 
+/** A loaded Session doing something: a Task, a compaction, queued input, or background work. */
+function entryInUse(entry: RuntimeEntry): boolean {
+  if (entry.status !== "idle" || entry.queuedModel || entry.followUps.length > 0) return true;
+  const background = backgroundTaskCounts(entry.session);
+  return background.processes > 0 || background.subagents > 0;
+}
+
+function matchesModel(a: ModelRefDto, b: ModelRefDto): boolean {
+  return a.provider === b.provider && a.modelId === b.modelId;
+}
+
 /** The `task_state` display info of one queued follow-up (see PendingFollowUpInfo). */
 function followUpInfo(f: QueuedFollowUp): PendingFollowUpInfo {
   return {
@@ -486,48 +544,35 @@ function followUpInfo(f: QueuedFollowUp): PendingFollowUpInfo {
     text: f.recall.text,
     images: f.recall.images.length,
     files: f.recall.files.length,
+    ...(f.interrupt ? { interrupt: true as const } : {}),
   };
 }
 
 /**
- * The recall store of a queued input whose caller supplied none: everything recallable is
- * already in the input itself — the user's text and the inline image URLs, the only two
- * shapes a task input is ever built from.
- *
- * `files` is empty because the path a written attachment landed on is known only to
- * whoever wrote it. A caller that wrote some therefore builds its store on top of this one
- * instead of leaving it to be derived, and passes the input as it stood BEFORE the
- * `[attached file: …]` lines were folded in — derived from the folded input, `text` would
- * hand a recall back a raw scratchpad path in place of the chip it was meant to restore.
+ * The recall store derived from an input's plain user text and inline images (services+http+
+ * cli restack S8): it moved to @prismshadow/penguin-library-messaging's recall module,
+ * which builds on it when a caller wrote file attachments. Re-exported so the session
+ * runtime's callers keep their spelling.
  */
-export function recallStoreOf(input: OmniMessage[]): RecallStore {
-  const text = input
-    .filter(isPlainText("user"))
-    .map((m) => m.payload.text)
-    .join("\n");
-  const images: string[] = [];
-  for (const msg of input) {
-    const payload = msg.payload as { type?: string; image_url?: unknown };
-    if (
-      msg.type === "model_msg" &&
-      payload.type === "image_url" &&
-      typeof payload.image_url === "string"
-    ) {
-      images.push(payload.image_url);
-    }
-  }
-  return { text, images, files: [] };
-}
+import { recallStoreOf as _recallStoreOf } from "@prismshadow/penguin-library-messaging/recall";
+export const recallStoreOf = _recallStoreOf;
 
 /** If msg is a run_subagent tool call carrying a `prompt`, return its id and prompt (for use as the subagent's title); otherwise null. */
 /** Whether this main-stream message is a delivered `[user_steering]` user text (one per queued steering entry, see core's steeringMessages). */
-function isDeliveredSteering(msg: OmniMessage): boolean {
+function isDeliveredSteering(msg: AmspRecord): boolean {
   const p = msg.payload as { type?: string; role?: string; text?: string };
   if (msg.type !== "model_msg" || p.type !== "text" || p.role !== "user") return false;
   return typeof p.text === "string" && parseUserSteeringText(p.text) !== null;
 }
 
-function runSubagentCall(msg: OmniMessage): { toolCallId: string; prompt: string } | null {
+/** Whether this main-stream message is an in-session switch's Trace handoff: a whole `[model_switch_from]` block naming `sessionId` itself. */
+function isInPlaceHandoff(msg: AmspRecord, sessionId: string): boolean {
+  const p = msg.payload as { type?: string; role?: string; text?: string };
+  if (msg.type !== "model_msg" || p.type !== "text" || p.role !== "user") return false;
+  return typeof p.text === "string" && parseInPlaceModelSwitch(p.text, sessionId) !== null;
+}
+
+function runSubagentCall(msg: AmspRecord): { toolCallId: string; prompt: string } | null {
   const p = msg.payload as {
     type?: string;
     name?: string;
@@ -546,7 +591,7 @@ function runSubagentCall(msg: OmniMessage): { toolCallId: string; prompt: string
 }
 
 /** The denied tool_call_id (approval_decision with decision ≠ allow); otherwise null. */
-function deniedToolCallId(msg: OmniMessage): string | null {
+function deniedToolCallId(msg: AmspRecord): string | null {
   const p = msg.payload as { type?: string; decision?: string; tool_call_id?: string };
   if (msg.type !== "event_msg" || p.type !== "approval_decision") return null;
   if (p.decision === "allow" || typeof p.tool_call_id !== "string") return null;
@@ -554,7 +599,7 @@ function deniedToolCallId(msg: OmniMessage): string | null {
 }
 
 /** The tool_call_id of a parent-level tool call that has settled (a complete tool_call_output); otherwise null. */
-function settledToolCallId(msg: OmniMessage): string | null {
+function settledToolCallId(msg: AmspRecord): string | null {
   const p = msg.payload as { type?: string; tool_call_id?: string };
   if (msg.type !== "model_msg" || p.type !== "tool_call_output") return null;
   return typeof p.tool_call_id === "string" ? p.tool_call_id : null;
@@ -568,9 +613,59 @@ interface ChildSession {
   prompt: string;
 }
 
+/**
+ * Live state of a subagent child hosted inside a parent RuntimeEntry, so `/chat/:childSessionId`
+ * sees the child's own `statusOf`, `task_state`, `liveFragments`, and pre-request held inputs.
+ */
+interface HostedChildState {
+  parentSessionId: string;
+  publishedStatus: SessionStatus;
+  contextWindow?: SessionMetaPayload["model_context_window"];
+  taskOpen: boolean;
+  awaitingFirstRequest: boolean;
+  compacting: boolean;
+  pendingInputs: AmspRecord[];
+  pendingBootstrap: AmspRecord[];
+}
+
+/** Strips the outermost child session hop from an origin-tagged record. */
+function stripChildOrigin(msg: AmspRecord): { childSessionId: string; record: AmspRecord } | null {
+  if (!msg.origin || msg.origin.length === 0) return null;
+  const [childSessionId, ...restOrigin] = msg.origin;
+  if (!childSessionId) return null;
+  const { origin: _dropped, ...withoutOrigin } = msg;
+  return {
+    childSessionId,
+    record: restOrigin.length > 0 ? { ...withoutOrigin, origin: restOrigin } : withoutOrigin,
+  };
+}
+
+/** Strips the outermost child session hop from a pending approval request. */
+function stripApprovalOrigin(
+  pending: PendingApproval,
+): { childSessionId: string; pending: PendingApproval } | null {
+  const origin = pending.origin ?? pending.toolCall.origin;
+  if (!origin || origin.length === 0) return null;
+  const [childSessionId, ...restOrigin] = origin;
+  if (!childSessionId) return null;
+  const { origin: _dropped, ...toolCallWithoutOrigin } = pending.toolCall;
+  const toolCall =
+    restOrigin.length > 0
+      ? { ...toolCallWithoutOrigin, origin: restOrigin }
+      : toolCallWithoutOrigin;
+  return {
+    childSessionId,
+    pending: {
+      toolCall,
+      ...(restOrigin.length > 0 ? { origin: restOrigin } : {}),
+      ...(pending.reason !== undefined ? { reason: pending.reason } : {}),
+    },
+  };
+}
+
 /** Predicate for a plain-text message on the main session (no origin): title material is drawn only from user/model text. */
 function isPlainText(role: "user" | "assistant") {
-  return (msg: OmniMessage): msg is OmniMessage<TextPayload> => {
+  return (msg: AmspRecord): msg is AmspRecord<TextPayload> => {
     const payload = msg.payload as { type?: string; role?: string };
     return (
       msg.type === "model_msg" &&
@@ -582,25 +677,65 @@ function isPlainText(role: "user" | "assistant") {
 }
 
 export class SessionManager {
-  private readonly entries = new Map<string, RuntimeEntry>();
+  // The state fields below are the AgentState component's (see agent-state.ts): this
+  // class keeps its logic and its names, the component keeps the memory.
+  private readonly state: AgentStateStore;
+  private readonly entries: Map<string, RuntimeEntry>;
+  /**
+   * Each registered subagent Session's ROOT Session: a subagent runs under its root's
+   * sandbox policy, as it runs under its root's approval mode, so a change the person makes
+   * in the composer reaches the children already running.
+   */
+  private readonly childRoots: Map<string, string>;
+
+  /** The Session whose policy governs `sessionId`: its root for a subagent, else itself. */
+  rootSessionOf(sessionId: string): string {
+    return this.childRoots.get(sessionId) ?? sessionId;
+  }
   /** Per-Session mutex (serializes get-or-load and status flips); auto-cleaned once the chain drains. */
-  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly locks: Map<string, Promise<unknown>>;
   private readonly log: (line: string) => void;
   /** Graceful-shutdown flag: once set, new Tasks/compactions are rejected (503). */
   private closed = false;
   /** Agents currently being deleted (key = agentKey): new Tasks/compactions are always rejected with 409 during this window. */
-  private readonly deletingAgents = new Set<string>();
+  private readonly deletingAgents: Set<string>;
   /** Sessions currently being deleted (guards against the entry/Trace file being rebuilt and reviving it inside the deletion race window). */
-  private readonly deletingSessions = new Set<string>();
+  private readonly deletingSessions: Set<string>;
+  /** Sessions whose runtime entry idle eviction leaves alone (see keepLoaded). */
+  private readonly keptLoaded = new Set<string>();
   /** Per-Agent config generation (key = agentKey), bumped by invalidateAgentRuntimes when a Project's credentials change. */
-  private readonly agentGenerations = new Map<string, number>();
-  /** Open streaming fragments of running sessions (fed by drive, served to GET /messages; see live-tail.ts). */
-  private readonly liveTail = new LiveTailTracker();
+  private readonly agentGenerations: Map<string, number>;
+  /** Ephemeral feedback dies with the Session's event channel, including for a stranded runtime. */
+  private readonly modelSwitchFailures = new WeakMap<
+    ReturnType<ChannelHub["get"]>,
+    ModelRefDto & { id: string }
+  >();
+  /** Each Project's model config as last seen (see noticeModelConfigEdit). */
+  private readonly modelConfigSeen = new Map<string, { table: unknown; models: string }>();
+  /** Hosted subagent children tracked while their parent entry is loaded. */
+  private readonly hostedChildren = new Map<string, HostedChildState>();
+  /** Open streaming fragments and the current run's records (fed by drive, served to GET /messages; see live-tail.ts). */
+  private readonly liveTail: LiveTail;
   private readonly sweepTimer: NodeJS.Timeout;
   /** Clock for persisted timestamps (see SessionManagerDeps.now); wall clock unless injected. */
   private readonly now: () => Date;
 
   constructor(private readonly deps: SessionManagerDeps) {
+    const state: AgentStateStore = deps.state ?? new AgentStateStore();
+    this.state = state;
+    // This generation works on the state from here on: whatever a run that is still going
+    // under an earlier generation starts when it ends, it starts through this one.
+    state.current = {
+      startQueuedFollowUp: (sessionId: string) => this.startQueuedFollowUp(sessionId),
+      startBackgroundNoticeTask: (sessionId: string) => this.startBackgroundNoticeTask(sessionId),
+    };
+    this.entries = state.entries;
+    this.childRoots = state.childRoots;
+    this.locks = state.locks;
+    this.deletingAgents = state.deletingAgents;
+    this.deletingSessions = state.deletingSessions;
+    this.agentGenerations = state.agentGenerations;
+    this.liveTail = state.liveTail;
     this.log = deps.log ?? ((line) => console.error(line));
     this.now = deps.now ?? (() => new Date());
     this.sweepTimer = setInterval(() => this.sweepIdle(), ENTRY_SWEEP_INTERVAL_MS);
@@ -609,16 +744,91 @@ export class SessionManager {
 
   // —— Query surface (used by Session listing / Agent active-count / SSE subscription replay) ——
 
-  statusOf(sessionId: string): SessionStatus {
+  private entryStatusOf(sessionId: string): SessionStatus {
     return this.entries.get(sessionId)?.status ?? "idle";
   }
 
+  private runningChildOwner(
+    childSessionId: string,
+  ): { entry: RuntimeEntry; runtime: RuntimeSession } | undefined {
+    for (const entry of this.entries.values()) {
+      for (const old of entry.retired?.keys() ?? []) {
+        if (
+          old
+            .listBackgroundSubagents?.()
+            .some((child) => child.sessionId === childSessionId && child.running)
+        ) {
+          return { entry, runtime: old };
+        }
+      }
+      if (
+        entry.session
+          .listBackgroundSubagents?.()
+          .some((child) => child.sessionId === childSessionId && child.running)
+      ) {
+        return { entry, runtime: entry.session };
+      }
+    }
+    return undefined;
+  }
+
+  private isHostedChildRunning(sessionId: string): boolean {
+    if (this.runningChildOwner(sessionId) !== undefined) return true;
+    const hosted = this.hostedChildren.get(sessionId);
+    if (hosted?.taskOpen && this.entryStatusOf(hosted.parentSessionId) !== "idle") {
+      return true;
+    }
+    return false;
+  }
+
+  statusOf(sessionId: string): SessionStatus {
+    const direct = this.entryStatusOf(sessionId);
+    if (direct !== "idle") return direct;
+    return this.isHostedChildRunning(sessionId) ? "running" : "idle";
+  }
+
   pendingApprovalCount(sessionId: string): number {
-    return this.entries.get(sessionId)?.approvals.size ?? 0;
+    const direct = this.entries.get(sessionId)?.approvals.size ?? 0;
+    if (direct > 0) return direct;
+    return this.pendingApprovals(sessionId).length;
   }
 
   pendingApprovals(sessionId: string): PendingApproval[] {
-    return this.entries.get(sessionId)?.approvals.list() ?? [];
+    const direct = this.entries.get(sessionId)?.approvals.list() ?? [];
+    if (direct.length > 0) return direct;
+    const hosted: PendingApproval[] = [];
+    for (const entry of this.entries.values()) {
+      for (const pending of entry.approvals.list()) {
+        if (pending.origin?.[0] === sessionId) {
+          const stripped = stripApprovalOrigin(pending);
+          if (stripped) hosted.push(stripped.pending);
+        }
+      }
+    }
+    return hosted;
+  }
+
+  pendingModel(sessionId: string): ModelRefDto | undefined {
+    const entry = this.entries.get(sessionId);
+    return entry?.queuedModel?.target ?? entry?.switchingModel;
+  }
+
+  modelSwitchFailure(sessionId: string): (ModelRefDto & { id: string }) | undefined {
+    const channel = this.deps.channels.peek(sessionId);
+    return channel && this.modelSwitchFailures.get(channel);
+  }
+
+  private clearModelSwitchFailure(sessionId: string): void {
+    const channel = this.deps.channels.peek(sessionId);
+    if (channel) this.modelSwitchFailures.delete(channel);
+  }
+
+  private recordModelSwitchFailure(entry: RuntimeEntry, target: ModelRefDto): void {
+    if (entry.queuedModel) return; // A newer accepted choice already superseded this switch.
+    this.modelSwitchFailures.set(this.deps.channels.get(entry.sessionId), {
+      ...target,
+      id: randomUUID(),
+    });
   }
 
   /** Number of queued follow-up tasks (`queueIfBusy`) awaiting auto-start. */
@@ -655,7 +865,31 @@ export class SessionManager {
    * running marks from this instead of parsing tool-output text.
    */
   subagentsOf(sessionId: string): BackgroundSubagentInfo[] {
-    return this.entries.get(sessionId)?.session.listBackgroundSubagents?.() ?? [];
+    const entry = this.entries.get(sessionId);
+    if (!entry) return [];
+    const children = entry.session.listBackgroundSubagents?.() ?? [];
+    for (const old of entry.retired?.keys() ?? []) {
+      for (const child of old.listBackgroundSubagents?.() ?? []) {
+        if (child.running && !children.some((item) => item.sessionId === child.sessionId)) {
+          children.push(child);
+        }
+      }
+    }
+    return children;
+  }
+
+  private childOwner(entry: RuntimeEntry, childId: string): RuntimeSession | undefined {
+    for (const old of entry.retired?.keys() ?? []) {
+      if (
+        old
+          .listBackgroundSubagents?.()
+          .some((child) => child.sessionId === childId && child.running)
+      )
+        return old;
+    }
+    if (entry.session.listBackgroundSubagents?.().some((child) => child.sessionId === childId))
+      return entry.session;
+    return undefined;
   }
 
   /**
@@ -670,15 +904,33 @@ export class SessionManager {
   async sendToSubagent(
     sessionId: string,
     childSessionId: string,
-    messages: OmniMessage[],
+    messages: AmspRecord[],
   ): Promise<SubagentMessageOutcome> {
-    const entry = await this.ensureEntry(sessionId);
+    // Loaded under the lock every other load takes: two concurrent loads would leave two
+    // runtimes, and the one dropped from the table would escape the Session's deletion.
+    const entry = await this.withLock(sessionId, () => this.ensureEntry(sessionId));
     entry.lastActivityMs = Date.now();
-    const childRow = this.deps.sessions.findById(childSessionId);
-    const resume =
-      childRow && childRow.projectId === entry.projectId
-        ? { agentId: childRow.agentId }
-        : undefined;
+    const parent = this.deps.sessions.findById(sessionId);
+    let resume: { agentId: string; subagentId?: string } | undefined;
+    const managed = this.childOwner(entry, childSessionId);
+    if (managed && this.entryStatusOf(childSessionId) === "idle")
+      return (await managed.sendToBackgroundSubagent?.(childSessionId, messages)) ?? "gone";
+    if (parent && this.entries.has(childSessionId)) {
+      const owned = await this.deps.traces?.ownedSubagents(parent);
+      if (owned?.some((child) => child.sessionId === childSessionId)) {
+        const delivered = await this.startTask(childSessionId, messages, { steerIfBusy: true });
+        return delivered.steered ? "steered" : "started";
+      }
+    }
+    if (
+      parent &&
+      !entry.session.listBackgroundSubagents?.().some((child) => child.sessionId === childSessionId)
+    ) {
+      const owned = await this.deps.traces?.ownedSubagents(parent);
+      const child = owned?.find((row) => row.sessionId === childSessionId);
+      if (child?.agentId)
+        resume = { agentId: child.agentId, ...(child.alias ? { subagentId: child.alias } : {}) };
+    }
     return (
       (await entry.session.sendToBackgroundSubagent?.(childSessionId, messages, {
         ...(resume ? { resume } : {}),
@@ -706,12 +958,34 @@ export class SessionManager {
     }
   }
 
-  /** Host abort of one child session's current run (core `Session.abortBackgroundSubagentRun`); false when the parent runtime is not loaded, the child is unknown, or it is idle. */
-  abortSubagentRun(sessionId: string, childSessionId: string): boolean {
+  /** Only a verified direct child can be stopped from its parent's panel. */
+  async abortSubagentRun(sessionId: string, childSessionId: string): Promise<boolean> {
     const entry = this.entries.get(sessionId);
-    if (!entry) return false;
-    entry.lastActivityMs = Date.now();
-    return entry.session.abortBackgroundSubagentRun?.(childSessionId) ?? false;
+    if (
+      entry &&
+      this.childOwner(entry, childSessionId)?.abortBackgroundSubagentRun?.(childSessionId)
+    ) {
+      this.denyChildApprovals(entry, childSessionId);
+      return true;
+    }
+    if (this.entryStatusOf(childSessionId) === "idle") return false;
+    const parent = this.deps.sessions.findById(sessionId);
+    if (
+      !parent ||
+      !(await this.deps.traces?.ownedSubagents(parent))?.some(
+        (child) => child.sessionId === childSessionId,
+      )
+    )
+      return false;
+    return this.abortTask(childSessionId);
+  }
+
+  private denyChildApprovals(entry: RuntimeEntry, childSessionId: string): void {
+    for (const pending of entry.approvals.list()) {
+      if (pending.origin?.[0] === childSessionId) {
+        entry.approvals.decide(pending.toolCall.payload.tool_call_id, "deny");
+      }
+    }
   }
 
   /** Queued follow-up tasks awaiting auto-start, as their display/recall info (id + content summary). */
@@ -720,13 +994,23 @@ export class SessionManager {
   }
 
   /**
-   * Live tail of a running session: one synthetic `partial_* start` OmniMessage per open
+   * Live tail of a running session: one synthetic `partial_* start` AmspRecord per open
    * streaming fragment, carrying the full accumulated content so far (see live-tail.ts).
    * Empty when idle or when nothing is streaming. GET /messages attaches this (with a
    * channel cursor) so a client joining mid-stream can render the in-progress message.
    */
-  liveFragments(sessionId: string): OmniMessage[] {
+  liveFragments(sessionId: string): AmspRecord[] {
     return this.liveTail.fragments(sessionId);
+  }
+
+  /**
+   * The current run's records (one drive: a Task, a goal loop, a compaction or a model switch)
+   * in publish order, each streamed fragment's deltas folded into its start, with the records
+   * the run starts at; null when no run is under way (see live-tail.ts). The run form of
+   * GET /messages attaches the records and cuts its history read before the run.
+   */
+  liveRun(sessionId: string): LiveRun | null {
+    return this.liveTail.run(sessionId);
   }
 
   /**
@@ -736,13 +1020,21 @@ export class SessionManager {
    * not caught up to yet — without this, a client rebuilding history during the connect
    * (the draft flow subscribes only after the input publish) loses the user's own message.
    */
-  pendingInputs(sessionId: string): OmniMessage[] {
-    return this.entries.get(sessionId)?.pendingInputs ?? [];
+  pendingInputs(sessionId: string): AmspRecord[] {
+    return (
+      this.entries.get(sessionId)?.pendingInputs ??
+      this.hostedChildren.get(sessionId)?.pendingInputs ??
+      []
+    );
   }
 
   /** The running Task's streamed bootstrap records (see RuntimeEntry.pendingBootstrap); empty when idle. */
-  pendingBootstrap(sessionId: string): OmniMessage[] {
-    return this.entries.get(sessionId)?.pendingBootstrap ?? [];
+  pendingBootstrap(sessionId: string): AmspRecord[] {
+    return (
+      this.entries.get(sessionId)?.pendingBootstrap ??
+      this.hostedChildren.get(sessionId)?.pendingBootstrap ??
+      []
+    );
   }
 
   /** Number of Sessions for this Agent that are currently running / compacting. */
@@ -754,9 +1046,48 @@ export class SessionManager {
     return n;
   }
 
+  /**
+   * Whether anything may be touching a Session's files right now: a Task or a compaction under
+   * way, input queued behind one, a background process or subagent still running, or the Session
+   * being deleted. A subagent child runs inside its root's runtime, so it is in use while its
+   * root is. A Session that is not loaded is not in use, and nothing loads it without a Task
+   * starting through the lock — so a caller that asks this and acts in the same synchronous
+   * step (a removal's check-then-rename, SessionActivity) cannot be overtaken by a Task.
+   */
+  sessionInUse(sessionId: string): boolean {
+    if (this.deletingSessions.has(sessionId)) return true;
+    const entry = this.entries.get(sessionId);
+    if (entry !== undefined && entryInUse(entry)) return true;
+    const root = this.childRoots.get(sessionId);
+    if (root === undefined || root === sessionId) return false;
+    if (this.deletingSessions.has(root)) return true;
+    const rootEntry = this.entries.get(root);
+    return rootEntry !== undefined && entryInUse(rootEntry);
+  }
+
+  /**
+   * Whether any Session of the Agent is in use ({@link sessionInUse}) — one of its own, or a
+   * subagent child of another Agent's Session that runs as this Agent — or the Agent is being
+   * deleted. What the Agent's shared folders (its tool environments) wait on.
+   */
+  agentInUse(projectId: string, agentId: string): boolean {
+    if (this.deletingAgents.has(agentKey(projectId, agentId))) return true;
+    for (const entry of this.entries.values()) {
+      if (entry.projectId === projectId && entry.agentId === agentId && entryInUse(entry)) {
+        return true;
+      }
+    }
+    for (const [child, root] of this.childRoots) {
+      if (child === root || !this.sessionInUse(child)) continue;
+      const row = this.deps.sessions.findById(child);
+      if (row !== null && row.projectId === projectId && row.agentId === agentId) return true;
+    }
+    return false;
+  }
+
   /** Add a newly created Session to the active table (status idle), avoiding a redundant load on the next Task. */
   adopt(row: SessionRow, session: RuntimeSession): void {
-    this.entries.set(row.sessionId, {
+    const entry: RuntimeEntry = {
       sessionId: row.sessionId,
       projectId: row.projectId,
       agentId: row.agentId,
@@ -764,7 +1095,7 @@ export class SessionManager {
       modelId: row.modelId,
       session,
       status: "idle",
-      approvals: new ApprovalRegistry(),
+      approvals: new ApprovalRegistry(() => this.publishApprovals(entry)),
       abort: null,
       running: null,
       generation: this.generationOf(row.projectId, row.agentId),
@@ -775,7 +1106,8 @@ export class SessionManager {
       returnedSteering: [],
       lastActivityMs: Date.now(),
       backgroundTasks: backgroundTaskCounts(session),
-    });
+    };
+    this.entries.set(row.sessionId, entry);
     // Same wiring as ensureEntry: adopt IS the entry path for a session created in this
     // process (POST /sessions), and a listener registered only on the loader path left
     // freshly created sessions unable to deliver idle-arrival completion reports.
@@ -797,7 +1129,10 @@ export class SessionManager {
    *   channel so every Session list shows which rows still own background work.
    */
   private registerNoticeListener(sessionId: string, session: RuntimeSession): void {
-    session.onBackgroundNotice?.(() => void this.startBackgroundNoticeTask(sessionId));
+    session.setSubagentResolver?.((address) => this.resolveSubagent(sessionId, address));
+    session.onBackgroundNotice?.(
+      () => void this.state.current?.startBackgroundNoticeTask(sessionId),
+    );
     session.onBackgroundMessage?.((msg) => this.forwardBackgroundMessage(sessionId, msg));
     session.onSubagentState?.(() => {
       const entry = this.entries.get(sessionId);
@@ -807,15 +1142,215 @@ export class SessionManager {
     // The entry-lifetime approve doubles as the children's fallback approval sink: a child
     // approval with no window and no background-launch standing sink escalates to the user
     // (SSE approval_request) instead of parking until the model's next poll — the parent
-    // session idle included.
+    // session idle included. Core wraps the sink with the command policy, so a child's `ask`
+    // hit routed there arrives with its policy reason and still reaches a person.
     const entry = this.entries.get(sessionId);
-    if (entry) session.setSubagentApprovalFallback?.(this.entryApprove(entry));
+    if (entry) {
+      session.setSubagentApprovalFallback?.(this.entryApprove(entry));
+      for (const child of this.subagentsOf(sessionId)) {
+        if (!this.hostedChildren.has(child.sessionId)) {
+          this.hostedChildren.set(child.sessionId, {
+            parentSessionId: sessionId,
+            publishedStatus: child.running ? "running" : "idle",
+            taskOpen: false,
+            awaitingFirstRequest: false,
+            compacting: false,
+            pendingInputs: [],
+            pendingBootstrap: [],
+          });
+        }
+        if (child.running && this.liveTail.run(child.sessionId) === null) {
+          this.liveTail.begin(child.sessionId);
+        }
+      }
+    }
+  }
+
+  private async resolveSubagent(callerId: string, address: string) {
+    const caller = this.deps.sessions.findById(callerId);
+    if (!caller) throw new Error("The calling Session is no longer available.");
+    const driver = this.entries.get(callerId)?.runDriver;
+    const allowed = () => Boolean(driver && this.deps.access?.canAccess(driver, caller.projectId));
+    if (driver && this.deps.access && !allowed()) throw new Error("Session access is unavailable.");
+    const suffix = address.replace(/^subagent-/, "");
+    // A non-user drive has no Project-wide authority. It can continue its own verified children.
+    if (!allowed() || address.startsWith("subagent-")) {
+      const own = (await this.deps.traces?.ownedSubagents(caller)) ?? [];
+      const matching = own.filter((child) =>
+        address.startsWith("subagent-")
+          ? child.alias === address
+          : child.sessionId === suffix || (suffix.length >= 8 && child.sessionId.endsWith(suffix)),
+      );
+      if (matching.length > 1)
+        throw new Error("Ambiguous Session suffix. Supply more characters or the full Session ID.");
+      const child = matching[0];
+      return child
+        ? {
+            sessionId: child.sessionId,
+            agentId: child.agentId,
+            alias: child.alias ?? child.sessionId,
+          }
+        : null;
+    }
+    const direct = this.deps.sessions.findById(suffix);
+    const rows = direct
+      ? direct.projectId === caller.projectId
+        ? [direct]
+        : []
+      : suffix.length >= 8
+        ? this.deps.sessions.findBySuffix(caller.projectId, suffix)
+        : [];
+    const targets: SessionRow[] = [];
+    for (const row of rows) {
+      const known = this.deps.sources.get(row.sessionId);
+      if (known === "subagent" || (known === undefined && (await this.deps.recordedChild?.(row)))) {
+        this.deps.sources.set(row.sessionId, "subagent");
+        targets.push(row);
+      }
+    }
+    if (targets.length > 1)
+      throw new Error("Ambiguous Session suffix. Supply more characters or the full Session ID.");
+    const target = targets[0];
+    if (!target)
+      throw new Error(
+        `unknown subagent_id ${address} (no accessible subagent Session has this ID or suffix)`,
+      );
+    const callerEntry = this.entries.get(callerId);
+    const local = callerEntry && this.childOwner(callerEntry, target.sessionId);
+    const own =
+      !local &&
+      (await this.deps.traces?.ownedSubagents(caller))?.some(
+        (child) => child.sessionId === target.sessionId,
+      );
+    const result = {
+      sessionId: target.sessionId,
+      agentId: target.agentId,
+      alias: target.sessionId.slice(-8),
+    };
+    if (
+      (!local || local === callerEntry?.session) &&
+      (local || own) &&
+      !this.entries.has(target.sessionId)
+    )
+      return result;
+    if (!allowed() || target.sessionId === callerId)
+      throw new Error("No accessible subagent Session matches this address.");
+    const hosted: HostedSubagentAccess = {
+      access: async (options) => {
+        if (!allowed() || !this.deps.sessions.findById(target.sessionId))
+          throw new Error("The subagent Session is unavailable.");
+        return this.accessHostedSubagent(target, options, driver!);
+      },
+    };
+    return { ...result, hosted };
+  }
+
+  /** Operate through the current owner. A cold child runs under its own indexed Agent and Trace. */
+  private async accessHostedSubagent(
+    target: SessionRow,
+    options: Parameters<HostedSubagentAccess["access"]>[0],
+    driver: string,
+  ) {
+    const id = target.sessionId;
+    this.assertSessionNotDeleting(id);
+    let ownerId: string | undefined;
+    let managed: RuntimeSession | undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.projectId !== target.projectId) continue;
+      managed = this.childOwner(entry, id);
+      if (managed) {
+        ownerId = entry.sessionId;
+        break;
+      }
+    }
+    const running = () =>
+      this.entryStatusOf(id) !== "idle" ||
+      managed
+        ?.listBackgroundSubagents?.()
+        .some((child) => child.sessionId === id && child.running) === true;
+    const channel = this.deps.channels.get(
+      this.entryStatusOf(id) !== "idle" ? id : (ownerId ?? id),
+    );
+    const wait = (timeout: number) =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          if (!running() || options.signal?.aborted) finish();
+        };
+        const unsubscribe = channel.subscribe(done);
+        const timer = setTimeout(finish, timeout);
+        function finish() {
+          clearTimeout(timer);
+          unsubscribe();
+          options.signal?.removeEventListener("abort", finish);
+          resolve();
+        }
+        options.signal?.addEventListener("abort", finish, { once: true });
+        done();
+      });
+    let action: string | undefined;
+    if (options.abort) {
+      const stopped =
+        (this.entryStatusOf(id) !== "idle" && this.abortTask(id)) ||
+        managed?.abortBackgroundSubagentRun?.(id);
+      action = stopped
+        ? "[subagent current run aborted]"
+        : "[subagent was already idle; nothing to abort]";
+      if (stopped && options.prompt.trim()) await wait(options.yieldMs);
+    }
+    if (options.prompt.trim() && !options.signal?.aborted) {
+      if (options.abort && running())
+        throw new Error("The original run is still stopping. Send the follow-up after it settles.");
+      const input = [userText(options.prompt, "parent_agent")];
+      if (managed && this.entryStatusOf(id) === "idle") {
+        const sent = await managed.sendToBackgroundSubagent?.(id, input);
+        if (sent !== "started" && sent !== "steered")
+          throw new Error("The subagent cannot accept input right now.");
+      } else await this.startTask(id, input, { steerIfBusy: true, driver });
+    }
+    if (running() && !options.signal?.aborted) await wait(options.yieldMs);
+    let cursor: MessageCursor | null = null;
+    let text: string | undefined;
+    do {
+      if (options.signal?.aborted) break;
+      if (
+        !this.deps.access?.canAccess(driver, target.projectId) ||
+        !this.deps.sessions.findById(id)
+      )
+        throw new Error("The subagent Session is unavailable.");
+      const page: MessagesPageResult | undefined = await this.deps.traces?.readMessagesPage?.(
+        target.projectId,
+        target.agentId,
+        id,
+        cursor ? { kind: "before", cursor, limit: 4 } : { kind: "tail", limit: 1 },
+      );
+      const answer = page?.messages.findLast(
+        (record) =>
+          record.type === "model_msg" &&
+          !record.origin?.length &&
+          "type" in record.payload &&
+          record.payload.type === "text" &&
+          record.payload.role === "assistant",
+      );
+      if (answer && "type" in answer.payload && answer.payload.type === "text")
+        text = answer.payload.text;
+      cursor = page?.before ? decodeCursor(page.before) : null;
+    } while (text === undefined && cursor);
+    return { running: running(), ...(action ? { action } : {}), ...(text ? { text } : {}) };
   }
 
   /**
    * The entry-lifetime approval callback: the registry, the per-decision approval-mode
    * re-read, and the SSE escalation are all entry-scoped, so one instance serves every run
    * of the entry and the children's session-lifetime fallback sink alike.
+   *
+   * This is also where the one cross-cutting approval override lives — wrapping the callback
+   * handed to `Session.run` rather than teaching the engine anything: an organization's
+   * sessions run with nobody watching, so a call their approval mode would hand to a person
+   * is denied here instead of waiting for an answer that is never coming (see `unattended`
+   * in approvals.ts). The marker is the row's durable `client = "org"` stamp — desk, ticket
+   * and the sub-sessions that inherit it — read per decision, so a row the reconcile pass
+   * stamps later is covered from its next decision on. The same holds for an `ask` hit, so
+   * an organization's Session never gets a `gh pr merge` through: nobody can say yes.
    */
   private entryApprove(entry: RuntimeEntry): ApproveFn {
     return makeApprove({
@@ -823,23 +1358,43 @@ export class SessionManager {
       getMode: () => this.deps.sessions.findById(entry.sessionId)?.approvalMode ?? "always-ask",
       toolPermission: (name) => entry.session.toolPermission(name),
       registry: entry.approvals,
-      publishRequest: (pending) =>
+      unattended: () => this.deps.sessions.findById(entry.sessionId)?.client === "org",
+      publishRequest: (pending) => {
         this.publishEvent(entry, {
           type: "approval_request",
           toolCall: pending.toolCall,
           ...(pending.origin !== undefined ? { origin: pending.origin } : {}),
-        }),
+          ...(pending.reason !== undefined ? { reason: pending.reason } : {}),
+        });
+        const childApproval = stripApprovalOrigin(pending);
+        if (childApproval) {
+          this.deps.channels.get(childApproval.childSessionId).publish(
+            {
+              type: "approval_request",
+              toolCall: childApproval.pending.toolCall,
+              ...(childApproval.pending.origin !== undefined
+                ? { origin: childApproval.pending.origin }
+                : {}),
+              ...(childApproval.pending.reason !== undefined
+                ? { reason: childApproval.pending.reason }
+                : {}),
+            },
+            "server_event",
+          );
+        }
+      },
     });
   }
 
   /** Publishes one live background-subagent message and records its usage (fire-and-forget; the child's own Trace is the durable record). */
-  private forwardBackgroundMessage(sessionId: string, msg: OmniMessage): void {
+  private forwardBackgroundMessage(sessionId: string, msg: AmspRecord): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
     // A child producing messages IS session activity: without this stamp the idle sweep
     // measures only the launching task, and a long background run ages into eviction.
     entry.lastActivityMs = Date.now();
     this.deps.channels.get(entry.sessionId).publish(msg);
+    this.publishChildStreamMessage(entry, msg);
     const ctx: UsageContext = {
       projectId: entry.projectId,
       agentId: entry.agentId,
@@ -883,6 +1438,29 @@ export class SessionManager {
     for (const agentId of agentIds) this.invalidateAgentRuntimes(projectId, agentId);
   }
 
+  /**
+   * The same invalidation for a model change written to the Project config file by anyone
+   * else — the CLI, a hand edit, another process on this data root. Called before a runtime
+   * is built or reused; one stat while the file is unchanged. Only the model keys are
+   * compared, by content: a rename or a chat-defaults edit must not rebuild runtimes, and a
+   * fresh mtime re-reads the file without meaning it changed. A Project's first look only
+   * records — there is nothing to compare it with.
+   */
+  async noticeModelConfigEdit(projectId: string): Promise<void> {
+    // An unreadable file is the load's to report.
+    const table = await this.deps.projectConfig?.readRaw(projectId).catch(() => undefined);
+    const seen = this.modelConfigSeen.get(projectId);
+    if (table === undefined || table === seen?.table) return;
+    const models = JSON.stringify([
+      table.models,
+      table.providers,
+      table.default_model,
+      table.vision_model,
+    ]);
+    this.modelConfigSeen.set(projectId, { table, models });
+    if (seen !== undefined && seen.models !== models) this.invalidateProjectRuntimes(projectId);
+  }
+
   // —— Task / compaction drive ——
 
   /**
@@ -895,12 +1473,25 @@ export class SessionManager {
    * message's file attachments to disk) can find out about the ordinary "a Task is already
    * running" rejection before doing it, instead of undoing it afterwards.
    */
-  assertCanAcceptTask(sessionId: string, opts?: { queueIfBusy?: boolean }): void {
+  assertCanAcceptTask(
+    sessionId: string,
+    opts?: { queueIfBusy?: boolean; interrupt?: boolean; steerIfBusy?: boolean },
+  ): void {
     this.assertOpen();
     this.assertAgentNotDeleting(sessionId);
     this.assertSessionNotDeleting(sessionId);
     const entry = this.entries.get(sessionId);
-    if (entry && !opts?.queueIfBusy) this.assertIdle(entry);
+    if (!opts?.queueIfBusy && !opts?.interrupt && !opts?.steerIfBusy) {
+      if (entry) {
+        this.assertIdle(entry);
+      } else if (this.isHostedChildRunning(sessionId)) {
+        throw new HttpError(
+          409,
+          "task_in_progress",
+          "This Session already has a Task in progress.",
+        );
+      }
+    }
   }
 
   /**
@@ -916,6 +1507,13 @@ export class SessionManager {
       this.assertSessionNotDeleting(sessionId);
       const entry = this.entries.get(sessionId);
       if (entry) this.assertIdle(entry);
+      else if (this.isHostedChildRunning(sessionId)) {
+        throw new HttpError(
+          409,
+          "task_in_progress",
+          "This Session already has a Task in progress.",
+        );
+      }
       return operation();
     });
   }
@@ -932,35 +1530,154 @@ export class SessionManager {
    * not carry (the pre-attachment text and where each file landed on disk); every other
    * caller's store is read off the input, so a queued follow-up is recallable and shows
    * its content whichever path queued it.
+   *
+   * With `interrupt`, a busy session aborts its run and the input waits at the head of the
+   * queue instead (see enqueueInterrupt). So does an idle one whose queue has not drained yet,
+   * so that the interrupt cannot overtake an earlier one still waiting to start.
+   *
+   * With `steerIfBusy`, a running Task takes the input as steering, exactly as `steer` gives it
+   * (`steered: true`; `recall` is then the steering message's content). A compaction has no
+   * Task to steer, and a run already settling no longer takes steering (core refuses it): both
+   * queue the input as `queueIfBusy` does. Decided here, under the lock, so one request does
+   * whatever the Session's state calls for.
+   *
+   * `promptHooks` names the composer's switches (prompt-hooks.ts): their contexts join the input
+   * behind the user's message once it is known to start, queue or interrupt — a steered input
+   * takes none, as steering consults no `user_prompt` hook. `recall` stays the user's own.
    */
   async startTask(
     sessionId: string,
-    input: OmniMessage[],
-    opts?: { queueIfBusy?: boolean; recall?: RecallStore },
-  ): Promise<{ sessionId: string; queued: boolean }> {
+    input: AmspRecord[],
+    opts?: {
+      queueIfBusy?: boolean;
+      interrupt?: boolean;
+      steerIfBusy?: boolean;
+      recall?: RecallStore;
+      promptHooks?: readonly string[];
+      /**
+       * The signed-in person sending it: the driver of the run it starts — now, or when it leaves
+       * the queue (RuntimeEntry.runDriver). Absent for everything nobody signed in sent: the local
+       * API token, schedules without a creator, the Agent API, company mode, the bridge.
+       */
+      driver?: string;
+    },
+  ): Promise<{ sessionId: string; queued: boolean; steered?: boolean }> {
+    return this.withLock(sessionId, async () => {
+      this.assertOpen();
+      this.assertAgentNotDeleting(sessionId);
+      this.assertSessionNotDeleting(sessionId);
+      const hostedOwner = !this.entries.has(sessionId)
+        ? this.runningChildOwner(sessionId)
+        : undefined;
+      if (hostedOwner) {
+        if (opts?.steerIfBusy) {
+          const outcome = await hostedOwner.runtime.sendToBackgroundSubagent?.(sessionId, input);
+          if (outcome === "steered" || outcome === "started") {
+            hostedOwner.entry.lastActivityMs = Date.now();
+            return {
+              sessionId,
+              queued: false,
+              ...(outcome === "steered" ? { steered: true } : {}),
+            };
+          }
+        }
+        if (!opts?.queueIfBusy && !opts?.interrupt && !opts?.steerIfBusy) {
+          throw new HttpError(
+            409,
+            "task_in_progress",
+            "This Session already has a Task in progress.",
+          );
+        }
+      }
+      const entry = await this.ensureEntry(sessionId);
+      // Neither started nor queued on a runtime stranded on a model it cannot reach.
+      assertNotStranded(entry);
+      if (
+        opts?.steerIfBusy &&
+        entry.status === "running" &&
+        this.steerRunning(entry, input, opts.recall ?? recallStoreOf(input), opts.driver)
+      ) {
+        return { sessionId: entry.sessionId, queued: false, steered: true };
+      }
+      // A person's message opens a fresh chain for company mode's hop accounting, whether the
+      // Task starts now or waits in the queue (see SessionManagerDeps.onHumanInput).
+      if (isHumanInput(input)) this.deps.onHumanInput?.(sessionId);
+      // Each branch below adds the switches' contexts once it is known to take the input;
+      // without a switch nothing is awaited, so a plain Task starts exactly as it always did.
+      const hooks = opts?.promptHooks ?? [];
+      const hostedRunning = this.isHostedChildRunning(entry.sessionId);
+      if (
+        opts?.interrupt &&
+        (entry.status !== "idle" || hostedRunning || entry.followUps.length > 0)
+      ) {
+        this.assertQueueRoom(entry);
+        this.enqueueInterrupt(entry, {
+          id: randomUUID(),
+          input: hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
+          recall: opts.recall ?? recallStoreOf(input),
+          ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
+        });
+        return { sessionId: entry.sessionId, queued: true };
+      }
+      if (
+        (entry.status !== "idle" || hostedRunning || entry.queuedModel) &&
+        (opts?.queueIfBusy || opts?.steerIfBusy)
+      ) {
+        this.assertQueueRoom(entry);
+        entry.followUps.push({
+          id: randomUUID(),
+          input: hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
+          // The original content rides the queue so a recall can hand it back, and so the
+          // queued line shows what is waiting (see recallFollowUp). Callers that know more
+          // than the input carries pass their own; the rest get it read off the input.
+          recall: opts.recall ?? recallStoreOf(input),
+          // Who queued it drives the run it becomes, not the run in progress now.
+          ...(opts.driver !== undefined ? { driver: opts.driver } : {}),
+        });
+        entry.lastActivityMs = Date.now();
+        // Re-publish the current state so subscribers pick up the new queued count (the
+        // input itself is published when the follow-up actually starts).
+        this.publishState(entry, this.statusOf(entry.sessionId));
+        return { sessionId: entry.sessionId, queued: true };
+      }
+      this.assertIdle(entry);
+      this.launchTask(
+        entry,
+        hooks.length > 0 ? await withPromptHooks(entry.session, input, hooks) : input,
+        opts?.driver ?? null,
+      );
+      return { sessionId: entry.sessionId, queued: false };
+    });
+  }
+
+  /**
+   * Retry a failed or stopped run (`POST /retry`): a Task started with EMPTY input, so core
+   * sends the input of the turn that did not finish — held as carry-over since the run ended
+   * `fatal`, gave up reconnecting or was stopped by the user, with whatever the model had
+   * already written — and nothing else. No user message is published or recorded, and with no
+   * Prompt there is no user_prompt consult. Gated like startTask (busy is the same 409) but
+   * never queued, and refused with 409 `nothing_to_retry` when nothing is held — the user's
+   * next message already resent that input, or no run was cut short — since the run would end
+   * at once and the client would watch a Task start and stop with nothing sent. Not a person's
+   * input for company mode's hop accounting: the turn it resends was counted, or not, when
+   * it was first sent.
+   */
+  async retryTask(sessionId: string, driver?: string): Promise<{ sessionId: string }> {
     return this.withLock(sessionId, async () => {
       this.assertOpen();
       this.assertAgentNotDeleting(sessionId);
       this.assertSessionNotDeleting(sessionId);
       const entry = await this.ensureEntry(sessionId);
-      if (entry.status !== "idle" && opts?.queueIfBusy) {
-        entry.followUps.push({
-          id: randomUUID(),
-          input,
-          // The original content rides the queue so a recall can hand it back, and so the
-          // queued line shows what is waiting (see recallFollowUp). Callers that know more
-          // than the input carries pass their own; the rest get it read off the input.
-          recall: opts.recall ?? recallStoreOf(input),
-        });
-        entry.lastActivityMs = Date.now();
-        // Re-publish the current state so subscribers pick up the new queued count (the
-        // input itself is published when the follow-up actually starts).
-        this.publishState(entry, entry.status);
-        return { sessionId: entry.sessionId, queued: true };
-      }
       this.assertIdle(entry);
-      this.launchTask(entry, input);
-      return { sessionId: entry.sessionId, queued: false };
+      if (!entry.session.hasPendingInput?.()) {
+        throw new HttpError(
+          409,
+          "nothing_to_retry",
+          "There is nothing to retry: the unfinished turn's input has already been sent.",
+        );
+      }
+      this.launchTask(entry, [], driver ?? null);
+      return { sessionId: entry.sessionId };
     });
   }
 
@@ -972,7 +1689,9 @@ export class SessionManager {
    * `user_prompt` hook (hooks run in core and nowhere else — `Session.runUserPromptHook`)
    * writes the Session's goal file and answers the round-1 protocol message; it runs under
    * the session lock AFTER the idle check, since it overwrites the goal file a running goal
-   * is reading. Not installed (null) is the route's 409; an empty answer a 500. Round inputs
+   * is reading. An Agent without the goal plugin's hook package is refused with the route's
+   * 409 before the Session is even loaded (goal-plugin.ts); a loaded Session whose hook
+   * answers null is the same 409, and an empty answer a 500. Round inputs
    * are yielded by core and published like any streamed message; progress additionally goes
    * out as goal_* server events (the run state itself is the goal file the plugin maintains).
    */
@@ -980,7 +1699,7 @@ export class SessionManager {
     sessionId: string,
     args: {
       /** The user's own message(s) exactly as submitted — text and images, no wrapping. */
-      messages: OmniMessage[];
+      messages: AmspRecord[];
       /** The user's own objective text (leading marker blocks stripped): what the plugin records, the goal_started event and the title material. */
       objective: string;
       budget: number;
@@ -990,19 +1709,25 @@ export class SessionManager {
       this.assertOpen();
       this.assertAgentNotDeleting(sessionId);
       this.assertSessionNotDeleting(sessionId);
+      await this.assertGoalPluginInstalled(sessionId);
       const entry = await this.ensureEntry(sessionId);
+      assertNotStranded(entry);
       this.assertIdle(entry);
       const objective = args.objective;
-      const started = await entry.session.runUserPromptHook?.("goal", objective, {
-        budget: args.budget,
-      });
-      if (!started) {
-        throw new HttpError(
-          409,
-          "goal_plugin_not_installed",
-          "Goal mode needs the goal plugin installed on this agent.",
-        );
-      }
+      // A start hook that fails (its script errs or times out, or the sandbox refuses to run
+      // it) is a refusal naming its reason, with no Task submitted — not an internal error.
+      const started = await entry.session
+        .runUserPromptHook?.("goal", objective, { budget: args.budget })
+        .catch((err: unknown) => {
+          if (err instanceof HttpError) throw err;
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new HttpError(
+            409,
+            "goal_start_failed",
+            `Goal mode could not start: the goal plugin's start hook failed (${reason}).`,
+          );
+        });
+      if (!started) throw goalPluginNotInstalled();
       if (!started.context) {
         throw new HttpError(
           500,
@@ -1015,19 +1740,19 @@ export class SessionManager {
       // objective). Later rounds are the stop hook's continues, which core stamps the same way.
       const input = [...args.messages, userText(started.context, "harness")];
       const ac = new AbortController();
+      // A goal drives itself round after round: it runs for nobody (RuntimeEntry.runDriver).
+      entry.runDriver = null;
       entry.status = "running";
       entry.abort = ac;
       entry.lastActivityMs = Date.now();
-      // Round-1 input: same publish + pendingInputs hold as launchTask. Core never yields
-      // a run's own initial input (only the stop hook's later injections), so without this
-      // publish the round-1 messages reach only the Trace — a page already subscribed (a
+      // Round-1 input: same echo + pendingInputs hold as launchTask. Core never yields
+      // a run's own initial input (only the stop hook's later injections), so without the
+      // echo the round-1 messages reach only the Trace — a page already subscribed (a
       // second goal on the session) would not see the user's message or the protocol
       // message until a reload. Append + bootstrap reset for the same abort-mid-bootstrap
       // reasons as launchTask.
       entry.pendingInputs = [...entry.pendingInputs, ...input];
       entry.pendingBootstrap = [];
-      const channel = this.deps.channels.get(entry.sessionId);
-      for (const msg of input) channel.publish(msg);
       this.publishState(entry, "running");
       const approve = this.entryApprove(entry);
       this.publishEvent(entry, {
@@ -1043,7 +1768,7 @@ export class SessionManager {
         signal: ac.signal,
       });
       // The objective doubles as the title material (same role as a task's input text).
-      entry.running = this.drive(entry, gen, { userExcerpt: objective });
+      entry.running = this.drive(entry, gen, { userExcerpt: objective, echo: input });
       return { sessionId: entry.sessionId };
     });
   }
@@ -1051,8 +1776,10 @@ export class SessionManager {
   /**
    * Taps a goal run's stream for `drive`: round boundaries become goal_round events —
    * round 1 from the seeded input (core never yields a run's initial input, so it is
-   * counted here, where startGoal published it), later rounds from the stop-hook continues
-   * core yields — and the goal hook's `stop` event becomes the
+   * counted here, from what startGoal echoes), later rounds from the stop-hook continues
+   * core yields, each announced by the hook's `continue` event; a harness-stamped input
+   * nothing announced is another package's user_prompt context riding behind the
+   * objective, not a round — and the goal hook's `stop` event becomes the
    * goal_finished server event. `used` is what the hook last recorded in its event's
    * `output` — the same number its budget check used — so the UI never shows a different
    * figure. A stream that ends without the hook's terminal event (a cut-off run, an
@@ -1061,12 +1788,12 @@ export class SessionManager {
   private async *goalStream(
     entry: RuntimeEntry,
     args: {
-      input: OmniMessage[];
+      input: AmspRecord[];
       budget: number;
       approve: ApproveFn;
       signal: AbortSignal;
     },
-  ): AsyncGenerator<OmniMessage> {
+  ): AsyncGenerator<AmspRecord> {
     const gen = entry.session.run(args.input, {
       approve: args.approve,
       signal: args.signal,
@@ -1087,9 +1814,13 @@ export class SessionManager {
         });
       }
     }
+    // Set by a stop hook's `continue` event, spent by the input that follows it.
+    let continued = false;
     try {
       for await (const msg of gen) {
-        if (isHookInput(msg)) {
+        if (isHookContinue(msg)) continued = true;
+        if (continued && isHookInput(msg)) {
+          continued = false;
           round++;
           this.publishEvent(entry, {
             type: "goal_round",
@@ -1135,16 +1866,26 @@ export class SessionManager {
     });
   }
 
-  /** Shared task launch (fresh tasks and auto-started follow-ups): flips to running, publishes the input, and drives the run. Caller holds the session lock and has verified idle. */
-  private launchTask(entry: RuntimeEntry, input: OmniMessage[]): void {
-    const channel = this.deps.channels.get(entry.sessionId);
+  /**
+   * Shared task launch (fresh tasks, auto-started follow-ups and retries): flips to running
+   * and drives the run, which echoes the input. Caller holds the session lock and has verified
+   * idle. A retry's input is empty: nothing is echoed or held, and drive gets no title
+   * material — the turn it resends already offered its text when it was first sent.
+   *
+   * `driver` is the signed-in person who started this run, null for a run nobody started; it
+   * holds until the run ends (drive's finally) or someone else steers it (steerRunning).
+   */
+  private launchTask(entry: RuntimeEntry, input: AmspRecord[], driver: string | null = null): void {
+    // Every Task starts here — a retry, a queued follow-up, a background notice's delivery.
+    assertNotStranded(entry);
     const ac = new AbortController();
+    entry.runDriver = driver;
     entry.status = "running";
     entry.abort = ac;
     entry.lastActivityMs = Date.now();
-    // Publish the input messages first (visible to other subscribers; the Trace is
-    // persisted by the SDK), then flip the running status. The same envelopes are held as
-    // pendingInputs so GET /messages can serve them before the engine's Trace write
+    // The input messages are echoed by drive, right behind the run's first task_begin (see
+    // InputEcho; the Trace is persisted by the SDK, in that order). The same envelopes are
+    // held as pendingInputs so GET /messages can serve them before the engine's Trace write
     // catches up (delayed by the first run's MCP connect). APPEND, don't replace: inputs
     // of a run aborted mid-bootstrap are still held (nothing reached the Trace; core
     // carries them into this run) and must stay served until this run persists them.
@@ -1152,7 +1893,6 @@ export class SessionManager {
     // its own connect phase, and a stale aborted pair would render as an extra row.
     entry.pendingInputs = [...entry.pendingInputs, ...input];
     entry.pendingBootstrap = [];
-    for (const msg of input) channel.publish(msg);
     this.publishState(entry, "running");
 
     const approve = this.entryApprove(entry);
@@ -1162,12 +1902,14 @@ export class SessionManager {
     });
     // This call's input user text is the whole title source: drive persists its first
     // words as the immediate fallback and hands it to the LLM as the generation material
-    // (user input only — generation never waits for model output).
+    // (user input only — generation never waits for model output; a switch's context from
+    // prompt-hooks.ts is the harness's text, not the user's).
     const userExcerpt = input
       .filter(isPlainText("user"))
+      .filter((m) => m.payload.sender !== "harness")
       .map((m) => m.payload.text)
       .join("\n");
-    entry.running = this.drive(entry, gen, { userExcerpt });
+    entry.running = this.drive(entry, gen, { userExcerpt, echo: input });
   }
 
   /**
@@ -1185,9 +1927,35 @@ export class SessionManager {
         const row = this.deps.sessions.findById(sessionId);
         if (row && this.deletingAgents.has(agentKey(row.projectId, row.agentId))) return;
         const entry = this.entries.get(sessionId);
-        if (!entry || entry.status !== "idle" || entry.followUps.length === 0) return;
-        const next = entry.followUps.shift()!;
-        this.launchTask(entry, next.input);
+        if (!entry || entry.status !== "idle") return;
+        const waiting = entry.queuedModel;
+        const first = entry.followUps[0];
+        if (waiting && !first?.interrupt && (!first || !waiting.after.has(first.id))) {
+          delete entry.queuedModel;
+          try {
+            const result = await this.switchUnderLock(entry, waiting.target);
+            if (!result.switched) return; // The handoff will resume this same drain.
+          } catch (err) {
+            this.recordModelSwitchFailure(entry, waiting.target);
+            this.deps.errors?.record({
+              source: "session",
+              code: "session_switch_failed",
+              err,
+              ctx: {
+                projectId: entry.projectId,
+                agentId: entry.agentId,
+                sessionId,
+              },
+            });
+            this.log(
+              `[session] Deferred model switch failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          this.publishState(entry, "idle");
+        }
+        const next = entry.followUps.shift();
+        if (next) this.launchTask(entry, next.input, next.driver ?? null);
+        else void this.state.current?.startBackgroundNoticeTask(sessionId);
       });
     } catch (err) {
       this.log(`[followup] auto-start failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1201,6 +1969,7 @@ export class SessionManager {
       this.assertAgentNotDeleting(sessionId);
       this.assertSessionNotDeleting(sessionId);
       const entry = await this.ensureEntry(sessionId);
+      assertNotStranded(entry);
       this.assertIdle(entry);
       // When there's nothing to compact, core's compact() yields no messages at all: we
       // can't just return 202 and walk away, or the frontend would wait forever for a
@@ -1217,17 +1986,244 @@ export class SessionManager {
       entry.abort = ac;
       entry.lastActivityMs = Date.now();
       this.publishState(entry, "compacting");
-      const gen = entry.session.compact({ signal: ac.signal });
+      // The compaction's tool rounds are approved like a Task's calls: under always-ask a
+      // hand-off file write waits for the user's click, as any write would.
+      const gen = entry.session.compact({ approve: this.entryApprove(entry), signal: ac.signal });
       entry.running = this.drive(entry, gen);
       return { sessionId: entry.sessionId };
     });
   }
 
+  /**
+   * Switches the Session's model in place (`POST /switch-model`) — core `Session.switchModel`,
+   * gated like a compaction (open, not deleting, idle). Core decides everything before its
+   * first event, so the head of its stream is pulled here, under the lock, and tells the three
+   * outcomes apart:
+   *
+   * - it throws — a refusal, answered 409 with the code of its reason (see `switchRefusal`);
+   * - it is already done — a Session that never ran has no context to close: core re-assembled
+   *   its first context on the target, nothing streams, and the row carries the new pair by
+   *   the time this returns (`switched: true`; the route answers with the fresh DTO);
+   * - it yields — a driven run like a compaction (`switched: false`): status `compacting`,
+   *   idle when it ends. The head is a compaction's begin, the first record of a bootstrap (a
+   *   Session loaded from its Trace opens its context first), or — for a context with no
+   *   completed turn, which streams no pair — the opener's first record.
+   *
+   * The switch is the entry's run from that pull on — it can be stopped, and a deletion or a
+   * shutdown waits for it — while the entry only reads `compacting` once there is something
+   * to stream, so a refusal never flickers a state.
+   *
+   * The entry and the row follow the runtime as the new context's `session_meta` passes
+   * through the drive (see `drive`); a switch that does not complete streams no meta and
+   * leaves them where they were. Usage: a drive bills to the model it started on, so the
+   * switch's compaction request goes to the model that served it and the next run to the new
+   * one.
+   *
+   * A Session not in memory is loaded the ordinary way first, so a refusal of the target is
+   * core's, as for any loaded Session. Only one the ordinary load refuses — its model can no
+   * longer be reached — is loaded for this switch alone (`SessionLoader.load`'s `switchTo`):
+   * with a Trace it is resumed anyway, since core then hands its history over by Trace path
+   * rather than ask that model for a summary; without one it is rebuilt on the target, and the
+   * load is the whole switch (200, or the target's 409). Such a runtime runs nothing on the
+   * model it cannot reach (`RuntimeEntry.stranded`), and one the switch did not move is not
+   * kept: the next access loads it the ordinary way and meets the ordinary refusal.
+   */
+  async startSwitch(
+    sessionId: string,
+    ref: ModelRefDto,
+    whenIdle = false,
+  ): Promise<{ sessionId: string; switched: boolean }> {
+    return this.withLock(sessionId, async () => {
+      this.assertOpen();
+      this.assertAgentNotDeleting(sessionId);
+      this.assertSessionNotDeleting(sessionId);
+      const active = this.entries.get(sessionId);
+      if (whenIdle && active && (active.status !== "idle" || active.queuedModel)) {
+        const nextModel = active.switchingModel ?? active;
+        if (matchesModel(nextModel, ref)) {
+          // An issued handoff runs to completion. Cancel only the choice waiting behind it.
+          delete active.queuedModel;
+        } else {
+          if (!active.session.switchModel) {
+            throw new HttpError(
+              409,
+              "model_unavailable",
+              "Switching the model is not available for this Session.",
+            );
+          }
+          try {
+            await active.session.validateSwitchTarget?.(ref);
+          } catch (err) {
+            throw switchRefusal(err, ref);
+          }
+          active.queuedModel = {
+            target: ref,
+            after: active.queuedModel?.after ?? new Set(active.followUps.map((item) => item.id)),
+          };
+        }
+        this.clearModelSwitchFailure(sessionId);
+        this.publishState(active, active.status);
+        // The active run can finish while the target's credentials are being checked.
+        if (active.status === "idle" && active.queuedModel) {
+          void this.state.current?.startQueuedFollowUp(sessionId);
+        }
+        return { sessionId, switched: !this.pendingModel(sessionId) };
+      }
+      const held = active ?? this.deps.sessions.findById(sessionId);
+      if (held && matchesModel(held, ref)) {
+        if (whenIdle) {
+          this.clearModelSwitchFailure(sessionId);
+          return { sessionId, switched: true };
+        }
+        throw new HttpError(
+          409,
+          "same_model",
+          `This Session already runs on ${ref.provider} / ${ref.modelId}.`,
+        );
+      }
+      const entry = await this.ensureEntry(sessionId, { switchTo: ref });
+      this.assertIdle(entry);
+      return this.switchUnderLock(entry, ref);
+    });
+  }
+
+  private async switchUnderLock(
+    entry: RuntimeEntry,
+    ref: ModelRefDto,
+  ): Promise<{ sessionId: string; switched: boolean }> {
+    const from = { provider: entry.provider, modelId: entry.modelId };
+    if (from.provider === ref.provider && from.modelId === ref.modelId) {
+      // The load rebuilt a Session that left no Trace on the target: switched already.
+      this.clearModelSwitchFailure(entry.sessionId);
+      return { sessionId: entry.sessionId, switched: true };
+    }
+    if (!entry.session.switchModel) {
+      throw new HttpError(
+        409,
+        "model_unavailable",
+        "Switching the model is not available for this Session.",
+      );
+    }
+    // A runtime loaded for this switch alone that the switch did not move is dropped once
+    // nothing holds it: the next access loads it the ordinary way.
+    const dropUnmoved = (): void => {
+      if (!entry.stranded || this.entries.get(entry.sessionId) !== entry) return;
+      if (entry.status !== "idle" || entry.running !== null || entry.followUps.length > 0) return;
+      this.entries.delete(entry.sessionId);
+    };
+    const ac = new AbortController();
+    const gen = entry.session.switchModel({
+      ...ref,
+      approve: this.entryApprove(entry),
+      signal: ac.signal,
+    });
+    const head = gen.next();
+    const settled = (): void => {
+      delete entry.switchingModel;
+      entry.abort = null;
+      entry.running = null;
+    };
+    // One promise for the whole switch — the pull, then the drive behind it — so whoever
+    // waits for this entry's run to end waits for both.
+    entry.abort = ac;
+    entry.switchingModel = ref;
+    entry.running = head.then((first) => {
+      this.clearModelSwitchFailure(entry.sessionId);
+      if (first.done) return settled();
+      entry.status = "compacting";
+      this.publishState(entry, "compacting");
+      const stream = resumeSwitch(first.value, gen, () => {
+        if (!ac.signal.aborted && !matchesModel(entry, ref)) {
+          this.recordModelSwitchFailure(entry, ref);
+        }
+      });
+      return this.drive(entry, stream).then(dropUnmoved);
+    }, settled);
+    let first: IteratorResult<AmspRecord, StopReason>;
+    try {
+      first = await head;
+    } catch (err) {
+      settled();
+      dropUnmoved();
+      throw switchRefusal(err, ref);
+    }
+    entry.lastActivityMs = Date.now();
+    if (!first.done) return { sessionId: entry.sessionId, switched: false };
+    this.syncEntryModel(entry);
+    return { sessionId: entry.sessionId, switched: true };
+  }
+
+  /** Who is told when a Session's model moves (see `onModelChanged`). */
+  private readonly modelListeners = new Set<(sessionId: string, model: ModelRefDto) => void>();
+
+  /**
+   * Subscribes to a Session's model moving: an in-session switch completing, or a row brought
+   * back in step with its Trace when the Session loads. The listener runs once the entry and
+   * the row carry the new pair. Returns the unsubscribe. Company mode listens: an employee's
+   * model is its desk Session's.
+   */
+  onModelChanged(listener: (sessionId: string, model: ModelRefDto) => void): () => void {
+    this.modelListeners.add(listener);
+    return () => void this.modelListeners.delete(listener);
+  }
+
+  /**
+   * Moves the entry — and the row it caches into — to the model the runtime reports itself on,
+   * when that differs: the pair the next drive attributes usage to, and the one
+   * `GET /sessions/:id` describes. A runtime that reports none (test fakes) leaves the entry
+   * alone. The row write is guarded like the other bookkeeping writes (see `touchRow`): a
+   * switch must not be stranded mid-drive by a closed DB handle, and the entry is right either
+   * way. The same holds for whoever listens: a listener that throws is recorded, not rethrown.
+   */
+  private syncEntryModel(entry: RuntimeEntry): void {
+    const model = runtimeModelOf(entry.session);
+    if (!model) return;
+    if (entry.provider === model.provider && entry.modelId === model.modelId) return;
+    entry.provider = model.provider;
+    entry.modelId = model.modelId;
+    // Off the model it could not reach, a runtime loaded for a switch alone is an ordinary one.
+    delete entry.stranded;
+    const ctx = { projectId: entry.projectId, agentId: entry.agentId, sessionId: entry.sessionId };
+    try {
+      this.deps.sessions.updateModel(entry.sessionId, model.provider, model.modelId);
+    } catch (err) {
+      this.log(
+        `[session] model bookkeeping failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      this.deps.errors?.record({
+        source: "session",
+        err,
+        ctx,
+        code: "session_model_update_failed",
+      });
+    }
+    for (const listener of this.modelListeners) {
+      try {
+        listener(entry.sessionId, model);
+      } catch (err) {
+        this.deps.errors?.record({
+          source: "session",
+          err,
+          ctx,
+          code: "session_model_listener_failed",
+        });
+      }
+    }
+  }
+
   /** Submit an approval decision; returns false if the pending approval doesn't exist (already decided/unknown). */
   decideApproval(sessionId: string, toolCallId: string, decision: "allow" | "deny"): boolean {
     const entry = this.entries.get(sessionId);
-    if (!entry) return false;
-    return entry.approvals.decide(toolCallId, decision);
+    if (entry?.approvals.decide(toolCallId, decision)) return true;
+    for (const parent of this.entries.values()) {
+      const pending = parent.approvals
+        .list()
+        .find((p) => p.toolCall.payload.tool_call_id === toolCallId && p.origin?.[0] === sessionId);
+      if (pending) {
+        return parent.approvals.decide(toolCallId, decision);
+      }
+    }
+    return false;
   }
 
   /**
@@ -1244,15 +2240,40 @@ export class SessionManager {
    * keeps the composer's "steering queued" hint, content included, alive across reloads —
    * and the content itself is what a recall (recallSteering) hands back to the composer.
    */
-  steer(sessionId: string, input: OmniMessage[], recall: RecallStore): void {
+  steer(sessionId: string, input: AmspRecord[], recall: RecallStore, driver?: string): void {
     const entry = this.entries.get(sessionId);
-    if (!entry || entry.status !== "running" || !entry.session.steer(input)) {
-      throw new HttpError(
-        409,
-        "not_running",
-        "This Session has no Task in progress; send the message as a new task instead.",
-      );
+    if (entry && this.steerRunning(entry, input, recall, driver)) {
+      return;
     }
+    const hostedOwner = this.runningChildOwner(sessionId);
+    if (hostedOwner) {
+      void hostedOwner.runtime.sendToBackgroundSubagent?.(sessionId, input);
+      hostedOwner.entry.lastActivityMs = Date.now();
+      return;
+    }
+    throw new HttpError(
+      409,
+      "not_running",
+      "This Session has no Task in progress; send the message as a new task instead.",
+    );
+  }
+
+  /**
+   * Hands `input` to the entry's running Task as steering and mirrors it (see `steer`); false,
+   * with nothing changed, when there is no Task to take it — the Session is not running one, or
+   * core refuses (no engine yet, or the run is settling).
+   *
+   * Steering never makes anyone the run's driver; a message from anyone but its driver (`driver`
+   * is the signed-in sender, absent for the local token) leaves the run with no driver at all.
+   */
+  private steerRunning(
+    entry: RuntimeEntry,
+    input: AmspRecord[],
+    recall: RecallStore,
+    driver?: string,
+  ): boolean {
+    if (entry.status !== "running" || !entry.session.steer(input)) return false;
+    if ((driver ?? null) !== (entry.runDriver ?? null)) entry.runDriver = null;
     entry.pendingSteering.push({
       info: {
         id: randomUUID(),
@@ -1265,6 +2286,7 @@ export class SessionManager {
     });
     entry.lastActivityMs = Date.now();
     this.publishState(entry, entry.status);
+    return true;
   }
 
   /**
@@ -1336,6 +2358,88 @@ export class SessionManager {
   }
 
   /**
+   * Send one waiting message now (POST /interrupt): the queued follow-up `followUpId` names,
+   * or the undelivered steering message `steerId` names, becomes an interrupt (see
+   * enqueueInterrupt). A follow-up keeps its id, so it stays recallable by it; one that is an
+   * interrupt already is left where it is. 409 `follow_up_started` when the follow-up is no
+   * longer queued, 409 `not_pending` when the steering message already reached the model.
+   */
+  interruptQueued(sessionId: string, target: { followUpId: string } | { steerId: string }): void {
+    const entry = this.entries.get(sessionId);
+    if ("followUpId" in target) {
+      const i = entry?.followUps.findIndex((f) => f.id === target.followUpId) ?? -1;
+      if (!entry || i < 0) {
+        throw new HttpError(
+          409,
+          "follow_up_started",
+          "This follow-up message already started; there is nothing left to interrupt with.",
+        );
+      }
+      if (entry.followUps[i]!.interrupt) return;
+      const [queued] = entry.followUps.splice(i, 1);
+      this.enqueueInterrupt(entry, queued!);
+      return;
+    }
+    const i = entry?.pendingSteering.findIndex((p) => p.info.id === target.steerId) ?? -1;
+    const pending = i >= 0 ? entry!.pendingSteering[i]! : undefined;
+    if (entry && pending) this.assertQueueRoom(entry); // before core lets go of the message
+    // Core decides, as for a recall: the mirror can lag a delivery the stream has not shown.
+    if (!entry || !pending || !(entry.session.unsteer?.(pending.input) ?? false)) {
+      throw new HttpError(
+        409,
+        "not_pending",
+        "This steering message was already delivered to the model.",
+      );
+    }
+    entry.pendingSteering.splice(i, 1);
+    this.enqueueInterrupt(entry, {
+      id: pending.info.id,
+      input: pending.input,
+      recall: pending.recall,
+    });
+  }
+
+  /**
+   * The shared half of every interrupt: puts `item` at the head of the follow-up queue, behind
+   * earlier interrupts and ahead of every ordinary follow-up, then aborts the run the way
+   * POST /abort does. The drive's finally starts the head of the queue, and core sends the
+   * abort's carry-over ahead of it, so the message lands right after the turn it cut. Steering
+   * still undelivered meets the abort as it would meet a Stop: it goes back to the composer.
+   */
+  private enqueueInterrupt(entry: RuntimeEntry, item: QueuedFollowUp): void {
+    const head = entry.followUps.findIndex((f) => !f.interrupt);
+    entry.followUps.splice(head < 0 ? entry.followUps.length : head, 0, {
+      ...item,
+      interrupt: true,
+    });
+    entry.lastActivityMs = Date.now();
+    this.publishState(entry, this.statusOf(entry.sessionId));
+    if (entry.abort) {
+      entry.approvals.denyMain();
+      entry.abort.abort();
+      return;
+    }
+    const hostedOwner = this.runningChildOwner(entry.sessionId);
+    if (hostedOwner && hostedOwner.runtime.abortBackgroundSubagentRun?.(entry.sessionId)) {
+      this.denyChildApprovals(hostedOwner.entry, entry.sessionId);
+    }
+  }
+
+  /**
+   * One cap for everything waiting in the queue, interrupts included (429 queue_full): see
+   * FOLLOW_UP_QUEUE_LIMIT.
+   */
+  private assertQueueRoom(entry: RuntimeEntry): void {
+    if (entry.followUps.length >= FOLLOW_UP_QUEUE_LIMIT) {
+      throw new HttpError(
+        429,
+        "queue_full",
+        `Session ${entry.sessionId} already has ${entry.followUps.length} queued follow-ups (cap ${FOLLOW_UP_QUEUE_LIMIT}); wait for the session to drain.`,
+      );
+    }
+  }
+
+  /**
    * "Retry now" on the reconnect countdown: skip the in-progress backoff wait and fire
    * the next retry immediately (the attempt counter is unchanged — the skipped wait does
    * not consume an extra attempt). Returns false as a benign no-op when the session has
@@ -1359,12 +2463,19 @@ export class SessionManager {
    */
   abortTask(sessionId: string): boolean {
     const entry = this.entries.get(sessionId);
-    if (!entry || !entry.abort) return false;
-    // Deny only the MAIN session's pending approvals: an approval blocks the run the user is
-    // stopping. A subagent child survives the parent's stop, and so does its question.
-    entry.approvals.denyMain();
-    entry.abort.abort();
-    return true;
+    if (entry?.abort) {
+      // Deny only the MAIN session's pending approvals: an approval blocks the run the user is
+      // stopping. A subagent child survives the parent's stop, and so does its question.
+      entry.approvals.denyMain();
+      entry.abort.abort();
+      return true;
+    }
+    const hostedOwner = this.runningChildOwner(sessionId);
+    if (hostedOwner && hostedOwner.runtime.abortBackgroundSubagentRun?.(sessionId)) {
+      this.denyChildApprovals(hostedOwner.entry, sessionId);
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -1384,6 +2495,20 @@ export class SessionManager {
    */
   async probeProcessServices(sessionId: string): Promise<void> {
     await this.entries.get(sessionId)?.session.probeBackgroundCommandServices?.();
+  }
+
+  /**
+   * Hands one EXECUTING tool call of a loaded session back as a background task (core
+   * `Session.detachToolCall`): the call closes with a registry handle, its work keeps
+   * running, and the turn carries on. An unloaded session has nothing executing, so it
+   * answers "not_running" like an unknown id.
+   */
+  detachToolCall(sessionId: string, toolCallId: string): ToolDetachResult {
+    const entry = this.entries.get(sessionId);
+    if (!entry) return "not_running";
+    const result = entry.session.detachToolCall?.(toolCallId) ?? "not_running";
+    if (result === "detached") entry.lastActivityMs = Date.now();
+    return result;
   }
 
   /** Kills one background command process of a loaded session; false when the session isn't loaded or the id is unknown. */
@@ -1427,17 +2552,51 @@ export class SessionManager {
    * settles, so interrupt cleanup never races a dying environment. Deleting a Session /
    * Agent / Project is the one intent that must also end the background processes the
    * conversation started (a dev server surviving its deleted conversation is
-   * unreachable from every UI, running forever).
+   * unreachable from every UI, running forever). Subagent children are not the drive's:
+   * their rounds stop at once, or they go on sending requests while it settles. Resolves
+   * once the drive and the children's cancellation writes are done.
    */
-  private disposeRemoved(entry: RuntimeEntry): void {
-    const dispose = (): void => entry.session.dispose?.();
-    if (entry.running) void entry.running.then(dispose, dispose);
-    else dispose();
+  private disposeRemoved(entry: RuntimeEntry): Promise<void> {
+    const runtimes = [entry.session, ...(entry.retired?.keys() ?? [])];
+    const pending: Promise<void>[] = [];
+    for (const runtime of runtimes) {
+      const cleanup = entry.retired?.get(runtime);
+      if (cleanup) {
+        pending.push(cleanup);
+        continue;
+      }
+      if (runtime.disposeSubagents) {
+        pending.push(runtime.disposeSubagents());
+      } else {
+        for (const child of runtime.listBackgroundSubagents?.() ?? []) {
+          runtime.abortBackgroundSubagentRun?.(child.sessionId);
+        }
+      }
+      const dispose = () => runtime.dispose?.();
+      pending.push(
+        runtime === entry.session && entry.running
+          ? entry.running.then(dispose, dispose)
+          : Promise.resolve(dispose()),
+      );
+    }
+    return Promise.allSettled(pending).then((results) => {
+      for (const [childSessionId, state] of [...this.hostedChildren]) {
+        if (state.parentSessionId !== entry.sessionId) continue;
+        this.liveTail.clear(childSessionId);
+        if (state.publishedStatus !== "idle" && this.entryStatusOf(childSessionId) === "idle") {
+          state.publishedStatus = "idle";
+          this.publishHostedChildState(childSessionId, state, "idle");
+        }
+        this.hostedChildren.delete(childSessionId);
+      }
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    });
   }
 
   /**
    * Before deleting a Project, converge all its active runs and clear them out of the
-   * active table. Returns the in-flight drive Promises of the affected entries: the
+   * active table. Returns the drive and background-cleanup Promises of the affected entries: the
    * caller (deleteProject) should await them before removing the directory, so that
    * interrupt-cleanup Trace writes don't recreate the directory after deletion.
    */
@@ -1447,9 +2606,8 @@ export class SessionManager {
       if (entry.projectId !== projectId) continue;
       entry.approvals.denyAll();
       entry.abort?.abort();
-      if (entry.running) runnings.push(entry.running);
       this.entries.delete(key);
-      this.disposeRemoved(entry);
+      runnings.push(this.disposeRemoved(entry));
     }
     return runnings;
   }
@@ -1470,9 +2628,8 @@ export class SessionManager {
       if (entry.projectId !== projectId || entry.agentId !== agentId) continue;
       entry.approvals.denyAll();
       entry.abort?.abort();
-      if (entry.running) runnings.push(entry.running);
       this.entries.delete(key);
-      this.disposeRemoved(entry);
+      runnings.push(this.disposeRemoved(entry));
     }
     return runnings;
   }
@@ -1489,7 +2646,7 @@ export class SessionManager {
    * a new task recreates the entry and Trace file, reviving an already-deleted Session
    * between the abort snapshot and the file removal. The caller must call
    * endSessionDeletion once deletion finishes (success or failure). Returns the
-   * in-flight drive Promise: the caller should await it before deleting the Trace file,
+   * drive and background-cleanup Promise: the caller should await it before deleting the Trace file,
    * so cleanup writes don't recreate the file.
    */
   beginSessionDeletion(sessionId: string): Promise<void>[] {
@@ -1499,12 +2656,26 @@ export class SessionManager {
     entry.approvals.denyAll();
     entry.abort?.abort();
     this.entries.delete(sessionId);
-    this.disposeRemoved(entry);
-    return entry.running ? [entry.running] : [];
+    return [this.disposeRemoved(entry)];
   }
 
   endSessionDeletion(sessionId: string): void {
     this.deletingSessions.delete(sessionId);
+  }
+
+  /**
+   * The hand-over's half of a swap: this generation stops working on the state and leaves
+   * everything in it as it is — running Tasks keep running, pending approvals keep waiting —
+   * for the next generation to take over (PRFC-0015). Only what is this instance's own stops:
+   * the idle sweep. `shutdown` is the other ending, for a state nobody takes over.
+   */
+  detach(): void {
+    clearInterval(this.sweepTimer);
+  }
+
+  /** The Sessions with a Task in flight right now — what a swap parks, so that a successor that cannot take the state over knows which ones to start again. */
+  runningSessionIds(): string[] {
+    return [...this.entries.values()].filter((e) => e.status === "running").map((e) => e.sessionId);
   }
 
   /** Graceful shutdown: reject new tasks (503), interrupt all active runs, and wait for them to finish (default ≤5s). */
@@ -1515,16 +2686,13 @@ export class SessionManager {
     for (const entry of this.entries.values()) {
       entry.approvals.denyAll();
       entry.abort?.abort();
-      if (entry.running) pending.push(entry.running);
       // Suspend means the environment too: dispose kills the Session's remaining
       // background processes (a dev server the conversation started, etc.). Without
       // this, a hot swap orphans them — the OS process keeps running while the next
       // App's freshly resumed Session starts with an empty process list, so the stop
       // control has gone blind. Sequenced after the in-flight drive settles, the same
       // ordering disposeRemoved uses.
-      const dispose = (): void => entry.session.dispose?.();
-      if (entry.running) void entry.running.then(dispose, dispose);
-      else dispose();
+      pending.push(this.disposeRemoved(entry));
     }
     this.entries.clear();
     if (pending.length === 0) return;
@@ -1545,8 +2713,23 @@ export class SessionManager {
    */
   sweepIdle(now: number = Date.now(), idleMs: number = ENTRY_IDLE_MS): void {
     for (const [key, entry] of this.entries) {
+      const retired = entry.retired;
+      if (retired?.size) {
+        for (const [runtime, cleanup] of retired) {
+          if (cleanup || hasBackgroundWork(runtime)) continue;
+          // Keep the cleanup reachable by a deletion racing this sweep.
+          retired.set(
+            runtime,
+            Promise.resolve()
+              .then(() => runtime.dispose?.())
+              .catch((error) => this.log(`Session cleanup failed: ${error}`))
+              .finally(() => retired.delete(runtime)),
+          );
+        }
+        continue;
+      }
       if (entry.status !== "idle" || entry.approvals.size !== 0 || entry.running !== null) continue;
-      if (entry.followUps.length > 0) continue; // queued follow-ups must not be evicted with the entry
+      if (entry.queuedModel || entry.followUps.length > 0) continue; // queued follow-ups must not be evicted with the entry
       // A live background process (e.g. a dev server the conversation started) pins the
       // entry: eviction would strand the process — a resumed entry starts with a fresh
       // environment, so the process list and its stop control would go blind while the
@@ -1559,9 +2742,67 @@ export class SessionManager {
       // Undelivered background completion notices pin the entry too: they live in the core
       // Session object, so evicting it would silently drop them.
       if (entry.session.hasPendingBackgroundNotices?.()) continue;
+      // An enabled messaging connection pins it for latency rather than correctness: the
+      // Session is where a bot lives on this server, and the next chat message after a quiet
+      // half hour would otherwise wait for a resume from the Trace (see keepLoaded).
+      if (this.keptLoaded.has(key)) continue;
       if (now - entry.lastActivityMs <= idleMs) continue;
+      for (const [childSessionId, state] of [...this.hostedChildren]) {
+        if (state.parentSessionId !== entry.sessionId) continue;
+        this.liveTail.clear(childSessionId);
+        this.hostedChildren.delete(childSessionId);
+      }
       this.entries.delete(key);
     }
+  }
+
+  /**
+   * Pins (`on`) or releases a Session's runtime entry against idle eviction (see sweepIdle).
+   * The messaging bridge holds the pin for as long as a binding's connection is enabled: that
+   * Session is where the bot lives on this server, and evicting it after half an hour of quiet
+   * makes the next chat message wait for a resume from the Trace before anything else happens.
+   *
+   * It pins only what is loaded and loads nothing itself (preload does). A stale id pins
+   * nothing: an entry a delete removed is gone from the table whatever this set says, and the
+   * bridge releases the id when its connection goes.
+   */
+  keepLoaded(sessionId: string, on: boolean): void {
+    if (on) this.keptLoaded.add(sessionId);
+    else this.keptLoaded.delete(sessionId);
+  }
+
+  /**
+   * Loads a Session's runtime into the active table ahead of its first Task, through the same
+   * get-or-resume path that Task would take, so the first message after a messaging connection
+   * comes up — an enable, a server restart — does not pay for a resume from the Trace on top of
+   * everything else. Only the load: no run starts, and the core bootstrap (session metadata,
+   * MCP connections) still happens on the first run. Under the Session lock, like startTask, so
+   * a Task arriving mid-load waits for this load instead of starting a second one.
+   *
+   * A Session that is gone or being deleted, alone or with its Agent, resolves quietly: there is
+   * nothing to warm and the caller has nothing to do about it. One that never ran is rebuilt
+   * under its own id (see createCoreSessionLoader), so the binding that asked keeps its Session.
+   * Any other load failure rejects; the first Task meets the same failure and reports it where a
+   * person will see it.
+   */
+  async preload(sessionId: string): Promise<void> {
+    await this.withLock(sessionId, async () => {
+      if (this.closed || this.deletingSessions.has(sessionId)) return;
+      const row = this.deps.sessions.findById(sessionId);
+      if (!row || this.deletingAgents.has(agentKey(row.projectId, row.agentId))) return;
+      try {
+        await this.ensureEntry(sessionId);
+      } catch (err) {
+        // A delete that began while the runtime was loading: ensureEntry re-checks after it.
+        if (
+          err instanceof HttpError &&
+          ["session_not_found", "session_deleting", "agent_deleting"].includes(err.code)
+        ) {
+          return;
+        }
+        throw err;
+      }
+    });
   }
 
   // —— Internal ——
@@ -1600,10 +2841,10 @@ export class SessionManager {
   }
 
   private assertIdle(entry: RuntimeEntry): void {
-    if (entry.status === "running") {
+    if (entry.status === "running" || this.isHostedChildRunning(entry.sessionId)) {
       throw new HttpError(409, "task_in_progress", "This Session already has a Task in progress.");
     }
-    if (entry.status === "compacting") {
+    if (entry.status === "compacting" || entry.queuedModel) {
       throw new HttpError(
         409,
         "compacting",
@@ -1616,12 +2857,41 @@ export class SessionManager {
     return this.agentGenerations.get(agentKey(projectId, agentId)) ?? 0;
   }
 
-  /** get-or-resume-or-heal: use directly on an active-table hit; otherwise load via the loader, updating the index's primary key on self-heal. */
-  private async ensureEntry(sessionId: string): Promise<RuntimeEntry> {
+  private async refreshProviderCredentialIfNeeded(row: {
+    projectId: string;
+    agentId: string;
+    provider: string;
+  }): Promise<void> {
+    const refreshed = await this.deps.modelScopeAuth?.ensureFresh({
+      projectId: row.projectId,
+      provider: row.provider,
+    });
+    if (refreshed?.changed) this.invalidateProjectRuntimes(row.projectId);
+    // After the refresh: what it wrote to the file is then already this look's.
+    await this.noticeModelConfigEdit(row.projectId);
+  }
+
+  /** get-or-resume-or-heal: use directly on an active-table hit; otherwise load via the loader, updating the index's primary key when it answers another id. */
+  /** startGoal's check before the load (goal-plugin.ts); an unknown id is left to ensureEntry's 404. */
+  private async assertGoalPluginInstalled(sessionId: string): Promise<void> {
+    const root = this.deps.root;
+    if (root === undefined) return;
+    const row = this.deps.sessions.findById(sessionId);
+    if (row === null) return;
+    if (!(await hasGoalHookPackage(root, row.projectId, row.agentId))) {
+      throw goalPluginNotInstalled();
+    }
+  }
+
+  private async ensureEntry(
+    sessionId: string,
+    loadOpts?: { switchTo?: ModelRefDto },
+  ): Promise<RuntimeEntry> {
     const existing = this.entries.get(sessionId);
     /** Background-task counts the discarded runtime last reported (see the publish below). */
     let discardedBackgroundTasks: SessionBackgroundTasks | undefined;
     if (existing) {
+      await this.refreshProviderCredentialIfNeeded(existing);
       if (existing.generation === this.generationOf(existing.projectId, existing.agentId)) {
         return existing;
       }
@@ -1632,49 +2902,65 @@ export class SessionManager {
       if (
         existing.status !== "idle" ||
         existing.running !== null ||
-        existing.approvals.size !== 0
+        existing.approvals.size !== 0 ||
+        existing.queuedModel
       ) {
         return existing;
       }
-      this.entries.delete(sessionId);
+      // Keep the old runtime reachable if loading fails or deletion begins during the load.
       discardedBackgroundTasks = existing.backgroundTasks;
     }
+    const notFound = (): HttpError =>
+      new HttpError(404, "session_not_found", "Session does not exist or you do not have access.");
     const row = this.deps.sessions.findById(sessionId);
-    if (!row) {
-      throw new HttpError(
-        404,
-        "session_not_found",
-        "Session does not exist or you do not have access.",
-      );
-    }
+    if (!row) throw notFound();
+    await this.refreshProviderCredentialIfNeeded(row);
     // Captured before the (awaited) load: an invalidation racing with the load leaves
     // this entry stale, so the access after next rebuilds it with the new values.
     const generation = this.generationOf(row.projectId, row.agentId);
-    const session = await this.deps.loader.load(row);
+    // A switch first loads the Session the ordinary way; only a Session the ordinary load
+    // refuses is loaded for the switch alone, and stays stranded on its model until it moves.
+    const switchTo = loadOpts?.switchTo;
+    let session: RuntimeSession;
+    let refusal: HttpError | undefined;
+    try {
+      session = await this.deps.loader.load(row);
+    } catch (err) {
+      if (switchTo === undefined || !(err instanceof HttpError)) throw err;
+      session = await this.deps.loader.load(row, { switchTo });
+      refusal = err;
+    }
     // The Session/Agent was marked for deletion while loading: discard the load result,
     // don't rebuild the entry (avoids reviving an orphaned Trace).
     this.assertSessionNotDeleting(row.sessionId);
     this.assertAgentNotDeleting(row.sessionId);
+    // A deletion can also begin and end within one load: the row is the last word.
+    const current = this.deps.sessions.findById(row.sessionId);
+    if (current === null) throw notFound();
     // A thinking-level PATCH that landed during the (awaited) load updated the row but found
     // no entry to assign, and the loader applied the snapshot's level: re-read the pin.
-    const pin = this.deps.sessions.findById(row.sessionId)?.thinkingLevel;
+    const pin = current.thinkingLevel;
     if (pin && pin !== row.thinkingLevel) session.thinkingLevel = pin;
     let currentId = row.sessionId;
     if (session.sessionId !== row.sessionId) {
-      // Self-heal produced a new session_id: update the index's primary key; the SSE
-      // channel and pending state are naturally empty for it.
+      // A loader that answers another session_id (the production loader keeps the row's,
+      // see createCoreSessionLoader): update the index's primary key; the SSE channel and
+      // pending state are naturally empty for it.
       this.deps.sessions.replaceId(row.sessionId, session.sessionId);
       currentId = session.sessionId;
     }
+    const retired = existing?.retired ?? new Map<RuntimeSession, Promise<void> | null>();
+    if (existing && hasBackgroundWork(existing.session)) retired.set(existing.session, null);
     const entry: RuntimeEntry = {
       sessionId: currentId,
+      ...(retired.size ? { retired } : {}),
       projectId: row.projectId,
       agentId: row.agentId,
       provider: row.provider,
       modelId: row.modelId,
       session,
       status: "idle",
-      approvals: new ApprovalRegistry(),
+      approvals: new ApprovalRegistry(() => this.publishApprovals(entry)),
       abort: null,
       running: null,
       generation,
@@ -1691,6 +2977,16 @@ export class SessionManager {
       // discard path produces today.
       backgroundTasks: discardedBackgroundTasks ?? backgroundTaskCounts(session),
     };
+    // The runtime's model is the truth the row caches: a Session that switched models and
+    // crashed between the Trace write and the row update resumes (from the Trace) on the new
+    // model, and the row is brought back in step here.
+    this.syncEntryModel(entry);
+    // Loaded for the switch alone and not on the target by now: stranded until it moves off.
+    const onTarget = entry.provider === switchTo?.provider && entry.modelId === switchTo?.modelId;
+    if (refusal && !onTarget) {
+      entry.stranded = { status: refusal.status, code: refusal.code, message: refusal.message };
+    }
+    if (currentId !== sessionId) this.entries.delete(sessionId);
     this.entries.set(currentId, entry);
     this.registerNoticeListener(currentId, session);
     if (discardedBackgroundTasks !== undefined) this.publishBackgroundTasks(currentId);
@@ -1721,7 +3017,7 @@ export class SessionManager {
         }
         // Busy or queued-behind: not a loss — the running/next run's engine drains the
         // same notice queue at its own input-assembly boundaries.
-        if (entry.status !== "idle" || entry.followUps.length > 0) return;
+        if (entry.status !== "idle" || entry.queuedModel || entry.followUps.length > 0) return;
         const input = entry.session.takeBackgroundNotices?.() ?? [];
         if (input.length === 0) return;
         this.launchTask(entry, input);
@@ -1737,13 +3033,18 @@ export class SessionManager {
    * Drive the output stream in the background: publish each message + persist usage +
    * persist LLM/tool errors; on completion (including errors) resets to idle and pushes
    * the status. `titleSource` is passed only for Task runs (compaction doesn't generate
-   * a title): its user text drives automatic title generation at run start.
+   * a title): its user text drives automatic title generation at run start, and its `echo`
+   * is the run's input, published right behind the run's first `task_begin` (see InputEcho).
    */
   private async drive(
     entry: RuntimeEntry,
-    gen: AsyncGenerator<OmniMessage>,
-    titleSource?: { userExcerpt: string },
+    gen: AsyncGenerator<AmspRecord>,
+    titleSource?: { userExcerpt: string; echo?: readonly AmspRecord[] },
   ): Promise<void> {
+    // The run's log opens before anything of it is published: the input echo included, which
+    // is the run's as much as what the generator yields. Every caller flips the status in the
+    // same synchronous tick, so a history capture that reads the Session busy finds this log.
+    this.liveTail.begin(entry.sessionId);
     const ctx: UsageContext = {
       projectId: entry.projectId,
       agentId: entry.agentId,
@@ -1804,8 +3105,26 @@ export class SessionManager {
     // exist) — the latter is cleaned up when the parent-level tool_call_output settles;
     // if the call is still in the queue at that point, it never produced a session_meta.
     const subagentPrompts = new Map<string, string>();
+    // Re-fetches the channel per publish, like the loop below (see the comment there), and
+    // logs the echo in the run's records in the same tick. Read before the run's first step:
+    // the generator has not started, so this is the state the run opens on.
+    const echo = new InputEcho(
+      titleSource?.echo ?? [],
+      (m) => {
+        const published = this.deps.channels.get(entry.sessionId).publish(m);
+        this.liveTail.observe(entry.sessionId, m, published);
+      },
+      entry.session.contextOpenPending?.() === true,
+    );
+    // Inside a main-session compaction span: its requests are not the run's first request (the
+    // engine writes no run input ahead of them).
+    let compacting = false;
+    // A main-session session_update passed: the switch's Trace handoff that follows it is
+    // streamed now but written only when the next context's file opens (see pendingBootstrap).
+    let switched = false;
     try {
       for await (const msg of gen) {
+        echo.before(msg);
         // A parent-level (no origin) run_subagent call: record its prompt for the child
         // session_meta that arrives later to use as its title.
         if (!msg.origin || msg.origin.length === 0) {
@@ -1821,6 +3140,25 @@ export class SessionManager {
           if (entry.pendingSteering.length > 0 && isDeliveredSteering(msg)) {
             entry.pendingSteering.shift();
             this.publishState(entry, entry.status);
+          }
+          // The main session's own session_meta is streamed whenever it is written: a Session's
+          // first message, and the new context of a compaction or a model switch (when its file
+          // opens, with the next message). The runtime is on that context's model by then: the
+          // entry and the row follow it here, ahead of the publish below, so a client that
+          // re-reads the Session on this record already finds the new model (a switch's moved
+          // them already, at its session_update, and nothing moves again). The context's file is open too, its
+          // records on it — so what the bootstrap held for GET /messages is in the Trace — and
+          // what the context it replaced still held pending went with it.
+          if (isSessionMeta(msg)) {
+            this.syncEntryModel(entry);
+            entry.pendingBootstrap = [];
+          }
+          // A completed model switch's record: the runtime is on the target by then, so the
+          // entry and the row follow it here, at switch time — the next context's session_meta
+          // comes only with the next message, written when its file opens.
+          if (updatedModel(msg) !== undefined) {
+            this.syncEntryModel(entry);
+            switched = true;
           }
         } else if (isSessionMeta(msg)) {
           // Subagent registration is only a "side effect" — it must never interrupt the
@@ -1874,25 +3212,37 @@ export class SessionManager {
           if (bt === "mcp_connect_begin" || bt === "mcp_connect_end" || bt === "tool_list_ready") {
             entry.pendingBootstrap.push(msg);
           }
+          // The handoff a switch opens the next context with lands in the Trace at that
+          // file's head, with its first message: held until then like the opener's records, so
+          // a reload before that message still folds it into the switch's marker.
+          if (switched && bt === "text" && isInPlaceHandoff(msg, entry.sessionId)) {
+            entry.pendingBootstrap.push(msg);
+          }
+          if (bt === "compaction_begin") compacting = true;
+          else if (bt === "compaction_end") compacting = false;
           // First request of the run: the engine writes input → bootstrap records → tool
           // list to the Trace BEFORE issuing the request, so both holds are persisted by
           // now — end them here rather than at idle. Holding for the whole run would
           // outlive the messages endpoint's tail-window dedup: once the Task appends
           // more records than the window, the input would be judged "not yet in the
           // Trace" and served a second time at the end of history.
-          if (bt === "request_begin") {
+          if (bt === "request_begin" && !compacting) {
             entry.pendingInputs = [];
             entry.pendingBootstrap = [];
           }
         }
-        // Live-tail bookkeeping in the same synchronous tick as the publish below: the
-        // messages endpoint captures "channel cursor + open fragments" between two
-        // publishes, so the pair is always a consistent snapshot (see live-tail.ts).
-        this.liveTail.observe(entry.sessionId, msg);
         // Re-fetch the channel before every publish (matches publishEvent): the channel
         // may have been recycled and recreated during a long wait on approval, and
         // holding a stale reference would send output to an orphaned, detached channel.
-        this.deps.channels.get(entry.sessionId).publish(msg);
+        const published = this.deps.channels.get(entry.sessionId).publish(msg);
+        // Live-tail bookkeeping in the same synchronous tick as the publish: the messages
+        // endpoint captures "channel cursor + open fragments + the run's records" between
+        // two publishes, so the capture is always a consistent snapshot (see live-tail.ts).
+        this.liveTail.observe(entry.sessionId, msg, published);
+        if (msg.origin?.length) {
+          this.publishChildStreamMessage(entry, msg);
+        }
+        echo.after(msg);
         watcher?.observe(msg);
         try {
           await this.deps.recorder.record(ctx, msg);
@@ -1909,10 +3259,13 @@ export class SessionManager {
       );
       this.deps.errors?.record({ source: "session", err, ctx, code: "session_run_failed" });
     } finally {
+      // A stream that yielded nothing still echoes its input, ahead of the idle flip.
+      echo.flush();
       // Wrap-up: persist any still-pending LLM failure and clear the tool-name cache (the watcher's state doesn't carry across runs).
       watcher?.close();
-      // The run is over: no fragment will ever continue, so drop the live tail before the
-      // idle flip (GET /messages stops attaching `live` the moment status reads idle).
+      // The run is over: no fragment will ever continue, so drop the live tail — the run's
+      // log with it — before the idle flip (GET /messages stops attaching the open fragments,
+      // and the run form's records read empty, the moment status reads idle).
       this.liveTail.clear(entry.sessionId);
       // The pending holds are NOT cleared here: a run aborted mid-bootstrap wrote nothing
       // to the Trace, so its held input (and the aborted connect pair) are the only copy
@@ -1924,6 +3277,8 @@ export class SessionManager {
       entry.status = "idle";
       entry.abort = null;
       entry.running = null;
+      entry.runDriver = null;
+      delete entry.switchingModel;
       // The run is over, so core has discarded any undelivered steering (see ContextEngine's
       // steeringQueue). What is still in the mirror was therefore never delivered — entries
       // are shifted out as their `[user_steering]` message appears on the stream, and this
@@ -1946,11 +3301,12 @@ export class SessionManager {
       // Queued follow-ups: whenever a run finishes (Task or compaction, abort included),
       // the next queued input auto-starts as an ordinary task. Fire-and-forget — it
       // revalidates under the session lock.
-      if (entry.followUps.length > 0) void this.startQueuedFollowUp(entry.sessionId);
+      if (entry.queuedModel || entry.followUps.length > 0)
+        void this.state.current?.startQueuedFollowUp(entry.sessionId);
       // Background completion notices that raced this run's exit (arrived after its last
       // input-assembly boundary): start their delivery task now. No-op when a follow-up
       // just launched — that run's engine drains the same queue.
-      else void this.startBackgroundNoticeTask(entry.sessionId);
+      else void this.state.current?.startBackgroundNoticeTask(entry.sessionId);
     }
   }
 
@@ -1966,7 +3322,7 @@ export class SessionManager {
    */
   private registerChildSession(
     entry: RuntimeEntry,
-    msg: OmniMessage,
+    msg: AmspRecord,
     children: Map<string, ChildSession>,
   ): ChildSession | null {
     if (!isSessionMeta(msg)) return null;
@@ -1975,13 +3331,22 @@ export class SessionManager {
     const p = msg.payload as SessionMetaPayload;
     const agentId = path.basename(path.dirname(p.agent_state));
     if (!agentId || agentId === "." || agentId === "..") return null;
-    // The forwarded session_meta records the origin at the source (core's spawn site); fall
-    // back to inferring "subagent" from the registration path for older metas (narrowed —
-    // a junk value also falls back). It goes into the in-process registry only — the index
-    // row deliberately stores no source column.
-    const source = asSessionSource(p.source) ?? "subagent";
+    // The forwarded session_meta records the source where it is decided (core's spawn site
+    // writes `subagent`); it is narrowed like any meta read back, so the registry holds what
+    // the child's Trace head will answer after a restart. It goes into the in-process registry
+    // only — the index row deliberately stores no source column.
+    const source = normalizeSessionSource(p.source);
     this.deps.sources.set(childSid, source);
+    const root = this.rootSessionOf(entry.sessionId);
+    this.childRoots.set(childSid, root);
     const createdAt = this.now().toISOString();
+    // A sub-session of an organization's Session is company mode's own as much as the desk
+    // or ticket session that spawned it: it inherits the durable "org" stamp, which is the
+    // only mark it can carry — the organization caches name desks and ticket sessions, never
+    // what those spawn — and the one development mode's list leaves out. Every other parent
+    // leaves the marker blank (read as web): the child was spawned by this server's run, not
+    // opened through the CLI, whatever opened its parent.
+    const parentClient = this.deps.sessions.findById(entry.sessionId)?.client;
     this.deps.sessions.insertOrIgnore({
       sessionId: childSid,
       projectId: entry.projectId,
@@ -1992,16 +3357,21 @@ export class SessionManager {
       // A subagent's approvals are inherited from the parent Session; the index row is
       // inserted with defaults (matches the convention for Sessions discovered by the CLI).
       approvalMode: "allow-all",
+      // The root's policy at registration, so the child row stands on its own if it is ever
+      // resumed directly; while registered it follows the root (see rootSessionOf).
+      sandbox: this.deps.sessions.findById(root)?.sandbox ?? null,
       title: null,
-      // Spawned by this server's run (client NULL = web); its Trace exists by construction.
+      ...(parentClient === "org" ? { client: "org" as const } : {}),
+      // Its Trace exists by construction.
       hasTrace: true,
       // A subagent's own runs are driven through the PARENT entry's drive, so nothing ever
       // stamps this row: it stays at its registration time (see SessionRow.lastActiveAt).
       lastActiveAt: createdAt,
       createdAt,
     });
-    // Make the subagent appear immediately in the sidebar: notify via the parent
-    // Session's channel (a frontend currently watching the parent run refreshes its list in place).
+    // Announce the child on the parent Session's channel. No list shows a subagent Session
+    // (its parent's Agent panel opens it), so the Web App reads nothing from this; it stays
+    // for any other reader of that channel.
     this.publishEvent(entry, {
       type: "session_created",
       projectId: entry.projectId,
@@ -2026,7 +3396,7 @@ export class SessionManager {
    * run-end one lives in its finally — and the realistic failure (the DatabaseSync handle
    * closed by shutdown while a run outlived its drain window) throws ERR_INVALID_STATE.
    */
-  private touchRow(ctx: UsageContext, write: (repo: SessionsRepo, at: string) => void): void {
+  private touchRow(ctx: UsageContext, write: (repo: SessionIndex, at: string) => void): void {
     try {
       write(this.deps.sessions, this.now().toISOString());
     } catch (err) {
@@ -2041,9 +3411,11 @@ export class SessionManager {
     // Every state flip also reports the queued follow-up count, the undelivered steering
     // mirror, and the live subagent children, so subscribers can render all three hints
     // without a dedicated event type.
-    const subagents = entry.session.listBackgroundSubagents?.() ?? [];
+    const subagents = this.subagentsOf(entry.sessionId);
+    const meta = entry.session.metaMessage;
     this.publishEvent(entry, {
       type: "task_state",
+      ...(meta && isSessionMeta(meta) ? { contextWindow: meta.payload.model_context_window } : {}),
       state,
       queued: entry.followUps.length,
       ...(entry.pendingSteering.length > 0
@@ -2057,6 +3429,7 @@ export class SessionManager {
         : {}),
       ...(subagents.length > 0 ? { subagents } : {}),
     });
+    this.syncHostedChildrenState(entry);
     // The same flip again, this time on the user channel and carrying the Session id: a tab
     // subscribes to the ONE conversation it has open, so the event above can never move any
     // other row's badge. Only the queued/steering hints stay session-scoped — they belong to
@@ -2087,10 +3460,188 @@ export class SessionManager {
     notify(entry.projectId, {
       type: "session_state",
       sessionId: entry.sessionId,
+      projectId: entry.projectId,
       state,
       lastActiveAt,
       hasTrace,
     });
+  }
+
+  private publishChildStreamMessage(entry: RuntimeEntry, msg: AmspRecord): void {
+    const stripped = stripChildOrigin(msg);
+    if (!stripped) return;
+    const { childSessionId, record } = stripped;
+    let state = this.hostedChildren.get(childSessionId);
+    if (!state) {
+      const running =
+        this.runningChildOwner(childSessionId) !== undefined ||
+        ((!record.origin || record.origin.length === 0) &&
+          (record.payload as { type?: string }).type !== "task_end");
+      state = {
+        parentSessionId: entry.sessionId,
+        publishedStatus: running ? "running" : "idle",
+        taskOpen: false,
+        awaitingFirstRequest: false,
+        compacting: false,
+        pendingInputs: [],
+        pendingBootstrap: [],
+      };
+      this.hostedChildren.set(childSessionId, state);
+      if (running && this.liveTail.run(childSessionId) === null) {
+        this.liveTail.begin(childSessionId);
+      }
+    } else {
+      state.parentSessionId = entry.sessionId;
+    }
+
+    if (!record.origin || record.origin.length === 0) {
+      const pt = (record.payload as { type?: string }).type;
+      if (isSessionMeta(record)) {
+        state.contextWindow = record.payload.model_context_window;
+      }
+      if (pt === "task_begin") {
+        state.taskOpen = true;
+        state.awaitingFirstRequest = true;
+        state.compacting = false;
+        state.pendingBootstrap = [];
+        if (this.liveTail.run(childSessionId) === null) {
+          this.liveTail.begin(childSessionId);
+        }
+        if (state.publishedStatus !== "running" && this.entryStatusOf(childSessionId) === "idle") {
+          state.publishedStatus = "running";
+          this.publishHostedChildState(childSessionId, state, "running");
+        }
+      } else if (pt === "task_end") {
+        state.taskOpen = false;
+        state.awaitingFirstRequest = false;
+        state.compacting = false;
+      } else {
+        if (
+          state.awaitingFirstRequest &&
+          record.type === "model_msg" &&
+          (pt === "text" || pt === "image") &&
+          (record.payload as { role?: string }).role === "user"
+        ) {
+          state.pendingInputs.push(record);
+        }
+        if (pt === "mcp_connect_begin" || pt === "mcp_connect_end" || pt === "tool_list_ready") {
+          state.pendingBootstrap.push(record);
+        }
+        if (pt === "compaction_begin") state.compacting = true;
+        else if (pt === "compaction_end") state.compacting = false;
+        if (pt === "request_begin" && !state.compacting) {
+          state.awaitingFirstRequest = false;
+          state.pendingInputs = [];
+          state.pendingBootstrap = [];
+        }
+      }
+    }
+
+    if (
+      state.publishedStatus === "running" &&
+      this.liveTail.run(childSessionId) === null &&
+      ((record.origin && record.origin.length > 0) ||
+        (record.payload as { type?: string }).type !== "task_end")
+    ) {
+      this.liveTail.begin(childSessionId);
+    }
+
+    const published = this.deps.channels.get(childSessionId).publish(record);
+    this.liveTail.observe(childSessionId, record, published);
+
+    if (
+      (!record.origin || record.origin.length === 0) &&
+      (record.payload as { type?: string }).type === "task_end"
+    ) {
+      if (!this.isHostedChildRunning(childSessionId)) {
+        this.liveTail.clear(childSessionId);
+        if (state.publishedStatus !== "idle" && this.entryStatusOf(childSessionId) === "idle") {
+          state.publishedStatus = "idle";
+          this.publishHostedChildState(childSessionId, state, "idle");
+        }
+        const childEntry = this.entries.get(childSessionId);
+        if (childEntry && (childEntry.queuedModel || childEntry.followUps.length > 0)) {
+          void this.state.current?.startQueuedFollowUp(childSessionId);
+        }
+      }
+    }
+  }
+
+  private syncHostedChildrenState(entry: RuntimeEntry): void {
+    for (const child of this.subagentsOf(entry.sessionId)) {
+      let state = this.hostedChildren.get(child.sessionId);
+      if (!state) {
+        state = {
+          parentSessionId: entry.sessionId,
+          publishedStatus: "idle",
+          taskOpen: false,
+          awaitingFirstRequest: false,
+          compacting: false,
+          pendingInputs: [],
+          pendingBootstrap: [],
+        };
+        this.hostedChildren.set(child.sessionId, state);
+      } else {
+        state.parentSessionId = entry.sessionId;
+      }
+    }
+    for (const [childSessionId, state] of this.hostedChildren) {
+      if (state.parentSessionId !== entry.sessionId) continue;
+      if (entry.status === "idle" && this.runningChildOwner(childSessionId) === undefined) {
+        state.taskOpen = false;
+        state.awaitingFirstRequest = false;
+        state.compacting = false;
+      }
+      if (this.entryStatusOf(childSessionId) !== "idle") continue;
+      const running = this.isHostedChildRunning(childSessionId);
+      if (running) {
+        if (this.liveTail.run(childSessionId) === null) {
+          this.liveTail.begin(childSessionId);
+        }
+        if (state.publishedStatus !== "running") {
+          state.publishedStatus = "running";
+          this.publishHostedChildState(childSessionId, state, "running");
+        }
+      } else {
+        this.liveTail.clear(childSessionId);
+        if (state.publishedStatus !== "idle") {
+          state.publishedStatus = "idle";
+          this.publishHostedChildState(childSessionId, state, "idle");
+          const childEntry = this.entries.get(childSessionId);
+          if (childEntry && (childEntry.queuedModel || childEntry.followUps.length > 0)) {
+            void this.state.current?.startQueuedFollowUp(childSessionId);
+          }
+        }
+      }
+    }
+  }
+
+  private publishHostedChildState(
+    childSessionId: string,
+    state: HostedChildState,
+    status: SessionStatus,
+  ): void {
+    const childEntry = this.entries.get(childSessionId);
+    const subagents = this.subagentsOf(childSessionId);
+    this.deps.channels.get(childSessionId).publish(
+      {
+        type: "task_state",
+        ...(state.contextWindow !== undefined ? { contextWindow: state.contextWindow } : {}),
+        state: status,
+        queued: childEntry?.followUps.length ?? 0,
+        ...(childEntry && childEntry.pendingSteering.length > 0
+          ? { pendingSteering: childEntry.pendingSteering.map((p) => p.info) }
+          : {}),
+        ...(childEntry && childEntry.returnedSteering.length > 0
+          ? { returnedSteering: childEntry.returnedSteering.map((p) => p.info) }
+          : {}),
+        ...(childEntry && childEntry.followUps.length > 0
+          ? { pendingFollowUps: childEntry.followUps.map(followUpInfo) }
+          : {}),
+        ...(subagents.length > 0 ? { subagents } : {}),
+      },
+      "server_event",
+    );
   }
 
   private publishEvent(entry: RuntimeEntry, event: ServerEvent): void {
@@ -2122,6 +3673,29 @@ export class SessionManager {
     });
   }
 
+  /**
+   * Publishes `session_approvals` on the user channel: how many tool calls of this Session wait
+   * for a person now. The Session's own stream carries the calls; this is what lets a list, or
+   * a host watching every Session of a Project, see which one waits without subscribing to each.
+   * Sent for an entry that is being disposed too, so a mark it had is cleared.
+   */
+  private publishApprovals(entry: RuntimeEntry): void {
+    try {
+      this.deps.notifyProjectUsers?.(entry.projectId, {
+        type: "session_approvals",
+        sessionId: entry.sessionId,
+        count: entry.approvals.size,
+      });
+    } catch (err) {
+      // The notifier reads the Project's audience from the database, which shutdown can close
+      // while a run outlives its drain window (the failure publishState guards too). A list
+      // mark is never worth throwing out of an approval's wait, answer or interrupt.
+      this.log(
+        `[session] approvals notice failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   /** Serialize (mutually exclude) execution by sessionId; cleans up the lock-table entry once its chain drains (avoids unbounded growth). */
   private async withLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     // What's stored in the chain is the already-caught version (used only for
@@ -2139,5 +3713,924 @@ export class SessionManager {
       });
     this.locks.set(sessionId, settled);
     return next;
+  }
+}
+
+/** The session runtime: one entry per live Session, task mutex, approvals, streaming. */
+@Interface()
+export abstract class Sessions {
+  // —— Query surface (used by Session listing / Agent active-count / SSE subscription replay) ——
+  abstract statusOf(sessionId: string): SessionStatus;
+  abstract pendingApprovalCount(sessionId: string): number;
+  abstract pendingApprovals(sessionId: string): PendingApproval[];
+  /** Number of queued follow-up tasks (`queueIfBusy`) awaiting auto-start. */
+  abstract pendingFollowUpCount(sessionId: string): number;
+  /** Steering messages queued but not yet delivered to the model (display mirror; see RuntimeEntry.pendingSteering). */
+  abstract pendingSteeringOf(sessionId: string): PendingSteeringInfo[];
+  /**
+   * Live subagent children of an ACTIVE runtime entry (empty when the session is not loaded
+   * — after a restart there is no in-process child left to report, so empty is the truth).
+   * Rides `task_state` events and the SSE subscribe snapshot; the panel renders child
+   * running marks from this instead of parsing tool-output text.
+   */
+  abstract subagentsOf(sessionId: string): BackgroundSubagentInfo[];
+  /**
+   * Host message to one child session — a user input on the child, whatever its state:
+   * steering while it runs, a follow-up run while it is idle, a revival (resume-session
+   * semantics) when it is no longer live (core `Session.sendToBackgroundSubagent`). The
+   * parent runtime itself is loaded on demand (ensureEntry — the same get-or-resume path a
+   * task uses), so messaging a child of a long-idle conversation works after a restart too;
+   * the resume fallback names the child's owning Agent from its own session row, which must
+   * belong to the parent's project.
+   */
+  abstract sendToSubagent(
+    sessionId: string,
+    childSessionId: string,
+    messages: AmspRecord[],
+  ): Promise<SubagentMessageOutcome>;
+  /** Host abort of one child session's current run (core `Session.abortBackgroundSubagentRun`); false when the parent runtime is not loaded, the child is unknown, or it is idle. */
+  abstract abortSubagentRun(sessionId: string, childSessionId: string): Promise<boolean>;
+  /** Queued follow-up tasks awaiting auto-start, as their display/recall info (id + content summary). */
+  abstract pendingFollowUpsOf(sessionId: string): PendingFollowUpInfo[];
+  /**
+   * Live tail of a running session: one synthetic `partial_* start` AmspRecord per open
+   * streaming fragment, carrying the full accumulated content so far (see live-tail.ts).
+   * Empty when idle or when nothing is streaming. GET /messages attaches this (with a
+   * channel cursor) so a client joining mid-stream can render the in-progress message.
+   */
+  abstract liveFragments(sessionId: string): AmspRecord[];
+  /**
+   * The current run's records (one drive: a Task, a goal loop, a compaction or a model switch)
+   * in publish order, each streamed fragment's deltas folded into its start, with the records
+   * the run starts at; null when no run is under way (see live-tail.ts). The run form of
+   * GET /messages attaches the records and cuts its history read before the run.
+   */
+  abstract liveRun(sessionId: string): LiveRun | null;
+  /**
+   * The running Task's input messages as published at launch; empty when idle. The engine
+   * writes these exact envelopes to the Trace only after the first run's bootstrap (MCP
+   * connect + discovery), so GET /messages appends whichever of them the Trace read has
+   * not caught up to yet — without this, a client rebuilding history during the connect
+   * (the draft flow subscribes only after the input publish) loses the user's own message.
+   */
+  abstract pendingInputs(sessionId: string): AmspRecord[];
+  /** The running Task's streamed bootstrap records (see RuntimeEntry.pendingBootstrap); empty when idle. */
+  abstract pendingBootstrap(sessionId: string): AmspRecord[];
+  /** Number of Sessions for this Agent that are currently running / compacting. */
+  abstract activeCountForAgent(projectId: string, agentId: string): number;
+  /**
+   * Bumps one Agent's config generation so every runtime built before it is discarded on
+   * its next idle access and re-resumed via the loader (history is preserved through the
+   * Trace). What warrants it is a Session-fixed fact changing under the runtime — the
+   * Project's credentials (see invalidateProjectRuntimes). Agent State changes never do:
+   * core reads them into the next model context itself. A Task already in flight is neither
+   * aborted nor hot-swapped: it keeps the values it started with, and its entry is rebuilt
+   * on the first access after it returns to idle (see ensureEntry).
+   */
+  abstract invalidateAgentRuntimes(projectId: string, agentId: string): void;
+  /**
+   * After a Project's models/credentials change: invalidate every cached runtime in this
+   * Project, so the next Task re-resumes with the new api_key / base_url. Same
+   * effective-value semantics as invalidateAgentRuntimes — no hot swap into a Task already
+   * in flight. Iterating the active table is complete here, not a shortcut: the generation
+   * map only matters for runtimes that are already cached, and an Agent with no cached
+   * entry builds fresh through the loader anyway.
+   */
+  abstract invalidateProjectRuntimes(projectId: string): void;
+  // —— Task / compaction drive ——
+  /**
+   * Cheap, lock-free rehearsal of the 409/503 conditions startTask checks, throwing exactly the
+   * same HttpErrors. **Advisory only**: it neither takes the Session lock nor loads an entry, so
+   * a session that isn't in the active table reads as acceptable and a status change racing this
+   * call is not caught — the authoritative check is still the one inside startTask.
+   *
+   * It exists so a caller that has irreversible work to do first (POST /tasks writes the
+   * message's file attachments to disk) can find out about the ordinary "a Task is already
+   * running" rejection before doing it, instead of undoing it afterwards.
+   */
+  abstract assertCanAcceptTask(
+    sessionId: string,
+    opts?: {
+      queueIfBusy?: boolean;
+      interrupt?: boolean;
+      steerIfBusy?: boolean;
+    },
+  ): void;
+  /**
+   * Start a Task: get-or-load → 409
+   * mutual-exclusion check → publish the input messages first → drive run in the
+   * background. Returns the current actual session_id (the new id after self-heal).
+   * With `queueIfBusy`, a busy session (running/compacting) enqueues the input as a
+   * follow-up instead of 409: it auto-starts as an ordinary next task once the session
+   * returns to idle (`queued: true` in the result; see startQueuedFollowUp).
+   * `opts.recall` is that queued message's original
+   * content — optional, because only the HTTP route knows the parts of it the input does
+   * not carry (the pre-attachment text and where each file landed on disk); every other
+   * caller's store is read off the input, so a queued follow-up is recallable and shows
+   * its content whichever path queued it.
+   *
+   * With `interrupt`, a busy session aborts its run and the input waits at the head of the
+   * queue instead (see enqueueInterrupt). So does an idle one whose queue has not drained yet,
+   * so that the interrupt cannot overtake an earlier one still waiting to start.
+   *
+   * With `steerIfBusy`, a running Task takes the input as steering, exactly as `steer` gives it
+   * (`steered: true`; `recall` is then the steering message's content). A compaction has no
+   * Task to steer, and a run already settling no longer takes steering (core refuses it): both
+   * queue the input as `queueIfBusy` does. Decided here, under the lock, so one request does
+   * whatever the Session's state calls for.
+   *
+   * `promptHooks` names the composer's switches (prompt-hooks.ts): their contexts join the input
+   * behind the user's message once it is known to start, queue or interrupt — a steered input
+   * takes none, as steering consults no `user_prompt` hook. `recall` stays the user's own.
+   */
+  abstract startTask(
+    sessionId: string,
+    input: AmspRecord[],
+    opts?: {
+      queueIfBusy?: boolean;
+      interrupt?: boolean;
+      steerIfBusy?: boolean;
+      recall?: RecallStore;
+      promptHooks?: readonly string[];
+      /**
+       * The signed-in person sending it: the driver of the run it starts — now, or when it leaves
+       * the queue (RuntimeEntry.runDriver). Absent for everything nobody signed in sent: the local
+       * API token, schedules without a creator, the Agent API, company mode, the bridge.
+       */
+      driver?: string;
+    },
+  ): Promise<{ sessionId: string; queued: boolean; steered?: boolean }>;
+  /**
+   * Retry a failed or stopped run (`POST /retry`): a Task started with EMPTY input, so core
+   * sends the input of the turn that did not finish — held as carry-over since the run ended
+   * `fatal`, gave up reconnecting or was stopped by the user, with whatever the model had
+   * already written — and nothing else. No user message is published or recorded, and with no
+   * Prompt there is no user_prompt consult. Gated like startTask (busy is the same 409) but
+   * never queued, and refused with 409 `nothing_to_retry` when nothing is held — the user's
+   * next message already resent that input, or no run was cut short — since the run would end
+   * at once and the client would watch a Task start and stop with nothing sent. Not a person's
+   * input for company mode's hop accounting: the turn it resends was counted, or not, when
+   * it was first sent.
+   */
+  abstract retryTask(sessionId: string, driver?: string): Promise<{ sessionId: string }>;
+  /**
+   * Start a goal run: like startTask, but the goal plugin composes the input and its stop
+   * hook drives every later round inside this one `session.run` call — so the Session
+   * stays `running` for the whole goal (every round), the existing abort endpoint
+   * interrupts the entire loop and schedules queue behind it as usual. The plugin's
+   * `user_prompt` hook (hooks run in core and nowhere else — `Session.runUserPromptHook`)
+   * writes the Session's goal file and answers the round-1 protocol message; it runs under
+   * the session lock AFTER the idle check, since it overwrites the goal file a running goal
+   * is reading. An Agent without the goal plugin's hook package is refused with the route's
+   * 409 before the Session is even loaded (goal-plugin.ts); a loaded Session whose hook
+   * answers null is the same 409, and an empty answer a 500. Round inputs
+   * are yielded by core and published like any streamed message; progress additionally goes
+   * out as goal_* server events (the run state itself is the goal file the plugin maintains).
+   */
+  abstract startGoal(
+    sessionId: string,
+    args: {
+      /** The user's own message(s) exactly as submitted — text and images, no wrapping. */
+      messages: AmspRecord[];
+      /** The user's own objective text (leading marker blocks stripped): what the plugin records, the goal_started event and the title material. */
+      objective: string;
+      budget: number;
+    },
+  ): Promise<{ sessionId: string }>;
+  /** Manually compact the context: 409 if already running; compaction output also flows into the SSE channel. */
+  abstract startCompact(sessionId: string): Promise<{ sessionId: string }>;
+  /**
+   * Switches the Session's model in place (`POST /switch-model`) — core `Session.switchModel`,
+   * gated like a compaction (open, not deleting, idle). Core decides everything before its
+   * first event, so the head of its stream is pulled here, under the lock, and tells the three
+   * outcomes apart:
+   *
+   * - it throws — a refusal, answered 409 with the code of its reason (see `switchRefusal`);
+   * - it is already done — a Session that never ran has no context to close: core re-assembled
+   *   its first context on the target, nothing streams, and the row carries the new pair by
+   *   the time this returns (`switched: true`; the route answers with the fresh DTO);
+   * - it yields — a driven run like a compaction (`switched: false`): status `compacting`,
+   *   idle when it ends. The head is a compaction's begin, the first record of a bootstrap (a
+   *   Session loaded from its Trace opens its context first), or — for a context with no
+   *   completed turn, which streams no pair — the opener's first record.
+   *
+   * The switch is the entry's run from that pull on — it can be stopped, and a deletion or a
+   * shutdown waits for it — while the entry only reads `compacting` once there is something
+   * to stream, so a refusal never flickers a state.
+   *
+   * The entry and the row follow the runtime as the new context's `session_meta` passes
+   * through the drive (see `drive`); a switch that does not complete streams no meta and
+   * leaves them where they were. Usage: a drive bills to the model it started on, so the
+   * switch's compaction request goes to the model that served it and the next run to the new
+   * one.
+   *
+   * A Session not in memory is loaded the ordinary way first, so a refusal of the target is
+   * core's, as for any loaded Session. Only one the ordinary load refuses — its model can no
+   * longer be reached — is loaded for this switch alone (`SessionLoader.load`'s `switchTo`):
+   * with a Trace it is resumed anyway, since core then hands its history over by Trace path
+   * rather than ask that model for a summary; without one it is rebuilt on the target, and the
+   * load is the whole switch (200, or the target's 409). Such a runtime runs nothing on the
+   * model it cannot reach (`RuntimeEntry.stranded`), and one the switch did not move is not
+   * kept: the next access loads it the ordinary way and meets the ordinary refusal.
+   */
+  abstract startSwitch(
+    sessionId: string,
+    ref: ModelRefDto,
+    whenIdle?: boolean,
+  ): Promise<{ sessionId: string; switched: boolean }>;
+  /**
+   * Subscribes to a Session's model moving: an in-session switch completing, or a row brought
+   * back in step with its Trace when the Session loads. The listener runs once the entry and
+   * the row carry the new pair. Returns the unsubscribe. Company mode listens: an employee's
+   * model is its desk Session's.
+   */
+  abstract onModelChanged(listener: (sessionId: string, model: ModelRefDto) => void): () => void;
+  /** Submit an approval decision; returns false if the pending approval doesn't exist (already decided/unknown). */
+  abstract decideApproval(
+    sessionId: string,
+    toolCallId: string,
+    decision: "allow" | "deny",
+  ): boolean;
+  /**
+   * Mid-run steering: forward the message to the running Session (core delivers it between
+   * turns as a standalone `[user_steering]` user message followed by its images — no SSE
+   * event of its own; the messages arrive through the stream the drive loop already
+   * publishes). 409 when the Session isn't running a Task (idle / compacting / not loaded)
+   * or the run finished in the race window — the caller falls back to submitting a normal
+   * task, which carries the same text and images.
+   *
+   * `recall` is the queued message's original content: its summary (with a fresh id) is
+   * mirrored on the entry and broadcast via `task_state` (and the SSE subscribe snapshot)
+   * until the delivered `[user_steering]` message is observed on the stream — that is what
+   * keeps the composer's "steering queued" hint, content included, alive across reloads —
+   * and the content itself is what a recall (recallSteering) hands back to the composer.
+   */
+  abstract steer(
+    sessionId: string,
+    input: AmspRecord[],
+    recall: RecallStore,
+    driver?: string,
+  ): void;
+  /**
+   * Recall an undelivered steering message (#287): withdraw it from core's queue and the
+   * display mirror, re-broadcast state, and hand back its original content for the composer
+   * to restore. 409 `not_pending` when the entry is no longer queued — already delivered to
+   * the model (core's `unsteer` says so authoritatively; the mirror can lag behind delivery
+   * until the `[user_steering]` message is observed on the stream), the run exited, or the
+   * id is unknown — all the same outcome for the caller: nothing left to take back.
+   */
+  abstract recallSteering(sessionId: string, steerId: string): RecallStore;
+  /**
+   * Recall a queued follow-up task (#287): remove it from the queue before it auto-starts,
+   * re-broadcast state, and hand back its original content (plus the thinking level it was
+   * queued with). Being in the queue is the whole condition — every queued entry carries a
+   * recall store (see QueuedFollowUp.recall), so no queued message is ever refused. 409
+   * `follow_up_started` when the id is not in the queue: it already auto-started, or the
+   * runtime was released and took the queue with it. Its own code, distinct from steering's
+   * `not_pending`, because the two mean different things to the user — a follow-up became a
+   * task of its own, a steering message reached the model mid-run.
+   */
+  abstract recallFollowUp(sessionId: string, followUpId: string): { recall: RecallStore };
+  /**
+   * Send one waiting message now (POST /interrupt): the queued follow-up `followUpId` names,
+   * or the undelivered steering message `steerId` names, becomes an interrupt (see
+   * enqueueInterrupt). A follow-up keeps its id, so it stays recallable by it; one that is an
+   * interrupt already is left where it is. 409 `follow_up_started` when the follow-up is no
+   * longer queued, 409 `not_pending` when the steering message already reached the model.
+   */
+  abstract interruptQueued(
+    sessionId: string,
+    target:
+      | {
+          followUpId: string;
+        }
+      | {
+          steerId: string;
+        },
+  ): void;
+  /**
+   * "Retry now" on the reconnect countdown: skip the in-progress backoff wait and fire
+   * the next retry immediately (the attempt counter is unchanged — the skipped wait does
+   * not consume an extra attempt). Returns false as a benign no-op when the session has
+   * no active runtime or no reconnect wait is in progress — timing races (the wait
+   * elapsed right before the click) must not surface as errors. Mirrors the steer seam:
+   * manager → RuntimeSession → core Session → engine.
+   */
+  abstract retryNow(sessionId: string): boolean;
+  /**
+   * Interrupt the current Task/compaction: pending approvals converge to deny first,
+   * then the AbortSignal fires. Returns false if nothing is in progress (the route
+   * treats this as a 204 no-op).
+   */
+  abstract abortTask(sessionId: string): boolean;
+  /**
+   * Background command processes of a LOADED session (empty when the entry is not in
+   * the active table — a resumed entry starts with a fresh environment and can only
+   * ever report an empty list, so nothing is resurrected just to answer a poll).
+   */
+  abstract listProcesses(sessionId: string): BackgroundCommandInfo[];
+  /**
+   * Refreshes the listen-port probes behind the process list's `serviceUrl` (core
+   * `Session.probeBackgroundCommandServices`): called by the processes route before
+   * listing, so the first fetch already carries probed URLs. Bounded by core's own probe
+   * timeout and TTL; a session that isn't loaded has no processes to probe.
+   */
+  abstract probeProcessServices(sessionId: string): Promise<void>;
+  /** Kills one background command process of a loaded session; false when the session isn't loaded or the id is unknown. */
+  abstract killProcess(sessionId: string, processId: string): boolean;
+  /**
+   * Removes one EXITED background command entry from a loaded session's process list.
+   * A running process is refused ("running") — stopping is killProcess's job, and a
+   * bare removal must never surprise-signal a live process group. "not_found" covers
+   * an unloaded session and an unknown id alike: the entry is gone either way. The
+   * removal itself reuses the kill path — core's registry removal signals the (dead)
+   * group defensively and drops the row, exactly like input_command's post-exit reap.
+   * The only race, an entry observed running that exits before a retry, is benign:
+   * the caller gets "running", refreshes, and sees the row exited on the next look.
+   *
+   * Note what leaves with the row: the registry entry owns the ManagedSession holding
+   * that process's captured output, so after a removal input_command on the same
+   * process_id answers "unknown process_id". Removal is a deliberate discard, not just
+   * a list tidy-up — the Web App says so at the button and in the docs.
+   */
+  abstract removeProcess(sessionId: string, processId: string): "removed" | "running" | "not_found";
+  /**
+   * Before deleting a Project, converge all its active runs and clear them out of the
+   * active table. Returns the drive and background-cleanup Promises of the affected entries: the
+   * caller (deleteProject) should await them before removing the directory, so that
+   * interrupt-cleanup Trace writes don't recreate the directory after deletion.
+   */
+  abstract abortProject(projectId: string): Promise<void>[];
+  /**
+   * Before deleting an Agent, converge all its active runs and clear them out of the
+   * active table (same semantics as abortProject). Also marks this Agent as "being
+   * deleted": new Tasks/compactions entering during the deletion process are always
+   * rejected with 409 (assertAgentNotDeleting), closing the race window where a new
+   * task recreates the directory and revives an already-deleted Agent between the
+   * abortAgent snapshot and the directory removal. The caller must call
+   * endAgentDeletion once deletion finishes (success or failure).
+   */
+  abstract beginAgentDeletion(projectId: string, agentId: string): Promise<void>[];
+  abstract endAgentDeletion(projectId: string, agentId: string): void;
+  /**
+   * Before deleting a single Session, converge its active run and clear it out of the
+   * active table (same semantics as beginAgentDeletion). Also marks this Session as
+   * "being deleted": new Tasks/compactions entering during the deletion process are
+   * always rejected with 409 (assertSessionNotDeleting), closing the race window where
+   * a new task recreates the entry and Trace file, reviving an already-deleted Session
+   * between the abort snapshot and the file removal. The caller must call
+   * endSessionDeletion once deletion finishes (success or failure). Returns the
+   * drive and background-cleanup Promise: the caller should await it before deleting the Trace file,
+   * so cleanup writes don't recreate the file.
+   */
+  abstract beginSessionDeletion(sessionId: string): Promise<void>[];
+  abstract endSessionDeletion(sessionId: string): void;
+  /**
+   * Run a metadata operation at an idle Session boundary under the same mutex as Task and
+   * compaction starts. Session fork uses this to snapshot an append-only Trace without a Task
+   * beginning between its status check and final read. An uncached Session is idle by definition;
+   * unlike startTask this path deliberately does not load a heavyweight runtime.
+   */
+  abstract atIdleBoundary<T>(sessionId: string, operation: () => Promise<T>): Promise<T>;
+  /** Graceful shutdown: reject new tasks (503), interrupt all active runs, and wait for them to finish (default ≤5s). */
+  abstract shutdown(timeoutMs?: number): Promise<void>;
+  /**
+   * The hand-over's half of a swap: this generation stops working on the state and leaves
+   * everything in it as it is — running Tasks keep running, pending approvals keep waiting —
+   * for the next generation to take over (PRFC-0015). Only what is this instance's own stops:
+   * the idle sweep. `shutdown` is the other ending, for a state nobody takes over.
+   */
+  abstract detach(): void;
+  /** The Sessions with a Task in flight right now — what a swap parks, so that a successor that cannot take the state over knows which ones to start again. */
+  abstract runningSessionIds(): string[];
+  /**
+   * Active-table idle eviction: removes entries that are idle (idle status, no pending
+   * approvals, no in-flight drive) and have been inactive past the timeout, releasing
+   * the core Session's full in-memory history. This is purely memory reclamation: the
+   * next access re-resumes via the loader, so correctness is unaffected. Lock-table
+   * entries are auto-cleaned by withLock once their chain drains (including leftover
+   * entries under the old id after self-heal). `now` / `idleMs` are injectable for
+   * tests and timers.
+   */
+  abstract sweepIdle(now?: number, idleMs?: number): void;
+  /**
+   * Pins (`on`) or releases a Session's runtime entry against idle eviction (see sweepIdle).
+   * The messaging bridge holds the pin for as long as a binding's connection is enabled: that
+   * Session is where the bot lives on this server, and evicting it after half an hour of quiet
+   * makes the next chat message wait for a resume from the Trace before anything else happens.
+   *
+   * It pins only what is loaded and loads nothing itself (preload does). A stale id pins
+   * nothing: an entry a delete removed is gone from the table whatever this set says, and the
+   * bridge releases the id when its connection goes.
+   */
+  abstract keepLoaded(sessionId: string, on: boolean): void;
+  /**
+   * Loads a Session's runtime into the active table ahead of its first Task, through the same
+   * get-or-resume path that Task would take, so the first message after a messaging connection
+   * comes up — an enable, a server restart — does not pay for a resume from the Trace on top of
+   * everything else. Only the load: no run starts, and the core bootstrap (session metadata,
+   * MCP connections) still happens on the first run. Under the Session lock, like startTask, so
+   * a Task arriving mid-load waits for this load instead of starting a second one.
+   *
+   * A Session that is gone or being deleted, alone or with its Agent, resolves quietly: there is
+   * nothing to warm and the caller has nothing to do about it. One that never ran is rebuilt
+   * under its own id (see createCoreSessionLoader), so the binding that asked keeps its Session.
+   * Any other load failure rejects; the first Task meets the same failure and reports it where a
+   * person will see it.
+   */
+  abstract preload(sessionId: string): Promise<void>;
+}
+
+@Interface()
+export abstract class SessionServiceIface {
+  /**
+   * DB row -> SessionInfo (run status and pending approval count come from session-manager).
+   * Async because `source` is derived from session_meta: a registry miss (Session predating
+   * this process) falls back to reading the Trace head once (see sourceOf). `traces` is the
+   * list flow's one-walk discovery result; without it a miss locates the shard itself.
+   * `archived` is the listing rule's answer (listCategory), not the bare mark: a background
+   * Session the user never kept reads archived, and a subagent with a stray mark does not.
+   *
+   * `orgIds` is the list flow's one-query organization map (see listSessions); without it the
+   * organization is a point lookup, which is what the single-Session paths want. `view` is who
+   * is reading (sourceSeenBy): a server that adopted this one sees its earlier Sessions as CLI
+   * tasks, in `source` and `archived` alike.
+   */
+  abstract toInfo(
+    row: SessionRow,
+    hasTrace: boolean,
+    orgIds?: ReadonlyMap<string, string>,
+    view?: ListingView,
+  ): Promise<SessionInfo>;
+  /** Whether this Session already has a Trace record (a Task has been run): answered by the index (reconciled first). */
+  abstract hasTrace(row: SessionRow): Promise<boolean>;
+  /**
+   * Where one row is listed, for a caller holding just the row (a PATCH, the archive page's
+   * batches). A row the registry already classified costs nothing; any other is looked up
+   * through the trace index once (hasTrace reconciles the Agent), so a subagent Session is
+   * known for one even before any list has walked it.
+   */
+  abstract listingOf(row: SessionRow, view?: ListingView): Promise<SessionCategory | null>;
+  /**
+   * List, sorted by createdAt descending — or, with `order: "activity"`, by lastActiveAt
+   * descending (ties by sessionId, see {@link compareActivityDesc}). Every row is served
+   * **straight from the DB**, whichever client created it, with no Trace directory scanning —
+   * the answer to many-session sidebar reloads re-walking the filesystem on every request (#139).
+   * Sessions living only in the Trace directory were adopted into the index by the
+   * boot-time sweep (`adoptUnmanagedTraceSessions`), so listing never discovers. One
+   * lazy discovery walk still runs for a list call that contains rows this process has
+   * not classified yet (no in-process source entry): it supplies the Trace locations for
+   * the one-time head reads and backfills the `has_trace` cache; once every row is
+   * classified, list calls touch only the DB.
+   *
+   * Optional `paging` returns just that slice (the sidebar pages with limit+1 to detect
+   * "has more"); slicing happens before toInfo, so per-request source derivation (lazy
+   * Trace-head reads) stays bounded by the page size.
+   *
+   * The `before` form pages the activity order by cursor: only rows strictly below it are
+   * walked and served. An offset cannot page that order, because a row below the offset that
+   * becomes active moves above it and the next page would skip a row; a cursor stays put — the
+   * moved row is simply not served again (the client learns of it from `session_state`). The
+   * offset form keeps serving the `created` order exactly as before.
+   *
+   * `category` filters to one list (the sidebar's `active`, the archive page's `archived`)
+   * **before** paging, so offset/limit page within the category. Filtering needs each walked
+   * row's category (a possible Trace-head read per row, cached in the sources registry);
+   * without `withCounts` the walk stops as soon as the requested page is complete.
+   * `withCounts` classifies every row, a cursor or not, and returns per-category totals over
+   * the whole list — plus the same totals broken down by Workspace path, and each path's
+   * newest Session's `createdAt`, once over every category (`workspaceLatest`, the Workspace
+   * picker's "recently used") and once over the active ones (`workspaceLatestActive`) — so the
+   * sidebar can list every Workspace that holds active Sessions (not only the ones its loaded
+   * pages happen to touch) and place the groups by the recency of what they show, all without
+   * loading them.
+   *
+   * `workspaceGroup` filters the same way, to one Workspace group (see workspace-group.ts),
+   * so a sidebar grouped by Workspace pages each group down its OWN stream instead of
+   * sharing one per-Agent cursor — without it, one group's "load more" consumes the page
+   * its siblings were about to read, and their rows move on screen untouched. The two
+   * filters compose; the returned counts stay whole-Agent either way.
+   *
+   * A `subagent` or `company` Session — a child its parent's Agent panel opens, company mode's
+   * desk and ticket Sessions — belongs to no category (listCategory), whatever its marks: every
+   * classified form of the list (`category`, `workspaceGroup` or `withCounts`) leaves it out of
+   * the page, the totals, the Workspace breakdown and its stamps alike. The plain form, which
+   * classifies nothing, still serves every row.
+   *
+   * `excludeOrg` drops the rows an organization owns (its desk and ticket sessions, and the
+   * sub-sessions they spawned) from the stream BEFORE anything else looks at it — the page,
+   * `counts`, `workspaceCounts`, both Workspace stamps and the limit+1 "has more" all describe the
+   * same own-rows stream. It is what development mode's list asks for: that list draws the
+   * user's own conversations, and a total or a stamp that still counted a desk or a ticket
+   * session would make its Workspace appear as a group the list can never fill. The rule above
+   * does not replace it: a person's conversation attached to a ticket is stamped `org` but
+   * stays `user`, and a row the organization caches name before the reconcile pass stamps it
+   * reads as `user`. Without the flag every row is served, whichever client created it, but
+   * for that rule.
+   *
+   * `view` is who reads the list (sourceSeenBy): every row is classified and served as that
+   * reader sees it.
+   */
+  abstract listSessions(
+    projectId: string,
+    agentId: string,
+    opts?: {
+      paging?: SessionListPaging;
+      order?: SessionListOrder;
+      category?: SessionCategory;
+      workspaceGroup?: string;
+      withCounts?: boolean;
+      excludeOrg?: boolean;
+      view?: ListingView;
+    },
+  ): Promise<{
+    sessions: SessionInfo[];
+    counts?: SessionCategoryCounts;
+    workspaceCounts?: Record<string, SessionCategoryCounts>;
+    workspaceLatest?: Record<string, string>;
+    workspaceLatestActive?: Record<string, string>;
+  }>;
+  /**
+   * The archive page's walk (services/archived-sessions-service.ts): every row of the Agent the
+   * listing rule files as archived — the rows `listSessions` serves with `category: "archived"`
+   * and `excludeOrg`, classified the same way — with the source each was classified by and
+   * whether it has a Trace. It builds no SessionInfo: the page makes one (toInfo) only for the
+   * rows a response carries, so a request costs a classification per archived row, not a full
+   * row view per archived row. `view` is who reads it, as for listSessions.
+   */
+  abstract archivedRows(
+    projectId: string,
+    agentId: string,
+    view?: ListingView,
+  ): Promise<ArchivedRow[]>;
+  /**
+   * The sidebar's share of the Agent (services/workspace-archive.ts, the "delete workspace"
+   * route): every row the listing rule files as active — the rows `listSessions` serves with
+   * `category: "active"` and `excludeOrg`, classified the same way, loaded or not. `view` is
+   * who reads it, as for listSessions.
+   */
+  abstract activeRows(
+    projectId: string,
+    agentId: string,
+    view?: ListingView,
+  ): Promise<SessionRow[]>;
+  /**
+   * Session stats (Agents list card): total count = size of the union of DB index
+   * ∪ Trace directory discovery; activity = number of active Sessions per day over
+   * the last `days` days (deduplicated count of Sessions created that day or with a
+   * Trace record that day; index 0 = earliest, last index = today). Counts only —
+   * does not backfill index rows.
+   */
+  abstract sessionStats(
+    projectId: string,
+    agentId: string,
+    days: number,
+  ): Promise<{ sessionCount: number; activity: number[] }>;
+  /**
+   * Startup adoption sweep: walks the whole trace tree once per boot and adopts every
+   * unmanaged Session (a Trace with no index row — legacy CLI-direct runs) as a
+   * `client: "cli"` row, so lists stay pure-SQLite afterwards. Enumerates
+   * `<root>/<project>/agents/<agent>/` directories directly — legacy Traces can live
+   * under Projects the DB has never seen — and reuses the existing discovery/adoption
+   * path per Agent (mtime-gated TraceIndexService reconcile, then registration-time
+   * facts; adoption reads no file itself). Idempotent (insertOrIgnore), so re-running —
+   * e.g. after a hot swap re-assembles the business surface — only costs the gated
+   * reconcile. Returns the number of rows adopted.
+   */
+  abstract adoptUnmanagedTraceSessions(): Promise<number>;
+  /**
+   * Create a Session: the model reference is a complete `(provider, modelId)` pair.
+   * Half a reference is a client error, never something to resolve — the missing half
+   * is never guessed, since a guessed provider would send an entry's credential to a
+   * vendor nobody named. Omitting both falls back to the Project's default reference
+   * (400 prompting to configure a model first if there is none). `workspace` is already
+   * validated by the route guard. The new Session is added to the active table
+   * (idle).
+   */
+  abstract createSession(args: {
+    projectId: string;
+    agentId: string;
+    /** Upstream id of the session's model; always paired with provider. Omit both for the Project's default reference. */
+    modelId?: string;
+    /** The provider group for `modelId`; always paired with modelId, never inferred. */
+    provider?: string;
+    workspace?: string;
+    thinkingLevel?: ThinkingLevelName;
+    approvalMode?: ApprovalMode;
+    /** The composer's sandbox picks; omitted halves take the server's settings. */
+    sandbox?: Partial<SessionSandbox>;
+    /** Whether the creator is an administrator (may loosen past the settings). Default false. */
+    isAdmin?: boolean;
+    /**
+     * What kind of conversation this is, recorded in the Session's session_meta: `schedule`
+     * from the scheduler, `company` from the organization runtime, `cli` from `penguin run`
+     * (the only source a request may name), `api` from an Agent API run; absent means `user`,
+     * a person's conversation.
+     */
+    source?: SessionSource;
+    /**
+     * Creating-client hint stored on the index row (`POST .../sessions` body `client`):
+     * "cli" from the CLI, defaulting to "web". "org" and "api" are not accepted over HTTP —
+     * the organization runtime and the Agent API's run handler call this method directly and
+     * are the only callers that pass them, so no request can claim either provenance for
+     * itself ("api" is what lets the Agent API continue a Session).
+     */
+    client?: "web" | "cli" | "org" | "api" | "workbench";
+  }): Promise<SessionInfo>;
+  /** The policy a new Session starts with: the server's Sandbox settings. */
+  abstract defaultSandbox(): SandboxSettings;
+  /**
+   * The policy a pick would give one Session, checked — the non-admin ceiling and what this
+   * server can enforce — and not written: a PATCH checks every field before it writes any.
+   */
+  abstract pickSandbox(
+    row: SessionRow,
+    pick: Partial<SessionSandbox>,
+    isAdmin: boolean,
+  ): SandboxSettings;
+  /** Stores one Session's policy (`pickSandbox`'s): its next command runs under it. */
+  abstract updateSandbox(sessionId: string, policy: SandboxSettings): void;
+  /**
+   * Absolute path of a Session's **latest** Trace file (the current context shard);
+   * undefined when no Trace exists. Costs a directory walk, so only the single-session
+   * GET includes it in the DTO (see SessionInfo.tracePath) — the web's `/model` switch
+   * hands it to the new session's `[model_switch_from]` block so the model can read the
+   * source history itself when it needs it.
+   */
+  abstract latestTracePath(row: SessionRow): Promise<string | undefined>;
+}
+
+/** The per-spawn policies every Session's command environment is built with. */
+@Interface()
+export abstract class SessionEnv {
+  abstract proxyEnv(): ProxyEnvPolicy | null;
+  abstract controlEnv(ctx: ControlEnvContext): Record<string, string>;
+  /** The directories at the FRONT of every command's PATH: the harness's own CLI shim (see CreateAgentOptions.pathPrepend). */
+  abstract pathPrepend(): string[];
+  abstract confineSpawn(ctx: ControlEnvContext): SpawnConfiner | null;
+}
+
+@Module({
+  context: {
+    version: 1,
+    schema: {
+      "running?": "string[]",
+    },
+  },
+})
+export class SessionsModule {
+  @Use() private readonly config!: Config;
+  @Use() private readonly channels!: Channels;
+  @Use() private readonly authState!: AuthState;
+  @Use() private readonly clock!: Clock;
+  @Use() private readonly sessionLoaders!: SessionLoaders;
+  @Use() private readonly titleGenerators!: TitleGenerators;
+  @Use() private readonly log!: Log;
+  @Use() private readonly settings!: Settings;
+  @Use() private readonly sessionsRepo!: SessionIndex;
+  @Use() private readonly sources!: SessionOrigins;
+  @Use() private readonly state!: AgentState;
+  @Use() private readonly recorder!: UsageRecording;
+  @Use() private readonly errors!: Errors;
+  @Use() private readonly modelScopeAuth!: ModelScopeAuth;
+  @Use() private readonly projectConfig!: ProjectConfigStore;
+  @Use() private readonly traceIndex!: TraceIndex;
+  @Use() private readonly traces!: Traces;
+  @Use() private readonly traceStore!: TraceIndexStore;
+  @Use() private readonly access!: Access;
+  @Use(SandboxModule) private readonly sandbox!: Sandbox;
+  /** The Sandbox card's presets live in the sandbox's settings group. */
+  @Use() private readonly pluginConfig!: PluginConfig;
+  @Use() private readonly projectEvents!: ProjectEvents;
+  @Use() private readonly messagingRepo!: MessagingBindings;
+  /** Company-mode caches: which organization owns a Session (read at every command spawn). */
+  @Use() private readonly orgCache!: OrgCache;
+  @Provide() manager!: Sessions;
+  @Provide() sessionService!: SessionServiceIface;
+  @Provide() env!: SessionEnv;
+  @Provide() activity!: SessionActivity;
+  setup() {
+    const { config, settings, authState } = this;
+    const log = (line: string) => this.log.line(line);
+    const channels = this.channels as ChannelHub;
+    const sessionsRepo = this.sessionsRepo;
+    const sources = this.sources;
+    const recorder = this.recorder;
+    const errors = this.errors;
+    const projectConfig = this.projectConfig;
+    const sandbox = this.sandbox as SandboxService;
+    const pluginConfig = this.pluginConfig;
+    const orgCache = this.orgCache;
+    const modelScopeAuth = this.modelScopeAuth;
+
+    const assembly: AgentAssembly = {
+      // ModelScope's group key is an access token the bridge refreshes, so each request reads
+      // it fresh. A model with a key of its own keeps that key (undefined = the credential
+      // the client was built with stands); the rest use the group key, refreshed first, and a
+      // model with neither has nothing to send.
+      resolveModelApiKey: async ({ projectId, provider, modelId }) => {
+        if (provider !== MODELSCOPE_PROVIDER_ID) return undefined;
+        if ((await projectConfig.getModelApiKey(projectId, provider, modelId)) !== undefined) {
+          return undefined;
+        }
+        await modelScopeAuth.ensureFresh({ projectId, provider });
+        const apiKey = await projectConfig.getGroupApiKey(projectId, provider);
+        if (apiKey === undefined) throw modelCredentialMissing(modelId);
+        return apiKey;
+      },
+    };
+    projectConfig.setModelApiKeyResolver(assembly.resolveModelApiKey!);
+
+    // Which commands run confined, under which policy, by which backend is policy — the
+    // sandbox module's; core only carries the spawn seam, reached through this getter.
+    const env: SessionEnv = {
+      proxyEnv: (): ProxyEnvPolicy | null => {
+        if (!settings.getProxyForAgent()) return { mode: "strip" };
+        const url = settings.getProxyUrl();
+        return url === null ? null : { mode: "inject", url, noProxy: agentNoProxy() };
+      },
+      controlEnv: (ctx: ControlEnvContext): Record<string, string> => {
+        const host =
+          config.host === "0.0.0.0" || config.host === "::"
+            ? "127.0.0.1"
+            : (loopbackHostRoles(config.host)?.app ?? config.host);
+        const token = authState.apiToken;
+        const orgId = orgCache.ownerOfSession(ctx.sessionId)?.orgId ?? null;
+        return {
+          PENGUIN_API_URL: `http://${host}:${config.port}`,
+          ...(token !== null ? { PENGUIN_API_TOKEN: token } : {}),
+          PENGUIN_PROJECT_ID: ctx.projectId,
+          PENGUIN_AGENT_ID: ctx.agentId,
+          PENGUIN_SESSION_ID: ctx.sessionId,
+          // A desk or ticket session also learns its organization, so `penguin org` needs no
+          // --org-id inside it. Looked up per spawn from the cache the ledger and the tickets
+          // project into.
+          ...(orgId !== null ? { PENGUIN_ORG_ID: orgId } : {}),
+        };
+      },
+      // The directory core puts at the FRONT of PATH for every command an Agent runs (and for
+      // its hook scripts): the shim directory bootAppDeps wrote this harness's own `penguin`
+      // into. Derived from the config rather than passed along, so the platform half needs no
+      // new capability — and read for truth rather than for null, because a runtime older than
+      // this field publishes a config without it and wrote no shim either: no field, no
+      // directory, feature off, rather than a push declined over a PATH entry. A checkout whose
+      // CLI cannot run has a shim too — the stub that says why — and it leads PATH all the same,
+      // so no other installation's `penguin` answers in its place.
+      pathPrepend: (): string[] =>
+        config.cliEntry || config.cliLaunch?.unavailable ? [cliShimDir(config.root)] : [],
+      // Each Session confines under its OWN policy — the snapshot on its row, its root's for a
+      // subagent — so a settings change reaches only Sessions created after it. A row from
+      // before snapshots takes the settings at its first command and keeps them from then on.
+      // Under workspace-write the agent level of the Agent's workbench folders is writable too,
+      // once something has created it: `<agentDir>/app` (data and cache) and its runtime folder
+      // under `<root>/run` (sockets, pipes, locks). The server and machine levels are not.
+      confineSpawn: (ctx: ControlEnvContext) =>
+        sandbox.confinerFor(
+          () => {
+            const root = manager.rootSessionOf(ctx.sessionId);
+            const row = sessionsRepo.findById(root);
+            if (row?.sandbox) return row.sandbox;
+            const snapshot = sandbox.currentSettings();
+            if (row !== null) sessionsRepo.updateSandbox(root, snapshot);
+            return snapshot;
+          },
+          agentWritableRoots(config.root, ctx.projectId, ctx.agentId),
+        ),
+    };
+
+    const notifyProjectUsers = (projectId: string, event: ServerEvent): void =>
+      this.projectEvents.notifyProjectUsers(projectId, event);
+    const titles = this.titleGenerators.create({
+      sessions: sessionsRepo,
+      channels,
+      recorder,
+      errors,
+      log,
+      notifyProjectUsers,
+    });
+    const manager = new SessionManager({
+      state: this.state as AgentStateStore,
+      sessions: sessionsRepo,
+      traces: this.traces,
+      access: this.access,
+      recordedChild: async (row) => {
+        await this.traceIndex.reconcileAgent(row.projectId, row.agentId);
+        const trace = this.traceStore.getSession(row.sessionId);
+        return (
+          trace?.projectId === row.projectId &&
+          trace.agentId === row.agentId &&
+          trace.metaRead &&
+          trace.source === "subagent"
+        );
+      },
+      channels,
+      root: config.root,
+      loader: this.sessionLoaders.create(config.root, sources, {
+        proxyEnv: env.proxyEnv,
+        controlEnv: env.controlEnv,
+        pathPrepend: env.pathPrepend,
+        confineSpawn: env.confineSpawn,
+        assembly,
+      }),
+      sources,
+      recorder,
+      errors,
+      modelScopeAuth: this.modelScopeAuth,
+      projectConfig,
+      titles,
+      log,
+      notifyProjectUsers,
+      // A person talking to a desk (the chat page, a bound bot) starts a new @-chain: the
+      // desk's next channel message is hop 1 again, whatever mention last woke it.
+      onHumanInput: (sessionId) => {
+        if (orgCache.ownerOfSession(sessionId) !== null) orgCache.setTriggerHop(sessionId, 0);
+      },
+      now: () => this.clock.now(),
+    });
+    const sessionService = new SessionService({
+      root: config.root,
+      sessions: sessionsRepo,
+      manager,
+      projectConfig,
+      sources,
+      traceIndex: this.traceIndex,
+      traceStore: this.traceStore,
+      proxyEnv: env.proxyEnv,
+      controlEnv: env.controlEnv,
+      notifyProjectUsers,
+      messagingChannel: (sessionId) => enabledMessagingChannel(this.messagingRepo, sessionId),
+      // Company mode: which organization owns a Session, so development mode's list can hide
+      // organization sessions and the company sidebar can group its own. The caches are a
+      // projection of the organization's files, rebuilt every reconcile pass, so a row that
+      // has not been projected yet reads as an ordinary Session for one pass — never as the
+      // wrong organization.
+      orgIdOfSession: (sessionId) => orgCache.ownerOfSession(sessionId)?.orgId,
+      orgIdsOfProject: (projectId) => orgCache.orgIdsOfProject(projectId),
+      pathPrepend: env.pathPrepend,
+      confineSpawn: env.confineSpawn,
+      assembly,
+      sandboxDefaults: () => sandbox.currentSettings(),
+      sandboxDimensions: () => [...new Set(sandbox.backends().flatMap((b) => b.dimensions))],
+      sandboxUnavailable: () => sandbox.failures(),
+      sandboxBackends: () => sandbox.backends().map((b) => b.name),
+      // The Sandbox card's presets, read per view: a rename there reaches the next read.
+      sandboxPresets: () =>
+        sandboxPresetsOf(pluginConfig.schema(SANDBOX_GROUP), pluginConfig.get(SANDBOX_GROUP)),
+      sandboxSwitchOn: () => sandboxEnabledOf(pluginConfig.get(SANDBOX_GROUP)),
+      // The default preset's approval mode, while the switch is on.
+      sandboxDefaultApproval: () =>
+        sandboxStartOf(pluginConfig.schema(SANDBOX_GROUP), pluginConfig.get(SANDBOX_GROUP))
+          .approvalMode,
+    });
+    this.manager = manager;
+    this.sessionService = sessionService;
+    this.env = env;
+    this.activity = {
+      sessionInUse: (sessionId) => manager.sessionInUse(sessionId),
+      agentInUse: (projectId, agentId) => manager.agentInUse(projectId, agentId),
+    };
+  }
+
+  /**
+   * The Sessions with a Task in flight. The state itself crosses a swap as a live object
+   * (hmr/platform.ts); this is for the successor that cannot take it over — it never reads
+   * the state, so the ids travel as data.
+   */
+  park(): Json {
+    return { running: this.manager.runningSessionIds() };
+  }
+}
+
+/** Builds the loader a manager runs sessions through; a test stands in a fake session. */
+@Interface()
+export abstract class SessionLoaders {
+  abstract create(
+    root: string,
+    sources: Opaque<"SessionOrigins", SessionOrigins>,
+    env: Opaque<"SessionLoaderEnv", Parameters<typeof createCoreSessionLoader>[2]>,
+  ): Opaque<"SessionLoader", SessionLoader>;
+}
+@Component()
+export class CoreSessionLoaders implements SessionLoaders {
+  create(
+    root: string,
+    sources: SessionOrigins,
+    env: Parameters<typeof createCoreSessionLoader>[2],
+  ): SessionLoader {
+    return createCoreSessionLoader(root, sources, env);
+  }
+}
+
+/** Builds the title generator; a test stands in a notifier that never calls a model. */
+@Interface()
+export abstract class TitleGenerators {
+  abstract create(
+    deps: Opaque<"TitleGeneratorDeps", ConstructorParameters<typeof TitleGenerator>[0]>,
+  ): Opaque<"TitleNotifier", TitleNotifier>;
+}
+@Component()
+export class DefaultTitleGenerators implements TitleGenerators {
+  create(deps: ConstructorParameters<typeof TitleGenerator>[0]): TitleNotifier {
+    return new TitleGenerator(deps);
   }
 }

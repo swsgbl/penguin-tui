@@ -3,7 +3,7 @@
  *
  *   penguin server [--port <port>] [--host <host>]
  *   penguin server reset-admin-password        (subcommand, see reset-password.ts)
- *   penguin web [--port <port>] [--host <host>] [--no-open]
+ *   penguin web [--port <port>] [--host <host>] [--no-open] [--app <project>/<agent>/<workbench>[/<tab>]]
  *
  * Both are entry points into the same service process: after setting PORT / HOST, it
  * dynamically imports `@prismshadow/penguin-server` (whose entry point handles dotenv
@@ -35,12 +35,15 @@ import {
 } from "@prismshadow/penguin-core";
 import { liveServerLock } from "@prismshadow/penguin-server/lock";
 import type { Command } from "commander";
-import type { Messages, WebProbeFailureKind } from "../i18n.js";
+import type { Messages, WebProbeFailureKind } from "@prismshadow/penguin-server/cli";
+import { Bind, Component } from "@prismshadow/penguin-core/kernel";
+import type { CliCommandCode, CliCommandProgram } from "@prismshadow/penguin-core/cli";
 import { registerResetPasswordCommand } from "./reset-password.js";
-import { registerStatusCommand } from "./server-status.js";
-import { registerStopCommand } from "./server-stop.js";
 
 /** Why the readiness poll gave up: failure class plus a one-line diagnostic from the last probe. */
+
+/** The node the host located for a key, typed with this package's commander. */
+const node = (command: CliCommandProgram): Command => command as Command;
 export interface ReadinessFailure {
   kind: WebProbeFailureKind;
   detail: string;
@@ -84,6 +87,23 @@ export function browserCommand(platform: string, url: string): { command: string
 export function browserUrl(host: string, port: number): string {
   const target = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   return `http://${target}:${port}/`;
+}
+
+/**
+ * `--app <project>/<agent>/<workbench>[/<tab>]` → the path of that workbench page as the whole
+ * app (the Web App's /app route: no sidebar, no chat; the command palette is the way out).
+ * A workbench contributes its tabs, so a fourth segment names one by its key; without it the
+ * workbench's first tab opens. Three or four non-empty segments; anything else is a usage
+ * error. Exported for unit tests.
+ */
+export function appPagePath(spec: string): string {
+  const parts = spec.split("/");
+  if ((parts.length !== 3 && parts.length !== 4) || parts.some((p) => p === "")) {
+    throw new Error(
+      `Invalid --app "${spec}". Expected <project>/<agent>/<workbench>[/<tab>], e.g. default_project/default_agent/todo.`,
+    );
+  }
+  return `app/${parts.map(encodeURIComponent).join("/")}`;
 }
 
 /**
@@ -328,10 +348,14 @@ function openBrowser(url: string): void {
   }
 }
 
-export function registerServeCommands(program: Command, t: Messages): void {
-  const server = program
-    .command("server")
-    .description(t.serve.serverDesc)
+/**
+ * Fills in `penguin server`, on the node the host located by the command's key. Bare
+ * `penguin server` starts the service (commander runs the action when no subcommand is
+ * named); `status`, `stop` and `reset-admin-password` are commands of their own whose keys
+ * sit under this one, and only dispatch on an exact name match.
+ */
+export function registerServerCommand(server: Command, t: Messages): void {
+  server
     .option("--port <port>", t.serve.port)
     .option("--host <host>", t.serve.host)
     .action(async (opts: { port?: string; host?: string }) => {
@@ -343,19 +367,18 @@ export function registerServeCommands(program: Command, t: Messages): void {
       }
       await startServer(opts, t);
     });
-  // Bare `penguin server` still starts the service (commander runs the action when no
-  // subcommand is named); the subcommand only dispatches on an exact name match.
-  registerResetPasswordCommand(server, t);
-  registerStatusCommand(server, t);
-  registerStopCommand(server, t);
+}
 
-  program
-    .command("web")
-    .description(t.serve.webDesc)
+/** Fills in `penguin web`, on the node the host located by the command's key. */
+export function registerWebCommand(web: Command, t: Messages): void {
+  web
     .option("--port <port>", t.serve.port)
     .option("--host <host>", t.serve.host)
     .option("--no-open", t.serve.noOpen)
-    .action(async (opts: { port?: string; host?: string; open: boolean }) => {
+    .option("--app <spec>", t.serve.app)
+    .action(async (opts: { port?: string; host?: string; open: boolean; app?: string }) => {
+      // Resolved first so a malformed spec fails before anything starts.
+      const page = opts.app === undefined ? "" : appPagePath(opts.app);
       const existing = await existingInstanceUrl();
       if (existing !== null) {
         process.stdout.write(t.webAlreadyRunning(existing) + "\n");
@@ -363,7 +386,7 @@ export function registerServeCommands(program: Command, t: Messages): void {
         // no admin password yet prints a first-login LINK, and that link's token lives only
         // in the running server's memory — this terminal cannot reproduce it, and should
         // not. Its own console has it; restarting reissues it.
-        if (opts.open) openBrowser(existing);
+        if (opts.open) openBrowser(existing + page);
         return;
       }
       const { host, port } = await startServer(opts, t);
@@ -375,7 +398,85 @@ export function registerServeCommands(program: Command, t: Messages): void {
         );
         return;
       }
-      process.stdout.write(`${t.webReady(url)}\n`);
-      if (opts.open) openBrowser(url);
+      process.stdout.write(`${t.webReady(url + page)}\n`);
+      if (opts.open) openBrowser(url + page);
     });
+}
+
+/** `penguin server`. */
+@Component({
+  contributes: {
+    "CliCommandsModule.commands": [
+      {
+        id: "cli.server",
+        key: "server",
+        summary: {
+          en: "Start the Web service (HTTP API and the built-in frontend, same process); subcommand reset-admin-password resets a forgotten admin password",
+          zh: "启动 Web 服务（HTTP API 与内置前端，同一进程）；子命令 reset-admin-password 重置忘记的管理员密码",
+        },
+      },
+    ],
+  },
+})
+export class ServerCommand {
+  @Bind("cli.server") command!: CliCommandCode<Messages>;
+  setup() {
+    this.command = {
+      register: (command, ctx) => {
+        registerServerCommand(node(command), ctx.messages);
+      },
+    };
+  }
+}
+
+/** `penguin server reset-admin-password`. */
+@Component({
+  contributes: {
+    "CliCommandsModule.commands": [
+      {
+        id: "cli.server.reset-admin-password",
+        key: "server.reset-admin-password",
+        summary: {
+          en: "Reset the Web admin account so the next server start prints a new first-login link (the server must be stopped)",
+          zh: "重置 Web 管理员账号，下次启动服务时会打印新的首次登录链接（须先停止服务）",
+        },
+      },
+    ],
+  },
+})
+export class ServerResetAdminPasswordCommand {
+  @Bind("cli.server.reset-admin-password") command!: CliCommandCode<Messages>;
+  setup() {
+    this.command = {
+      register: (command, ctx) => {
+        registerResetPasswordCommand(node(command), ctx.messages);
+      },
+    };
+  }
+}
+
+/** `penguin web`. */
+@Component({
+  contributes: {
+    "CliCommandsModule.commands": [
+      {
+        id: "cli.web",
+        key: "web",
+        summary: {
+          en: "Start the Web service and open the UI in a browser once it is ready",
+          zh: "启动 Web 服务，就绪后用浏览器打开界面",
+        },
+      },
+    ],
+  },
+})
+export class WebCommand {
+  @Bind("cli.web") command!: CliCommandCode<Messages>;
+  setup() {
+    this.command = {
+      register: (command, ctx) => {
+        registerWebCommand(node(command), ctx.messages);
+      },
+    };
+  }
 }

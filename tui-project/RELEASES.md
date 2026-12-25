@@ -13,6 +13,7 @@
 
 | Tag | Date | Base | Highlights |
 | --- | --- | --- | --- |
+| *(unreleased)* tui-v0.4.0 | 2026-11-27 | upstream v0.2.19 | Ported across eight releases (914 commits): component-command registration (`@Component` + generated table), the tui message group moved to the CLI side (the server package is an external dependency at runtime), markers via `@prismshadow/amsp`. Synced through the Trees API (blob-SHA-verified incremental fetch). e2e 8/8 on the deployed CLI. |
 | *(unreleased)* tui-v0.3.1 | 2026-09-14 | upstream v0.2.11 | Rebased onto v0.2.10/11 (hooks, goal-as-plugin, machines, per-rotation context, `deepseek-flash` default). Mid-run `/lang` `/help` `/exit` stay commands instead of leaking as steering text; upstream patch kit regenerated and `git apply --check`-verified against a pristine v0.2.11 tree (3723 lines, 15 files). |
 | `tui-v0.3.0` | 2026-08-29 | upstream v0.2.9 | Ported to the v0.2.8 server-transport architecture (engine rewrite: `ServerClient` + SSE + `watchTask`; pickers via REST; steering/abort via server API). UI layer unchanged. |
 | `tui-v0.2.1` | 2026-08-23 | upstream v0.2.4 | Input box soft-wraps long lines; quiet transcript (stats / MCP / tool-list run-state hidden, chat/run unchanged). |

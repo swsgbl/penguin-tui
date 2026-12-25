@@ -13,7 +13,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SERVER_PORT, resolveRoot } from "@prismshadow/penguin-core";
-import { checkoutCliEntry } from "./services/cli-shim.js";
+import { PENGUIN_GO_BASE_URL } from "./model-catalog/catalog.js";
+import { offeredCli, type CliLaunch } from "./services/cli-shim.js";
+import { resolvePluginMarketUrl } from "./plugin/market.js";
 
 export interface ServerConfig {
   /** Local data root directory (shared with the SDK/CLI). */
@@ -27,6 +29,15 @@ export interface ServerConfig {
    * than the browser's (dev serves the SPA on a different port; see resolvePreviewTarget).
    */
   port: number;
+  /**
+   * Port the first-login link points at instead of `port` (PENGUIN_DEV_APP_PORT). `pnpm dev`
+   * sets it to Vite's 7365: there the App is served by Vite, while this server only answers
+   * the API, so a link on this server's own port lands on a page that does not exist. Only
+   * that link uses it — previews and the Agents' API URL must keep reaching this server.
+   *
+   * OPTIONAL like cliEntry, and left out of HMR_INTERFACES: only index.ts reads it.
+   */
+  devAppPort?: number;
   /** SQLite database path; ":memory:" for test injection. */
   dbPath: string;
   /** Frontend static assets directory; whether it's enabled is decided by checking existence when the app is assembled. */
@@ -39,6 +50,24 @@ export interface ServerConfig {
    * derived per request instead.
    */
   previewOrigin: string | null;
+  /**
+   * Trusted Penguin Go origin (PENGUIN_GO_ORIGIN); never supplied by a browser request.
+   *
+   * OPTIONAL like cliEntry: a runtime older than this field publishes none, and a pushed
+   * platform must still boot there — authorization and balance consumers then use the
+   * default `normalizePenguinGoOrigin(undefined)` returns.
+   */
+  penguinGoOrigin?: string;
+  /**
+   * Base URL of the ModelScope authorization bridge (MODELSCOPE_BRIDGE_URL), without a
+   * trailing slash — e.g. `https://go.penguin.ooo/modelscope`. The harness sends the
+   * start/poll exchange here and never to ModelScope itself: the bridge holds the OAuth
+   * client secret. Unlike `penguinGoOrigin` this value carries a path prefix in production,
+   * because the bridge is mounted under one and strips it from the incoming request.
+   *
+   * OPTIONAL for the same reason as penguinGoOrigin; ModelScopeAuthProvider defaults it.
+   */
+  modelscopeBridgeUrl?: string;
   /**
    * Fixed initial password for the seeded built-in admin (PENGUIN_SEED_ADMIN_PASSWORD),
    * used by automated tests and e2e. Null is the norm: the seed then generates a random
@@ -63,42 +92,63 @@ export interface ServerConfig {
    */
   desktopToken: string | null;
   /**
-   * Whether `penguin server|web` supervises this process (PENGUIN_SUPERVISED=1) and relaunches
-   * it when it exits with core's SERVER_RESTART_EXIT_CODE — what makes the web UI's "restart
-   * to update" possible. False under a direct server start, a dev run, or the desktop shell.
-   */
-  supervised: boolean;
-  /**
-   * Port announcement file (PENGUIN_PORT_FILE): after the listener is up, the actual
+   * Port announcement file (PENGUIN_PORT_FILE): once the App is up, the actual
    * bound port is written here — the supervising process's way to learn the port when
    * it starts the server with PORT=0.
    */
   portFile: string | null;
   /**
-   * Trust `x-forwarded-proto` from the request (PENGUIN_TRUST_PROXY=1). Off by default:
-   * the header is caller-supplied, so on a non-loopback bind an untrusted caller could
-   * set it to `https` to walk through the hot-update network gate (hmr/routes.ts) while
-   * actually speaking plaintext — or get session cookies stamped `Secure` over plain HTTP,
-   * which the browser then never sends back (a sign-in that never takes). Enable this only
-   * behind a reverse proxy that terminates TLS and either sets or strips the header itself
-   * before it reaches this process; an HTTPS deployment that leaves it off issues session
-   * cookies WITHOUT the `Secure` flag (auth/middleware.ts cookieOptions).
+   * Trust `x-forwarded-proto` and `x-forwarded-host` from the request (PENGUIN_TRUST_PROXY=1),
+   * each only as a single value (@prismshadow/penguin-library-http/public-origin). Off by default: the headers are
+   * caller-supplied, so on a non-loopback bind an untrusted caller could set the scheme to
+   * `https` to walk through the hot-update network gate (hmr/routes.ts) while actually speaking
+   * plaintext, get session cookies stamped `Secure` over plain HTTP, which the browser then never
+   * sends back (a sign-in that never takes), or choose where a provider's authorization
+   * redirects. Enable this only behind a reverse proxy that terminates TLS, keeps `Host`,
+   * overwrites `x-forwarded-proto` with one value and overwrites or strips `x-forwarded-host`
+   * before the request reaches this process. The origin check reads the scheme alone, with the
+   * raw `Host`. An HTTPS deployment that leaves it off issues session cookies WITHOUT the
+   * `Secure` flag (auth/middleware.ts cookieOptions). The desktop shell always sets it.
    */
   trustProxy: boolean;
   /**
-   * The CLI entry script this harness offers to the Agents it runs — the file the
-   * `<root>/bin/penguin` shim execs (see services/cli-shim.ts). `PENGUIN_CLI_ENTRY` when
-   * set: `penguin server|web` exports its own entry there, and the desktop shell passes
-   * the bundled one to the server it forks. Otherwise the entry of the checkout this
-   * server was started from, when it has a built one. Null = no CLI to offer, and no shim
-   * is written.
+   * The published plugin market document this deployment reads (PENGUIN_PLUGIN_MARKET), or null
+   * for the one embedded in the build alone. Unset = the community repository's; `off` = no
+   * outbound request for the market, its document or its pictures; any other value replaces the
+   * URL, and the pictures are read beside it (plugin/market.ts).
+   *
+   * OPTIONAL like `pluginIndexUrl`: a runtime older than this field publishes none, and the
+   * market then reads the variable from its own process environment (http/routes/plugin-market.ts).
+   */
+  pluginMarketUrl?: string | null;
+  /**
+   * The CLI entry script this harness offers as `penguin` to the Agents it runs and in its
+   * terminals — the file the `<root>/bin/penguin` shim runs (see services/cli-shim.ts).
+   * `PENGUIN_CLI_ENTRY` when set: `penguin server|web` exports its own entry there, and the
+   * desktop shell passes the bundled one to the server it forks. Otherwise, on a server running
+   * from a checkout, that checkout's CLI: its source while the server runs from source, else its
+   * build (offeredCli). Null = no CLI to offer; see cliLaunch for why.
    *
    * Related to but wider than the self-update endpoint's use of the same variable
    * (http/routes/version.ts), which accepts only an INSTALLED entry it can re-run as
    * `penguin update`: a checkout has no release to update to, but its CLI is exactly the
    * one an Agent working on that checkout should be running.
+   *
+   * OPTIONAL for the same reason: absent — a runtime older than this field — reads as null,
+   * no CLI to offer and no shim written.
    */
-  cliEntry: string | null;
+  cliEntry?: string | null;
+  /**
+   * How the shim runs cliEntry and where it came from: the interpreter options before it (the
+   * TypeScript loader for a source run), the checkout this server runs from, the origin, and —
+   * when cliEntry is null on a checkout — why its CLI cannot run, which the shim and the
+   * terminals then say instead of falling through to another installation's `penguin`.
+   *
+   * OPTIONAL like cliEntry, and for the same reason: a runtime older than this field publishes
+   * none, which reads as a plain entry from an installation — no options, no checkout, nothing
+   * to report.
+   */
+  cliLaunch?: Omit<CliLaunch, "entry">;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -118,13 +168,19 @@ function defaultWebDist(): string {
 }
 
 /**
- * The CLI entry of the checkout this server module lives in, resolved from the module's
- * own location (`packages/server/src/…` under tsx, `packages/server/dist/…` when built,
- * the desktop shell's bundle in a source desktop run — all reached by the same walk to the
- * workspace root). Null outside a checkout, and null when its CLI has not been built.
+ * The CLI this server offers (services/cli-shim.ts offeredCli), looked up from this
+ * module's own location: `packages/server/src/…` under tsx — TypeScript source, so the
+ * checkout's CLI source is offered — `packages/server/dist/…` when built, the desktop shell's
+ * bundle in a source desktop run, all reached by the same walk to the workspace root.
  */
-function defaultCliEntry(): string | null {
-  return checkoutCliEntry(path.dirname(fileURLToPath(import.meta.url)));
+function cliLaunchFor(env: NodeJS.ProcessEnv): CliLaunch {
+  const here = fileURLToPath(import.meta.url);
+  return offeredCli({
+    explicitEntry: env.PENGUIN_CLI_ENTRY,
+    moduleDir: path.dirname(here),
+    runsFromSource: /\.[cm]?tsx?$/.test(here),
+    electron: process.versions.electron !== undefined,
+  });
 }
 
 /**
@@ -146,7 +202,21 @@ function normalizePreviewOrigin(raw: string | undefined): string | null {
   return url.origin;
 }
 
-/** Parses server config from environment variables (PORT / HOST / PENGUIN_HOME / PENGUIN_WEB_DIST / PENGUIN_WEB_DB / PENGUIN_PREVIEW_ORIGIN / PENGUIN_SEED_ADMIN_PASSWORD / PENGUIN_DESKTOP_TOKEN / PENGUIN_PORT_FILE / PENGUIN_TRUST_PROXY / PENGUIN_CLI_ENTRY). */
+/**
+ * PENGUIN_GO_ORIGIN and MODELSCOPE_BRIDGE_URL validators — the flow origins' vocabulary moved
+ * to the model domain package (services+http+cli restack S1); re-exported here for the server's
+ * own import paths (the routes read the default off them too).
+ */
+export {
+  normalizePenguinGoOrigin,
+  normalizeModelScopeBridgeUrl,
+} from "@prismshadow/penguin-library-model/origins";
+import {
+  normalizeModelScopeBridgeUrl,
+  normalizePenguinGoOrigin,
+} from "@prismshadow/penguin-library-model/origins";
+
+/** Parses server config from environment variables (PORT / PENGUIN_DEV_APP_PORT / HOST / PENGUIN_HOME / PENGUIN_WEB_DIST / PENGUIN_WEB_DB / PENGUIN_PREVIEW_ORIGIN / PENGUIN_GO_ORIGIN / MODELSCOPE_BRIDGE_URL / PENGUIN_SEED_ADMIN_PASSWORD / PENGUIN_DESKTOP_TOKEN / PENGUIN_PORT_FILE / PENGUIN_TRUST_PROXY / PENGUIN_CLI_ENTRY). */
 export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const root = env.PENGUIN_HOME ?? resolveRoot();
   // An empty PORT string is treated as unset (the common `.env` case of an empty
@@ -156,19 +226,31 @@ export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): Serve
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid port configuration PORT=${env.PORT}`);
   }
+  // Same reading as PORT, except that 0 means nothing here: a link needs a real port.
+  const devAppPort = env.PENGUIN_DEV_APP_PORT ? Number(env.PENGUIN_DEV_APP_PORT) : undefined;
+  if (
+    devAppPort !== undefined &&
+    (!Number.isInteger(devAppPort) || devAppPort < 1 || devAppPort > 65535)
+  ) {
+    throw new Error(`Invalid port configuration PENGUIN_DEV_APP_PORT=${env.PENGUIN_DEV_APP_PORT}`);
+  }
   const host = env.HOST ?? "127.0.0.1";
   const desktopToken = env.PENGUIN_DESKTOP_TOKEN?.trim() || null;
   // Desktop mode redeems its token through a URL: never allow it off loopback.
   if (desktopToken !== null && host !== "127.0.0.1" && host !== "localhost") {
     throw new Error(`Desktop mode requires a loopback HOST (got HOST=${host})`);
   }
+  const cli = cliLaunchFor(env);
   return {
     root,
     host,
     port,
+    ...(devAppPort !== undefined ? { devAppPort } : {}),
     dbPath: env.PENGUIN_WEB_DB ?? path.join(root, "web.db"),
     webDist: env.PENGUIN_WEB_DIST ?? defaultWebDist(),
     previewOrigin: normalizePreviewOrigin(env.PENGUIN_PREVIEW_ORIGIN),
+    penguinGoOrigin: normalizePenguinGoOrigin(env.PENGUIN_GO_ORIGIN),
+    modelscopeBridgeUrl: normalizeModelScopeBridgeUrl(env.MODELSCOPE_BRIDGE_URL),
     // An empty/whitespace value is treated as unset, which leaves the seed to generate one.
     seedAdminPassword: env.PENGUIN_SEED_ADMIN_PASSWORD?.trim() || null,
     authSessionTtlMs: 30 * DAY_MS,
@@ -176,7 +258,13 @@ export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): Serve
     desktopToken,
     portFile: env.PENGUIN_PORT_FILE?.trim() || null,
     trustProxy: env.PENGUIN_TRUST_PROXY === "1",
-    supervised: env.PENGUIN_SUPERVISED === "1",
-    cliEntry: env.PENGUIN_CLI_ENTRY?.trim() || defaultCliEntry(),
+    pluginMarketUrl: resolvePluginMarketUrl(env.PENGUIN_PLUGIN_MARKET),
+    cliEntry: cli.entry,
+    cliLaunch: {
+      execArgs: cli.execArgs,
+      checkout: cli.checkout,
+      origin: cli.origin,
+      unavailable: cli.unavailable,
+    },
   };
 }

@@ -2,6 +2,10 @@
  * Server-client plumbing: connection resolution order (--server > PENGUIN_API_URL >
  * live server.lock > auto-start), the remote-token gate, the SSE parser, and session
  * reference resolution (full id / unique fragment / ambiguity).
+ *
+ * - Given a plugin command the server refuses for the token outside a Session (403
+ *   `session_required`), the client never sends the person's stored sign-in instead: an Agent can
+ *   unset PENGUIN_SESSION_ID, so the refusal stands everywhere.
  */
 import fs from "node:fs";
 import net from "node:net";
@@ -10,6 +14,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   autoStartEntry,
+  connectionLabel,
   normalizeServerUrl,
   parseSseBody,
   resolveAgentId,
@@ -18,8 +23,10 @@ import {
   resolveSessionRef,
   ServerClient,
   shortSessionId,
-} from "../src/client.js";
-import { getMessages } from "../src/i18n.js";
+  getMessages,
+  writeSession,
+} from "@prismshadow/penguin-server/cli";
+
 import { FakeServer } from "./fake-server.js";
 
 const t = getMessages("en");
@@ -30,6 +37,7 @@ const ENV_KEYS = [
   "PENGUIN_HOME",
   "PENGUIN_PROJECT_ID",
   "PENGUIN_AGENT_ID",
+  "PENGUIN_SESSION_ID",
 ];
 const saved = new Map<string, string | undefined>();
 
@@ -53,6 +61,8 @@ describe("connection resolution", () => {
     expect(conn.baseUrl).toBe("http://localhost:7002");
     expect(conn.loopback).toBe(true);
     expect(conn.autoStarted).toBe(false);
+    // A named server is labelled by its URL alone: no data root stands behind the choice.
+    expect(connectionLabel(conn)).toBe("http://localhost:7002");
   });
 
   it("PENGUIN_API_URL is used when --server is absent", async () => {
@@ -91,6 +101,9 @@ describe("connection resolution", () => {
       const conn = await resolveConnection({}, t);
       expect(conn.baseUrl).toBe(`http://localhost:${port}`);
       expect(conn.autoStarted).toBe(false);
+      // Found through the root, so the banner names the root: that tells two local
+      // instances apart where the port alone would not.
+      expect(connectionLabel(conn)).toBe(`http://localhost:${port} (${root})`);
     } finally {
       listener.close();
       fs.rmSync(root, { recursive: true, force: true });
@@ -201,5 +214,52 @@ describe("option defaults", () => {
     expect(resolveAgentId(undefined)).toBe("env-agent");
     expect(resolveProjectId("flag-project")).toBe("flag-project");
     expect(resolveAgentId("flag-agent")).toBe("flag-agent");
+  });
+});
+
+describe("a plugin command that runs for a Session's driver, called outside a Session", () => {
+  const realFetch = globalThis.fetch;
+  let root: string;
+  let sent: Array<Record<string, string>>;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "penguin-client-"));
+    process.env.PENGUIN_API_TOKEN = "boot-token";
+    writeSession(root, { server: "http://localhost:7399", userId: "mia", token: "login-mia" });
+    sent = [];
+    // The server: the token is refused; a person's sign-in would run the command.
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      sent.push(headers);
+      return headers.authorization !== undefined
+        ? new Response(JSON.stringify({ error: { code: "session_required", message: "x" } }), {
+            status: 403,
+          })
+        : new Response(JSON.stringify({ exitCode: 0, stdout: "ran\n", stderr: "" }), {
+            status: 200,
+          });
+    }) as typeof fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("never sends the stored sign-in in the token's place: the refusal stands", async () => {
+    const client = new ServerClient(
+      {
+        baseUrl: "http://localhost:7399",
+        root,
+        autoStarted: false,
+        loopback: true,
+        fromRoot: true,
+      },
+      t,
+    );
+    await expect(client.request("POST", "/api/cli/commands/run", {})).rejects.toMatchObject({
+      status: 403,
+      code: "session_required",
+    });
+    expect(sent.map((h) => h.authorization ?? h.cookie)).toEqual(["Bearer boot-token"]);
   });
 });

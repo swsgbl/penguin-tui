@@ -1,13 +1,33 @@
 /**
- * Files panel logic (lib/workspace-tree.ts): the tree's rows from lazily loaded listings,
- * the search box's filter over them, the keyboard step over those rows, where a drop lands,
- * the narrow-layout decision and the tree pane's width bounds, how much of a path the
- * toolbar can show, which files count as text (by name, or by their bytes when the name says
- * nothing), the preferences' tolerant parses, and when leaving the editor has to ask.
+ * The Files panel's logic (lib/workspace-tree.ts).
+ *
+ * - A path names its parent and the directories above it; expanding to a file opens the way
+ *   down without treating the file as a directory, and collapsing closes only that directory.
+ * - Listings sort directories before files by name; an entry upserts into sorted position,
+ *   replacing a same-named one, starting a listing where there was none, never mutating.
+ * - The tree's rows walk open directories depth first, number each row within its directory,
+ *   and mark an open directory still loading or empty; a whole-Workspace search draws a flat
+ *   list of hits named by their whole path, carrying size and time.
+ * - A drop lands on a folder row, in a file row's directory, or in the current directory.
+ * - Below the width threshold the panel is one column (two panes while unmeasured); an
+ *   undragged tree takes about a third within readable bounds, and a dragged width is clamped.
+ * - A file's kind comes from its name, or from its bytes when the name says nothing (UTF-8 text
+ *   cut mid-character is still text; NUL, control-heavy or non-UTF-8 bytes are not); the
+ *   read-only browser reads HTML as source and an unknown name as unsupported; only whole
+ *   text-like previews offer the editor, and leaving typed changes asks first.
+ * - The tree width, soft wrap and tree visibility preferences parse tolerantly, keep a stored
+ *   explicit answer over a new default, round-trip, and fall back when storage throws.
+ * - A line range is written as an editor writes it; a directory reference carries a trailing
+ *   slash.
+ * - "Add to conversation" hands the composer a reference (the text it will send and its file),
+ *   still fenced as a quotation, never text for the draft.
  */
 import { describe, expect, it } from "vitest";
-import type { WorkspaceFileEntry } from "@prismshadow/penguin-server/api";
+import type { WorkspaceFileEntry, WorkspaceSearchHit } from "@prismshadow/penguin-server/api";
+import { blockedStorage, memoryStorage } from "./helpers/storage";
 import {
+  type ComposerReference,
+  type Listings,
   PREVIEW_MIN_WIDTH,
   TREE_LAYOUT_MIN_WIDTH,
   TREE_MIN_WIDTH,
@@ -17,7 +37,7 @@ import {
   defaultTreeWidth,
   dropTargetDir,
   expandTo,
-  filterTreeRows,
+  searchRows,
   flattenTree,
   isDirty,
   isNarrowLayout,
@@ -25,25 +45,25 @@ import {
   maxTreeWidth,
   needsDiscardConfirm,
   parentDir,
-  parseEditorWrap,
+  parseWrapLines,
   parseTreeVisible,
   parseTreeWidth,
+  pathReference,
   previewKindFor,
-  readEditorWrap,
+  previewKindOf,
+  readWrapLines,
   readTreeVisible,
   readTreeWidth,
+  selectionBlock,
+  lineSuffix,
   sortEntries,
-  subtreeEnd,
-  treeKeyStep,
   upsertEntry,
   utf8Complete,
-  visibleCrumbSegments,
   withExpanded,
-  writeEditorWrap,
+  writeWrapLines,
   writeTreeVisible,
   writeTreeWidth,
 } from "../src/lib/workspace-tree";
-import type { Listings } from "../src/lib/workspace-tree";
 
 const MTIME = "2026-09-02T00:00:00.000Z";
 const dir = (name: string): WorkspaceFileEntry => ({
@@ -143,54 +163,6 @@ describe("flattenTree", () => {
   });
 });
 
-describe("subtreeEnd", () => {
-  it("ends a row's subtree at the next row no deeper than it", () => {
-    // root: a/ (b/ empty, y.md), x.txt — "a" owns rows 1..2, the nested "a/b" owns nothing,
-    // and "x.txt" after them is where both stop.
-    const rows = flattenTree(LISTINGS, new Set(["a", "a/b"]));
-    expect(rows.map((r) => r.path)).toEqual(["a", "a/b", "a/y.md", "x.txt"]);
-    expect(subtreeEnd(rows, 0)).toBe(3);
-    expect(subtreeEnd(rows, 1)).toBe(2);
-    expect(subtreeEnd(rows, 3)).toBe(4);
-  });
-});
-
-describe("treeKeyStep", () => {
-  const rows = flattenTree(LISTINGS, new Set(["a", "a/b"]));
-
-  it("moves down and up within the rows on screen, clamped at the ends", () => {
-    expect(treeKeyStep(rows, null, "ArrowDown")).toEqual({ focus: "a" });
-    expect(treeKeyStep(rows, "a", "ArrowDown")).toEqual({ focus: "a/b" });
-    expect(treeKeyStep(rows, "x.txt", "ArrowDown")).toEqual({ focus: "x.txt" });
-    expect(treeKeyStep(rows, "a/b", "ArrowUp")).toEqual({ focus: "a" });
-    expect(treeKeyStep(rows, "a", "ArrowUp")).toEqual({ focus: "a" });
-    expect(treeKeyStep(rows, "a/b", "Home")).toEqual({ focus: "a" });
-    expect(treeKeyStep(rows, "a", "End")).toEqual({ focus: "x.txt" });
-  });
-
-  it("ArrowRight opens a closed directory, steps into an open one, and does nothing on a file or an empty directory", () => {
-    const closed = flattenTree(LISTINGS, new Set());
-    expect(treeKeyStep(closed, "a", "ArrowRight")).toEqual({ expand: "a" });
-    expect(treeKeyStep(rows, "a", "ArrowRight")).toEqual({ focus: "a/b" });
-    expect(treeKeyStep(rows, "a/b", "ArrowRight")).toBeNull();
-    expect(treeKeyStep(rows, "a/y.md", "ArrowRight")).toBeNull();
-    expect(treeKeyStep(rows, null, "ArrowRight")).toEqual({ focus: "a" });
-  });
-
-  it("ArrowLeft closes an open directory, otherwise steps out to the parent row", () => {
-    expect(treeKeyStep(rows, "a/b", "ArrowLeft")).toEqual({ collapse: "a/b" });
-    expect(treeKeyStep(rows, "a/y.md", "ArrowLeft")).toEqual({ focus: "a" });
-    // A root-level file has no parent row to step out to.
-    expect(treeKeyStep(rows, "x.txt", "ArrowLeft")).toBeNull();
-    expect(treeKeyStep(rows, null, "ArrowLeft")).toBeNull();
-  });
-
-  it("ignores keys that are not tree keys, and does nothing with no rows", () => {
-    expect(treeKeyStep(rows, "a", "Enter")).toBeNull();
-    expect(treeKeyStep([], null, "ArrowDown")).toBeNull();
-  });
-});
-
 describe("dropTargetDir", () => {
   it("lands on a folder row, in a file row's directory, or in the current directory", () => {
     expect(dropTargetDir({ kind: "dir", path: "docs/api" }, "src")).toBe("docs/api");
@@ -226,57 +198,34 @@ describe("layout", () => {
   });
 });
 
-describe("filterTreeRows", () => {
-  /** Every listed directory walked open, which is what the panel filters over. */
-  const all = flattenTree(LISTINGS, new Set(LISTINGS.keys()));
+describe("searchRows", () => {
+  const hits: WorkspaceSearchHit[] = [
+    { path: "notes.md", kind: "file", sizeBytes: 12, mtime: "2026-09-11T00:00:00.000Z" },
+    { path: "a/deep", kind: "dir", sizeBytes: 0, mtime: "2026-09-11T00:00:01.000Z" },
+    { path: "a/deep/notes.md", kind: "file", sizeBytes: 34, mtime: "2026-09-11T00:00:02.000Z" },
+  ];
 
-  it("keeps a match with the ancestors it hangs under, and nothing else", () => {
-    expect(filterTreeRows(all, "y").map((r) => r.path)).toEqual(["a", "a/y.md"]);
+  it("names each hit by its whole path, because where it is is the part the query did not say", () => {
+    // The base name is what the reader just typed; two hits called notes.md are told apart
+    // only by the directory in front of them.
+    expect(searchRows(hits).map((r) => r.name)).toEqual(["notes.md", "a/deep", "a/deep/notes.md"]);
+    expect(searchRows(hits).map((r) => r.path)).toEqual(["notes.md", "a/deep", "a/deep/notes.md"]);
   });
 
-  it("shows a matching directory with its loaded children", () => {
-    expect(filterTreeRows(all, "a").map((r) => r.path)).toEqual(["a", "a/b", "a/y.md"]);
+  it("draws a flat list, not a tree: every row is depth 0 and closed", () => {
+    // A hit can live in a directory the lazy tree never listed, so there is nothing to nest it
+    // under; an open directory row here would promise children the panel cannot draw.
+    const rows = searchRows(hits);
+    expect(rows.every((r) => r.depth === 0)).toBe(true);
+    expect(rows.every((r) => !r.expanded)).toBe(true);
+    expect(rows.map((r) => r.posInSet)).toEqual([1, 2, 3]);
+    expect(rows.every((r) => r.setSize === 3)).toBe(true);
   });
 
-  it("matches the name case-insensitively, keeps everything for an empty query, and drops everything for a miss", () => {
-    expect(filterTreeRows(all, "X.TXT").map((r) => r.path)).toEqual(["x.txt"]);
-    expect(filterTreeRows(all, "  ").map((r) => r.path)).toEqual(all.map((r) => r.path));
-    expect(filterTreeRows(all, "nothing-like-this")).toEqual([]);
-  });
-});
-
-describe("visibleCrumbSegments", () => {
-  /** A fixed advance per character, so the fit is arithmetic rather than a font. */
-  const measure = (text: string): number => text.length * 10;
-
-  it("shows the whole path when it fits", () => {
-    expect(visibleCrumbSegments(["root", "aa", "bb"], 1000, measure)).toEqual({
-      visible: ["root", "aa", "bb"],
-      collapsed: false,
-    });
-    expect(visibleCrumbSegments([], 1000, measure)).toEqual({ visible: [], collapsed: false });
-  });
-
-  it("drops leading segments until the rest fit, pricing in the ellipsis they become", () => {
-    // "cc" 20 + "bb" 20 + the ellipsis still ahead of them 10 = 50, within 60; "aa" would
-    // make it 70.
-    expect(visibleCrumbSegments(["root", "aa", "bb", "cc"], 60, measure)).toEqual({
-      visible: ["bb", "cc"],
-      collapsed: true,
-    });
-    // At 100 the first segment fits too, and with nothing left ahead of it there is no
-    // ellipsis to pay for.
-    expect(visibleCrumbSegments(["root", "aa", "bb", "cc"], 100, measure)).toEqual({
-      visible: ["root", "aa", "bb", "cc"],
-      collapsed: false,
-    });
-  });
-
-  it("always keeps the current directory, however little room there is", () => {
-    expect(visibleCrumbSegments(["root", "aa", "bb"], 0, measure)).toEqual({
-      visible: ["bb"],
-      collapsed: true,
-    });
+  it("carries the size and time the row renderer shows, so a hit reads like a tree entry", () => {
+    expect(searchRows(hits).map((r) => r.sizeBytes)).toEqual([12, 0, 34]);
+    expect(searchRows(hits)[2]?.mtime).toBe("2026-09-11T00:00:02.000Z");
+    expect(searchRows([])).toEqual([]);
   });
 });
 
@@ -289,6 +238,12 @@ describe("file kinds", () => {
     expect(previewKindFor("paper.pdf")).toBe("pdf");
     expect(previewKindFor("Makefile")).toBe("unknown");
     expect(previewKindFor("archive.tar.gz")).toBe("unknown");
+  });
+
+  it("reads HTML as source and an unknown name as unsupported in the read-only browser", () => {
+    expect(previewKindOf("index.html")).toBe("text");
+    expect(previewKindOf("Makefile")).toBe("unsupported");
+    expect(previewKindOf("README.md")).toBe("md");
   });
 
   it("takes UTF-8 text for text, including a chunk cut inside a multi-byte character", () => {
@@ -337,27 +292,6 @@ describe("editing", () => {
   });
 });
 
-/** In-memory stand-in for localStorage, and one that throws the way blocked site data does. */
-function memPreferences(): {
-  getItem: (k: string) => string | null;
-  setItem: (k: string, v: string) => void;
-} {
-  const store = new Map<string, string>();
-  return {
-    getItem: (key: string) => store.get(key) ?? null,
-    setItem: (key: string, value: string) => void store.set(key, value),
-  };
-}
-
-const brokenPreferences = {
-  getItem: (): string | null => {
-    throw new Error("blocked");
-  },
-  setItem: (): void => {
-    throw new Error("blocked");
-  },
-};
-
 describe("tree width preference", () => {
   it("takes a positive integer and treats everything else as unset", () => {
     expect(parseTreeWidth(null)).toBeNull();
@@ -369,33 +303,33 @@ describe("tree width preference", () => {
   });
 
   it("round-trips through storage and reads as unset when storage throws", () => {
-    const storage = memPreferences();
+    const storage = memoryStorage();
     expect(readTreeWidth(storage)).toBeNull();
     writeTreeWidth(233.4, storage);
     expect(readTreeWidth(storage)).toBe(233);
-    expect(readTreeWidth(brokenPreferences)).toBeNull();
-    expect(() => writeTreeWidth(200, brokenPreferences)).not.toThrow();
+    expect(readTreeWidth(blockedStorage())).toBeNull();
+    expect(() => writeTreeWidth(200, blockedStorage())).not.toThrow();
   });
 });
 
-describe("editor wrap preference", () => {
-  it("wraps only on an explicit on value", () => {
-    expect(parseEditorWrap(null)).toBe(false);
-    expect(parseEditorWrap("0")).toBe(false);
-    expect(parseEditorWrap("garbage")).toBe(false);
-    expect(parseEditorWrap("1")).toBe(true);
-    expect(parseEditorWrap(" TRUE ")).toBe(true);
+describe("soft wrap preference", () => {
+  it("wraps unless an explicit off value is stored, so a stored answer survives the new default", () => {
+    expect(parseWrapLines(null)).toBe(true);
+    expect(parseWrapLines("garbage")).toBe(true);
+    expect(parseWrapLines("1")).toBe(true);
+    expect(parseWrapLines("0")).toBe(false);
+    expect(parseWrapLines(" FALSE ")).toBe(false);
   });
 
-  it("round-trips through storage and reads as off when storage throws", () => {
-    const storage = memPreferences();
-    expect(readEditorWrap(storage)).toBe(false);
-    writeEditorWrap(true, storage);
-    expect(readEditorWrap(storage)).toBe(true);
-    writeEditorWrap(false, storage);
-    expect(readEditorWrap(storage)).toBe(false);
-    expect(readEditorWrap(brokenPreferences)).toBe(false);
-    expect(() => writeEditorWrap(true, brokenPreferences)).not.toThrow();
+  it("round-trips through storage and reads as on when storage throws", () => {
+    const storage = memoryStorage();
+    expect(readWrapLines(storage)).toBe(true);
+    writeWrapLines(false, storage);
+    expect(readWrapLines(storage)).toBe(false);
+    writeWrapLines(true, storage);
+    expect(readWrapLines(storage)).toBe(true);
+    expect(readWrapLines(blockedStorage())).toBe(true);
+    expect(() => writeWrapLines(false, blockedStorage())).not.toThrow();
   });
 });
 
@@ -409,13 +343,80 @@ describe("tree visibility preference", () => {
   });
 
   it("round-trips through storage and defaults to shown when storage throws", () => {
-    const storage = memPreferences();
+    const storage = memoryStorage();
     expect(readTreeVisible(storage)).toBe(true);
     writeTreeVisible(false, storage);
     expect(readTreeVisible(storage)).toBe(false);
     writeTreeVisible(true, storage);
     expect(readTreeVisible(storage)).toBe(true);
-    expect(readTreeVisible(brokenPreferences)).toBe(true);
-    expect(() => writeTreeVisible(false, brokenPreferences)).not.toThrow();
+    expect(readTreeVisible(blockedStorage())).toBe(true);
+    expect(() => writeTreeVisible(false, blockedStorage())).not.toThrow();
+  });
+});
+
+describe("lineSuffix", () => {
+  it("writes a range the way an editor and a stack trace do", () => {
+    expect(lineSuffix(12, 18)).toBe(":12-18");
+    expect(lineSuffix(7, 7)).toBe(":7");
+  });
+});
+
+describe("composer references", () => {
+  it("marks a directory with a trailing slash and leaves a file bare", () => {
+    expect(pathReference("src/lib/tree.ts", "file")).toBe("@src/lib/tree.ts");
+    expect(pathReference("src/lib", "dir")).toBe("@src/lib/");
+  });
+});
+
+describe("what the panel hands the composer is a reference, not text for the draft", () => {
+  const block = selectionBlock({
+    path: "src/app.ts",
+    language: "ts",
+    selection: "const x = 1;",
+    fromLine: 3,
+    toLine: 3,
+  });
+
+  it("carries the text it will send and the file it came from", () => {
+    // The chip shows the path; the block is what the message carries. Keeping the two on one
+    // object is what lets the composer show one and send the other.
+    const reference: ComposerReference = {
+      kind: "quote",
+      path: "src/app.ts",
+      text: block,
+      fromLine: 3,
+      toLine: 3,
+    };
+    expect(reference.text).toContain("@src/app.ts:3");
+    expect(reference.text).toContain("const x = 1;");
+    expect(reference.path).toBe("src/app.ts");
+  });
+
+  it("still fences the quotation, so the composer could not have shown it as a line of the draft", () => {
+    // The reason this is a chip at all: what it carries is a multi-line block, and splicing a
+    // block into a half-typed sentence buries the sentence.
+    expect(block.split("\n").length).toBeGreaterThan(2);
+    expect(block).toMatch(/```/);
+  });
+
+  it("carries a file and a directory the same way, each naming its own kind", () => {
+    // All three kinds go through one channel, so the composer has one chip to draw and the
+    // panel has no second path that could put text in the draft again.
+    const file: ComposerReference = {
+      kind: "file",
+      path: "src/app.ts",
+      text: pathReference("src/app.ts", "file"),
+    };
+    const dir: ComposerReference = {
+      kind: "dir",
+      path: "src/lib",
+      text: pathReference("src/lib", "dir"),
+    };
+    expect(file.text).toBe("@src/app.ts");
+    expect(dir.text).toBe("@src/lib/");
+    expect([file.kind, dir.kind]).toEqual(["file", "dir"]);
+    // Neither carries a line range: a whole entry has no lines to name.
+    expect(file.fromLine).toBeUndefined();
+    expect(dir.fromLine).toBeUndefined();
   });
 });

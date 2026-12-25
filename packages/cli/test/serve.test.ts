@@ -1,29 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import { Command } from "commander";
-import { DEFAULT_SERVER_PORT } from "@prismshadow/penguin-core";
 import {
   DEFAULT_HOST,
   DEFAULT_PORT,
   browserCommand,
+  appPagePath,
   browserUrl,
   cliEntryFor,
   describeReadinessFailure,
-  registerServeCommands,
+  registerServerCommand,
+  registerWebCommand,
   resolvePort,
   supervisorDecision,
   waitForReady,
 } from "../src/commands/serve.js";
-import { getMessages } from "../src/i18n.js";
+import { getMessages } from "@prismshadow/penguin-server/cli";
 
-describe("resolvePort (option > env var > default 7364)", () => {
-  it("derives DEFAULT_PORT from core's DEFAULT_SERVER_PORT", () => {
-    expect(DEFAULT_PORT).toBe(DEFAULT_SERVER_PORT);
-  });
-  it("uses the default 7364 when neither is given", () => {
-    expect(DEFAULT_PORT).toBe(7364);
-    expect(resolvePort(undefined, undefined)).toBe(7364);
-    expect(resolvePort(undefined, "")).toBe(7364); // an empty string counts as unset
+describe("resolvePort (option > env var > default)", () => {
+  it("uses the default port when neither is given", () => {
+    expect(resolvePort(undefined, undefined)).toBe(DEFAULT_PORT);
+    expect(resolvePort(undefined, "")).toBe(DEFAULT_PORT); // an empty string counts as unset
   });
   it("takes the env var when only the env var is set", () => {
     expect(resolvePort(undefined, "8080")).toBe(8080);
@@ -68,14 +65,16 @@ describe("browserUrl (wildcard listen addresses map to 127.0.0.1)", () => {
   });
 });
 
-describe("registerServeCommands (command registration)", () => {
-  it("registers the server and web top-level commands; web defaults to open=true (--no-open turns it off)", () => {
+describe("registerServerCommand / registerWebCommand (command registration)", () => {
+  it("fills in the server and web nodes; web defaults to open=true (--no-open turns it off)", () => {
     const program = new Command();
-    registerServeCommands(program, getMessages("en"));
-    const names = program.commands.map((c) => c.name());
-    expect(names).toContain("server");
-    expect(names).toContain("web");
-    const web = program.commands.find((c) => c.name() === "web")!;
+    const t = getMessages("en");
+    const server = program.command("server");
+    registerServerCommand(server, t);
+    const web = program.command("web");
+    registerWebCommand(web, t);
+    expect(server.options.map((o) => o.long)).toEqual(["--port", "--host"]);
+    expect(web.options.map((o) => o.long)).toContain("--no-open");
     expect(web.opts().open).toBe(true);
   });
 });
@@ -219,6 +218,22 @@ describe("readiness probe diagnostics", () => {
       expect(timeout, lang).not.toBe(
         getMessages(lang).webProbeFailed(url, detail, "refused", 7364),
       );
+    }
+  });
+});
+
+describe("appPagePath (--app <project>/<agent>/<workflow>[/<tab>])", () => {
+  it("maps the spec to the Web App's full-page route, segments encoded", () => {
+    expect(appPagePath("default_project/default_agent/todo")).toBe(
+      "app/default_project/default_agent/todo",
+    );
+    expect(appPagePath("p 1/a/w")).toBe("app/p%201/a/w");
+    // A workflow contributes its tabs; a fourth segment names one by its key.
+    expect(appPagePath("p/a/todo/stats")).toBe("app/p/a/todo/stats");
+  });
+  it("refuses anything but three or four non-empty segments", () => {
+    for (const bad of ["todo", "p/a", "p/a/w/x/y", "p//w", "/a/w", "p/a/w/"]) {
+      expect(() => appPagePath(bad)).toThrow(/Invalid --app/);
     }
   });
 });

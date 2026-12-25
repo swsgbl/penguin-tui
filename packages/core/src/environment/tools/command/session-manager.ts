@@ -13,14 +13,14 @@ import { statSync } from "node:fs";
 import { ManagedSession } from "./session.js";
 import { prependPathEnv } from "./path-prepend.js";
 import { BackgroundRegistry } from "../background/index.js";
-import type { ProxyEnvPolicy } from "../../../interfaces/index.js";
+import type { ProxyEnvPolicy, SpawnConfiner } from "../../../interfaces/index.js";
 
 /** Concurrent managed-session cap: evicts once exceeded (exited sessions first, otherwise LRU — killing a background process has bounded cost). */
 const MAX_SESSIONS = 64;
 
 /**
  * Hardening overrides applied to the child process environment: suppresses editor/credential
- * prompts/pagers/color etc. that could interact, avoiding a command hanging while waiting for
+ * prompts and pagers that could interact, avoiding a command hanging while waiting for
  * input. `GIT_EDITOR=true` prevents `git commit`/`rebase -i` from popping an editor;
  * `GIT_TERMINAL_PROMPT=0` prevents git from interactively asking for credentials; in pipe mode,
  * git and similar tools already auto-disable the pager, so the `PAGER` entries are just an extra
@@ -30,7 +30,6 @@ const HARDENED_ENV: NodeJS.ProcessEnv = {
   GIT_EDITOR: "true",
   GIT_TERMINAL_PROMPT: "0",
   TERM: "dumb",
-  NO_COLOR: "1",
   PAGER: "cat",
   GIT_PAGER: "cat",
 };
@@ -59,9 +58,8 @@ const HARDENED_ENV: NodeJS.ProcessEnv = {
  * PenguinHarness server would otherwise serve the deployment's assets instead of the ones it just
  * built in the workspace, silently and with no error to read.
  *
- * `FORCE_COLOR` / `CLICOLOR_FORCE` are color-forcing overrides that Node (and the chalk-family
- * libraries) deliberately let defeat `NO_COLOR`, so an inherited value would cancel the
- * `NO_COLOR=1` + `TERM=dumb` hardening above and leak ANSI escapes into tool output (#102).
+ * `FORCE_COLOR` / `CLICOLOR_FORCE` can force ANSI escapes into piped command output (#102).
+ * Children inherit a user-supplied `NO_COLOR` like any ordinary environment preference.
  * Removal, not blanking, matters here too: Node reads an *empty* `FORCE_COLOR` as "force 16
  * colors on". The vault still wins, so a user who genuinely wants forced color in commands can
  * set it there.
@@ -221,17 +219,40 @@ export class CommandSessionManager {
   private readonly pathPrepend: (() => string[]) | undefined;
   /** Single change listener (see onChange); null until the Environment subscribes. */
   private changeListener: (() => void) | null = null;
+  /**
+   * Sandbox-confinement seam (see {@link SpawnConfiner}): rewrites the exact argv of
+   * every spawn. A getter for the same reason as `proxyEnv`: the active confiner can
+   * change at runtime (the hosting server's platform layer is hot-swappable), and
+   * re-reading at every spawn makes the change reach Sessions that are already
+   * running. Absent, or returning null = commands spawn unconfined.
+   */
+  private readonly confineSpawn: (() => SpawnConfiner | null) | undefined;
+  /**
+   * The Session's Workspace root, bound into every confiner call as
+   * `opts.workspaceDir` (a workspace-scoped policy must key off the Workspace, not the
+   * per-command cwd). Optional for standalone embedders without a Workspace concept;
+   * those fall back to the spawn cwd.
+   */
+  private readonly workspaceDir: string | undefined;
+  /** The Session's scratchpad, bound into every confiner call as `opts.scratchpadDir`: writable beside the Workspace under a workspace-write policy. */
+  private readonly scratchpadDir: string | undefined;
 
   constructor(opts?: {
     vault?: Record<string, string>;
     proxyEnv?: () => ProxyEnvPolicy | null;
     controlEnv?: () => Record<string, string>;
     pathPrepend?: () => string[];
+    confineSpawn?: () => SpawnConfiner | null;
+    workspaceDir?: string;
+    scratchpadDir?: string;
   }) {
     this.vault = opts?.vault ?? {};
     this.proxyEnv = opts?.proxyEnv;
     this.controlEnv = opts?.controlEnv;
     this.pathPrepend = opts?.pathPrepend;
+    this.confineSpawn = opts?.confineSpawn;
+    this.workspaceDir = opts?.workspaceDir;
+    this.scratchpadDir = opts?.scratchpadDir;
     this.registry.onChange(() => this.changeListener?.());
   }
 
@@ -268,10 +289,21 @@ export class CommandSessionManager {
     // half that actually decides which `penguin` a command resolves (see ManagedSession).
     const prepend = this.pathPrepend?.() ?? [];
     const hostEnv = prependPathEnv(hostEnvForChild(this.proxyEnv?.() ?? null), prepend);
+    const confiner = this.confineSpawn?.() ?? null;
     return new ManagedSession({
       cmd: opts.cmd,
       cwd: opts.cwd,
       ...(prepend.length > 0 ? { pathPrepend: prepend } : {}),
+      ...(confiner !== null
+        ? {
+            confine: (argv: readonly string[], o: { cwd: string }) =>
+              confiner(argv, {
+                cwd: o.cwd,
+                workspaceDir: this.workspaceDir ?? o.cwd,
+                ...(this.scratchpadDir !== undefined ? { scratchpadDir: this.scratchpadDir } : {}),
+              }),
+          }
+        : {}),
       // Spread order is priority: vault overrides host variables of the same name; the
       // host's control variables (controlEnv) override the vault — they are the hosting
       // server's own wiring (API URL/token, Session coordinates) and a vault entry must

@@ -1,0 +1,31 @@
+{
+  "name": "@penguinharness/penguin-support",
+  "version": "0.2.19",
+  "description": "PenguinHarness product support with a question list, conversation dialogs and answers grounded in documentation and source code.",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Prism-Shadow",
+    "url": "https://github.com/Prism-Shadow"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Prism-Shadow/penguin-harness.git",
+    "directory": "plugins/penguin-support"
+  },
+  "files": [
+    "icon.svg",
+    "skills",
+    "workbenches",
+    "ifaces.json",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node ../../scripts/gen-ifaces.mjs --project tsconfig.json --out ifaces.json"
+  },
+  "devDependencies": {
+    "@prismshadow/penguin-core": "workspace:*"
+  }
+}

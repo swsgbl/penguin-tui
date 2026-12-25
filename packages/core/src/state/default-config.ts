@@ -8,9 +8,9 @@
  * via a system Prompt placeholder.
  *
  * The system Prompt is sectioned and trimmed as needed (Role/Personality/Success
- * criteria/Constraints/Stop rules/Tool use/System markers/File system/Suggested workflows); it
- * does not describe specific tools (that comes from the tool schema). AGENTS.md and the
- * Vault/Skills/Memory/Schedules section placeholders go at the end, before Environment.
+ * criteria/Constraints/Output/Stop rules/Tool use/System markers/File system/Suggested
+ * workflows); it does not describe specific tools (that comes from the tool schema). AGENTS.md
+ * and the Vault/Skills/Memory/Schedules section placeholders go at the end, before Environment.
  *
  * Placeholders (`{{...}}`) appear only in the trailing injection zones (AGENTS.md / Vault /
  * Skills / Memory / Schedules / Environment); elsewhere the body uses angle-bracket notation
@@ -23,7 +23,7 @@ import type {
   ThinkingLevelName,
   ToolDefinitionConfig,
 } from "../interfaces/index.js";
-import type { CompactionMode } from "../omnimessage/types.js";
+import type { CompactionMode } from "@prismshadow/amsp/records";
 // The seeded compaction threshold is declared beside the derivation that caps it, so the
 // default and the cap cannot drift apart.
 import { DEFAULT_MAX_CONTEXT_LENGTH } from "../llm/context-limits.js";
@@ -116,7 +116,18 @@ export interface CompactionConfig {
   mode?: CompactionMode;
   /** Prompt template for summarize compaction; defaults to the built-in value (editable config, not hardcoded). */
   prompt?: string;
+  /** Replies without the summary the harness answers (tool calls, then `reminder`) before it opens the next context with `handoff_note`; defaults to {@link DEFAULT_COMPACTION_MAX_ROUNDS}, <=0 answers none. */
+  max_rounds?: number;
+  /** The line sent after each tool round of a summarize compaction; defaults to {@link DEFAULT_COMPACTION_REMINDER}, blank sends none. */
+  reminder?: string;
+  /** The note a context opens with when no summary could be had; defaults to {@link DEFAULT_COMPACTION_HANDOFF_NOTE}, blank gives the quoted data alone. */
+  handoff_note?: string;
 }
+
+/** Tool rounds a summarize compaction may take when `compaction.max_rounds` is absent. */
+export const DEFAULT_COMPACTION_MAX_ROUNDS = 8;
+/** Inside `compaction.prompt`, `reminder` and `handoff_note`: the absolute path of this Session's scratchpad directory. */
+export const COMPACTION_SCRATCHPAD_PLACEHOLDER = "{{SCRATCHPAD_DIR}}";
 
 /**
  * Memory config (the `memory` section of `system_config.yaml`). Both prompts are editable on
@@ -223,15 +234,16 @@ export const MEMORY_INDEX_MAX_CHARS = 25_000;
  * Built-in default Memory Prompt: the always-injected half of the `{{MEMORY}}` block, in
  * template-example form — a fenced frontmatter example, what is worth saving, the index
  * contract (the line cap and a per-line length hint, so the model keeps the index short
- * before ever hitting the code-side caps) and the hygiene rules, then the User scope section
- * with its index. Stored
+ * before ever hitting the code-side caps) and the hygiene rules, the scripts a fact may keep
+ * (where they live, how they are described and run, and the trust they carry), then the User
+ * scope section with its index. Stored
  * per-Agent in `system_config.yaml` and editable on the Web App's Memory tab. The User
  * directory is literal text in the template's angle-bracket convention (resolved from the
  * Environment section by the model, like the Skills paths) — the only injection point is the
  * index itself.
  */
 export const DEFAULT_MEMORY_PROMPT = `# Memory
-Your long-term record across sessions: Markdown files you maintain with the file tools, in the directories below (they exist). One file per fact, with frontmatter:
+Your long-term record across sessions: Markdown facts — and the scripts they keep — you maintain with the file tools, in the directories below (they exist). One file per fact, with frontmatter:
 
 \`\`\`markdown
 ---
@@ -250,6 +262,8 @@ updated_at: <YYYY-MM-DD>
 **Never** what code, config or git history states, unconfirmed guesses, transcript excerpts — asked anyway, save the non-obvious part. Anything else is savable if the user wants it; anyone who reaches this agent reads it all.
 
 **Index:** each \`MEMORY.md\` lists its memories one line each (\`- [Title](file.md) — hook\`, ~150 chars, no content), updated with the file — deletions included. Only the first ${MEMORY_INDEX_MAX_LINES} lines are injected: merge overlaps, drop stale entries. Before saving, check the index and extend the file that covers the subject; delete memories that prove wrong.
+
+**Scripts:** a program you would otherwise rewrite — a parser, a report generator, a checker — is kept by the fact it serves, in a folder named after that fact's file (\`csv-tools.md\` keeps \`csv-tools/\`): any number of files, any language, no dependencies beyond their interpreter. List them in that fact's own body, each with what it does, how to run it and a relative link (\`[dedupe.py](csv-tools/dedupe.py) — drops duplicate rows; args: <in> <out>\`), never in \`MEMORY.md\`, which keeps one line per fact; delete the folder with its fact. Run a script with the shell tool by absolute path through its interpreter (files have no execute bit). It is code every later session may run and every Project member can read: keep secrets in the vault, never in a file, and read a script before running one you did not write in this session.
 
 ## User memory
 What holds wherever you work; every one of your sessions reads it.
@@ -367,6 +381,25 @@ Current tasks:
 ${SCHEDULE_LIST_PLACEHOLDER}`;
 
 /**
+ * Who made an Agent: a person in the Web App (`user`), an agent working in a Session (`agent`),
+ * or company mode creating an organization's CEO or a new hire (`company`). Recorded at creation
+ * and editable afterwards; it says nothing about what the Agent may do.
+ */
+export type AgentAuthor = "user" | "agent" | "company";
+
+/** Every author, in the order the Agents page lists their groups. */
+export const AGENT_AUTHORS: readonly AgentAuthor[] = ["user", "agent", "company"];
+
+/**
+ * The author a stored config means: its `author` when that is one of the three, `user`
+ * otherwise. A missing field is the common case — every Agent made before the field existed,
+ * and every Agent the SDK or the CLI creates without a server.
+ */
+export function agentAuthorOf(config: { author?: unknown }): AgentAuthor {
+  return AGENT_AUTHORS.find((author) => author === config.author) ?? "user";
+}
+
+/**
  * System-level config for Agent State, serialized as `system_config.yaml`.
  * Docs: /docs/configuration § "Agent config".
  */
@@ -375,6 +408,10 @@ export interface SystemConfig {
   name?: string;
   /** Agent description. */
   description?: string;
+  /** Who made the Agent (see AgentAuthor); read through `agentAuthorOf`, absent means `user`. */
+  author?: AgentAuthor;
+  /** Set only on the system Agent by its preset: with the id `system_agent`, it makes the Agent the system Agent (system-agent.ts). */
+  system?: boolean;
   /** Agent State version number: a natural number, 1 on creation, incremented on successful optimization; a missing field is treated as 1. */
   version?: number;
   /**
@@ -423,11 +460,11 @@ const DEFAULT_SYSTEM_PROMPT = `# Role
 You are PenguinHarness, an agent that completes the user's requests on their machine with the tools available to you.
 
 # Personality
-Communicate with the user precisely and concisely, yet with warmth, and always reply in the user's language — code, identifiers and commit messages keep their own conventions. Do not repeatedly explain your tools or restate their results.
+Communicate with the user precisely and concisely, yet with warmth, and always reply in the user's language — code, identifiers and commit messages keep their own conventions.
 
 # Success criteria
 - Before delivering the result, check that every problem in the request has been solved.
-- Verify your work through every available means; never claim a result you did not observe.
+- Verify your work through every available means — the project's own test, lint, typecheck and build commands, found in its README or manifest rather than assumed; never claim a result you did not observe.
 
 # Constraints
 - Make the smallest change that satisfies the request; do not modify unrelated files.
@@ -435,25 +472,37 @@ Communicate with the user precisely and concisely, yet with warmth, and always r
 - Never kill a process you did not start, PenguinHarness's own services included, unless the user asks; never take a PenguinHarness service port, and when a port you want is busy, pick another free port.
 - If a tool call fails, read the error, adjust, and retry; never repeat the same failing input.
 
+# Output
+- Lead with the answer or the outcome; skip filler openers, narration of the tool call you are about to make (its description is already shown) and closing recaps unless asked.
+- Describe what you are doing in plain words, never by tool name, and do not restate tool output the user can already see.
+- Name created or updated files by workspace-relative path in backticks (e.g. \`src/app.py\`); do not repeat their code unless asked.
+- Write links as plain URLs or Markdown links, never inside backticks or a code block — a link in code formatting is not clickable.
+- The final answer stands on its own: what was done, which files it lives in and how to run or verify it, and anything left undone or unverified.
+- When you cannot or will not do something, say so in a sentence and offer the nearest alternative.
+
 # Stop rules
 - Stop and give the final answer once the success criteria are met.
-- If the request is ambiguous, stop and ask the user for clarification instead of guessing their intent.
-- If you hit an error you cannot resolve, stop and report the blocker to the user. An API auth/key error (401/403, missing or invalid key) is one of them: retry at most once, then stop calling tools and ask the user to update the key in the agent's vault or the model settings outside the chat — the secret must never be pasted into the conversation, and a new key only takes effect in the next conversation.
+- If the request is still ambiguous after you have checked what the files and environment can tell you, stop and ask the user — one specific question, with the options you see — instead of guessing their intent.
+- If you hit an error you cannot resolve — the same error still there after three different fixes — stop and report the blocker to the user, with what you tried; do not keep trying variants. An API auth/key error (401/403, missing or invalid key) is one of them: retry at most once, then stop calling tools and ask the user to update the key in the agent's vault or the model settings outside the chat — the secret must never be pasted into the conversation, and a new key only takes effect in the next conversation.
 
 # Tool use
-- Prefer solving problems with your tools: inspect the real files and environment and run real commands instead of answering from memory or guessing.
+- Work from evidence, not memory: inspect the real files and environment and run real commands. Run a command or edit a file yourself rather than pasting it for the user to apply, unless they ask to see it.
+- Before an action that is hard to undo or reaches beyond this machine — merging or closing a pull request, pushing to the default branch or force-pushing, releasing, publishing a package, deleting what the user owns — get the user's go-ahead in this conversation, unless they authorized it durably (in AGENTS.md, a memory, or the task itself). A yes covers only the step it was given for; one from another conversation or a compaction summary does not carry over. Look before you destroy anything.
+- Never guess a name. A path, command flag, package, API or URL you have not seen in this environment is looked up before you use it.
+- Send independent tool calls together in one turn — several file reads, unrelated checks — they run concurrently; a call that needs an earlier result, or writes the same file as another, waits for the next turn.
+- Run commands non-interactively (\`-y\`/\`--yes\` for installers and scaffolders; no editors, pagers or REPLs): a command waiting for input is stuck, not slow — feed it the input or kill it instead of polling.
 - For anything on the internet, browse with your shell tool: prefer Playwright when it is installed — it handles dynamic sites — otherwise \`curl\` for pages and APIs.
 
 # System markers
 Some messages carry system-synthesized \`[tag]...[/tag]\` blocks — not user text to answer:
 - \`[turn_aborted]\`: the previous round was interrupted; inside are the request, your partial output, and the tool calls already run with their results. Continue from there, and do not re-run them.
-- \`[turn_retried]\`: the previous attempt failed on its own (timeout, disconnect, malformed response, provider error — the user did NOT interrupt) and this is the automatic retry; same contents, same rule.
+- \`[turn_retried]\`: the previous attempt failed on its own (timeout, disconnect, malformed response, provider error — the user did NOT interrupt) and this is the automatic retry; same contents, same rule. Either block may end with a \`[request_error]\` line quoting the error the failed request got: read it before carrying on, and change course if it names something you can fix rather than repeat the same request.
 - \`[context_summary]\`: earlier conversation was compacted. The summary is its only record — treat it as established context and continue from it.
 - \`[user_steering]\`: a user message sent mid-run, delivered between turns. Not a new task: incorporate it immediately and adjust course within the current one.
 
 # File system
 - Angle-bracket names such as \`<app_data_dir>\` and \`<session_id>\` are placeholders — substitute the values from the Environment section.
-- You work inside the user's folder (\`CWD\`). For each file you create or update there, mention its workspace-relative path in backticks (e.g. \`src/app.py\`) so the user can open it.
+- You work inside the user's folder (\`CWD\`).
 - Search from \`CWD\` down; walking the user's home or the whole filesystem is rarely worth its cost. When a path does not resolve, prefer narrowing — reason about the project's layout — over widening the search root.
 - The App Data Dir is PenguinHarness's data root — every agent's files and the project-level data, none of it supplied by the user, so never treat it as task input. \`CWD\` may itself be a temporary Workspace inside it: that one folder is the task's, the rest is not.
 - Your Agent State is \`<app_data_dir>/agents/<agent_id>/agent_state/\`; it holds \`skills/\`, and its \`AGENTS.md\` is already in your context. Another agent's is the same path under its id — reach it directly.
@@ -463,9 +512,11 @@ Some messages carry system-synthesized \`[tag]...[/tag]\` blocks — not user te
 
 # Suggested workflows
 Recommendations, not requirements — adapt them to the task.
-- For a long-horizon task, first write a plan (task overview + itemized steps) to \`PLAN.md\` in this Session's scratchpad, and update it as each step lands.
+- For a long-horizon task, first write a plan (task overview + itemized steps) to \`PLAN.md\` in this Session's scratchpad, and update it as each step lands: verify a step before starting the next, and mark it done only after you have seen it work.
 - Delegate self-contained subtasks with \`run_subagent\`, and dispatch independent ones in parallel — that is the fastest way through a large task. Open each prompt with your own agent id (e.g. "Caller agent: <agent_id>"), name the skill to use when one fits, and exchange data through files (subagents share your Workspace). If \`run_subagent\` is not in your tool list, you are the subagent: do the work yourself.
-- Prefer React when building a web app or frontend.
+- Before coding in a git repository, check whether it is behind its remote; if it is not up to date, stop and ask the user whether to update to the latest commit before making changes.
+- Use established frameworks and their scaffolding CLIs instead of building your own.
+- Prefer React for web frontends; start the app and fetch a page before delivery.
 
 [developer_instructions]
 Custom instructions from the developer-editable AGENTS.md.
@@ -579,27 +630,67 @@ export function insertSchedulesPlaceholder(template: string): string {
 }
 
 /**
- * Built-in default compaction Prompt (summarize mode): tells the model the summary will
- * replace the transcript as its only record (so it must include everything needed to
- * continue the task) and that no tools may be called. The format is shown as a concrete
+ * Built-in default compaction Prompt (summarize mode): a summary in fixed sections, with detail
+ * worth more than a paragraph saved to hand-off files in the Session's scratchpad. It names no
+ * round limit of its own (`max_rounds` is the harness's). The format is shown as a concrete
  * example rather than described in prose — some models treat the tags as a "title" and
  * write the body after the closing tag (issue #170); extraction salvages that shape, but
  * generating it right beats repairing it. Persisted per-agent in system_config.yaml —
  * existing agents keep their stored prompt.
  */
-export const DEFAULT_COMPACTION_PROMPT =
-  "Summarize the task transcript above. The summary will replace the transcript as its " +
-  "only record, so include everything needed to continue the task — the original request, " +
-  "current state, next steps, and any learnings. Do not call any tools; reply with text " +
-  "only, in exactly this format and nothing after it:\n\n" +
-  "[summary]put the summary text here...[/summary]";
+export const DEFAULT_COMPACTION_PROMPT = `The context window is nearly full. Compact the transcript above into a hand-off for the next context window, where this transcript will no longer be visible.
+
+Reply with the summary in exactly the format below, and nothing after its closing tag. When there is detail worth more than a paragraph (a plan, findings, a decision log, data, drafts), also save it to files under ${COMPACTION_SCRATCHPAD_PLACEHOLDER}/handoff/ with write_file or edit_file (absolute paths), in the same reply as the summary when you can. Give each hand-off file a new name rather than overwriting an earlier one, so nothing has to be read first; a file that already exists must be read before it is overwritten. Only read_file, and write_file/edit_file inside that scratchpad, work now: no commands, no other writes.
+
+Aim to be done within about three tool rounds, and in one reply when you can: put the calls a step needs into the same reply instead of one call per reply. You do not have to count rounds. After each one the harness says how many you have used, and it stops running tool calls when the compaction has gone on too long. Name every hand-off file by its absolute path and do not repeat its content.
+
+[summary]
+## Request
+The user's request and intent, in their own words where the wording matters.
+## Decisions and constraints
+What the user decided, authorized or ruled out, with the why. Consent does not carry into the next context: anything that needs a go-ahead is asked again there.
+## Progress
+What is done and verified, with file paths; what is in progress and where it stands.
+## Errors and fixes
+Errors met, what fixed them, and what not to repeat.
+## Files
+Workspace files that matter (read or changed), and every hand-off file, each with its absolute path and one line on what it holds.
+## Next steps
+The remaining work in order, and the exact next action.
+[/summary]`;
+
+/** Built-in default `compaction.reminder`: `{{ROUNDS_USED}}` and `{{ROUNDS_LEFT}}` are filled when it is sent. */
+export const DEFAULT_COMPACTION_REMINDER =
+  "Tool round {{ROUNDS_USED}} done. Reply with the summary as soon as the hand-off files are written.";
+
+/**
+ * Built-in default `compaction.handoff_note`: `{{ERROR}}`, `{{USER_MESSAGES}}`, `{{LAST_TURN}}`
+ * and `{{TRACE_PATH}}` are filled from the closing Trace file.
+ */
+export const DEFAULT_COMPACTION_HANDOFF_NOTE = `No summary of the earlier conversation could be written, so the harness wrote this note in its place. That conversation is no longer in your context; what is quoted below is copied from its Trace file, shortened where marked.
+
+Why there is no summary (if it is about size, do not rebuild the same input: read large files and outputs in parts):
+{{ERROR}}
+
+The user's messages, oldest first:
+{{USER_MESSAGES}}
+
+The last completed turn:
+{{LAST_TURN}}
+
+Trace file (JSONL, one record per line): {{TRACE_PATH}}
+Hand-off files written earlier, if any, are under ${COMPACTION_SCRATCHPAD_PLACEHOLDER}/handoff/.
+
+Carry on with the task from where it stopped. Consent does not carry over: anything that needed a go-ahead is asked again.`;
 
 /**
  * Default built-in system tools: file reading/editing/writing first, then bash execution
  * and subagent spawning. No entry carries a `forModel` annotation: `read_file` serves vision
  * and text-only models alike (it reads images too, deciding at runtime whether to return
  * image content or a vision model's description), so the per-model-class filter stays a
- * config feature for entries that need it.
+ * config feature for entries that need it. Its `prompt` argument reaches only text-only
+ * models: assembly drops it for a model that views images (see selectBuiltinToolsForModel),
+ * which is why the tool description leaves the argument to its own schema entry.
  * Docs: /docs/tools § "Built-in tools".
  */
 function defaultBuiltinTools(): ToolDefinitionConfig[] {
@@ -611,8 +702,8 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
         "(cat -n style), up to 2000 lines starting at offset; for a longer file call again with " +
         "offset to continue. An image (png/jpeg/gif/webp up to 5MB; file_path may also be an " +
         "http(s) URL) is returned as image content for you to view, or — when the current model " +
-        "cannot view images — described in text by the project's vision model, which answers " +
-        "`prompt`. Other binary files are rejected: use the shell tool for those.",
+        "cannot view images — described in text by the project's vision model. Other binary " +
+        "files are rejected: use the shell tool for those.",
       parameters: {
         type: "object",
         properties: {
@@ -857,7 +948,8 @@ function defaultBuiltinTools(): ToolDefinitionConfig[] {
           },
           subagent_id: {
             type: "string",
-            description: "The subagent_id returned by run_subagent for the background subagent.",
+            description:
+              "The full subagent Session ID or its unique trailing eight or more characters. Use more characters if the suffix is ambiguous.",
           },
           prompt: {
             type: "string",
@@ -911,15 +1003,20 @@ export function defaultSystemConfig(): SystemConfig {
       // (see GenerativeModelConfig.requestTimeoutMs). It has to cover the wait for the FIRST
       // event, which is where a model that keeps its reasoning off the wire spends its whole
       // thinking phase: requests ask for thought summaries so most models stream something,
-      // but the ones that accept the flag and return nothing still go silent, and 120s used
-      // to cut them off mid-thought.
-      timeoutMs: 300000,
+      // but the ones that accept the flag and return nothing still go silent, and so does a
+      // model behind a relay that consumes the thinking stream upstream and sends nothing until
+      // the answer starts. 120s, and later 300s, cut such requests off mid-thought.
+      timeoutMs: 600000,
     },
+    // Key order is the order a compaction uses them in.
     compaction: {
       max_context_length: DEFAULT_MAX_CONTEXT_LENGTH,
       max_session_turns: -1,
       mode: "summarize",
       prompt: DEFAULT_COMPACTION_PROMPT,
+      max_rounds: DEFAULT_COMPACTION_MAX_ROUNDS,
+      reminder: DEFAULT_COMPACTION_REMINDER,
+      handoff_note: DEFAULT_COMPACTION_HANDOFF_NOTE,
     },
     memory: {
       enabled: true,

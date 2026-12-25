@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { getMessages, maskApiKey, resolveLanguage } from "../src/i18n.js";
+import { browserEn, browserZh } from "@penguinharness/browser-automation/cli";
+import { getMessages, maskApiKey, resolveLanguage } from "@prismshadow/penguin-server/cli";
+import { bootBuiltinCommands } from "../src/cli-commands.js";
 
 describe("resolveLanguage (env PENGUIN_LANG, default en)", () => {
   let prev: string | undefined;
@@ -40,7 +42,6 @@ describe("getMessages", () => {
     // Command/option descriptions are also localized.
     expect(getMessages("zh").config.addDesc).toContain("模型");
     expect(getMessages("en").config.addDesc).toContain("model");
-    expect(getMessages("en").run.desc).toContain("Task");
     // config lang copy.
     expect(getMessages("zh").config.langDesc).toContain("语言");
     expect(getMessages("en").config.langDesc).toContain("language");
@@ -65,16 +66,43 @@ describe("getMessages", () => {
     expect(getMessages("zh").chatHints()).toContain("/verbose");
   });
 
+  it("the in-session model switch reads the same in both languages", () => {
+    const en = getMessages("en");
+    const zh = getMessages("zh");
+    for (const m of [en, zh]) {
+      // Every surface that teaches the command names it with its argument pair and says a
+      // switch compacts first.
+      for (const text of [m.chatHints(), m.switchModelCurrent("a (p)"), m.resumeNoOverride()]) {
+        expect(text).toContain("/switch-model <provider> <model_id>");
+      }
+      expect(m.chat.resume).toContain("/switch-model");
+      expect(m.switchModelUsage()).toContain("/switch-model <provider> <model_id>");
+      // Interpolations carry their arguments.
+      const done = m.switchModelDone("a (p)", "b (q)");
+      expect(done).toContain("a (p) → b (q)");
+      expect(m.switchModelSame("b (q)")).toContain("b (q)");
+      const notConfigured = m.switchModelNotConfigured("b (q)", "LIST-CMD", "ADD-CMD");
+      for (const part of ["b (q)", "LIST-CMD", "ADD-CMD"]) expect(notConfigured).toContain(part);
+      expect(m.switchModelUnavailable("b (q)", "no key")).toContain("no key");
+      expect(m.switchModelUnavailable("b (q)", "")).not.toMatch(/[:：]$/);
+      expect(m.switchModelBusy().length).toBeGreaterThan(0);
+      expect(m.switchModelHandedOver("/t/s_001.jsonl")).toContain("/t/s_001.jsonl");
+    }
+    // Two languages, not one copied twice.
+    expect(zh.switchModelDone("a", "b")).not.toBe(en.switchModelDone("a", "b"));
+    expect(zh.switchModelBusy()).not.toBe(en.switchModelBusy());
+    expect(zh.switchModelHandedOver()).not.toBe(en.switchModelHandedOver());
+  });
+
   it("server-backed command families exist in both languages (spot checks)", () => {
     for (const lang of ["en", "zh"] as const) {
       const m = getMessages(lang);
       // Every listing command names its subject in its description.
       expect(m.ls.desc.length).toBeGreaterThan(0);
       expect(m.input.desc.length).toBeGreaterThan(0);
-      expect(m.logs.desc.length).toBeGreaterThan(0);
+      expect(m.log.desc.length).toBeGreaterThan(0);
       expect(m.agent.lsDesc.length).toBeGreaterThan(0);
       expect(m.project.lsDesc.length).toBeGreaterThan(0);
-      expect(m.cost.desc.length).toBeGreaterThan(0);
       expect(m.schedule.lsDesc.length).toBeGreaterThan(0);
       // Interpolating messages carry their arguments in both languages.
       expect(m.ls.empty("proj-x")).toContain("proj-x");
@@ -85,7 +113,7 @@ describe("getMessages", () => {
       expect(m.client.httpError(500, "boom", "detail")).toContain("500");
       expect(m.client.sessionAmbiguous("ab", ["s1", "s2"])).toContain("s1");
       expect(m.client.sessionNotFound("zz", "proj-x")).toContain("zz");
-      expect(m.logs.tailInvalid("x")).toContain("x");
+      expect(m.log.tailInvalid("x")).toContain("x");
       expect(m.cost.byInvalid("bogus")).toContain("bogus");
       expect(m.run.sessionNoOverride()).toContain("--session");
       // The soft-yield / poll / caller-context family.
@@ -94,7 +122,7 @@ describe("getMessages", () => {
       expect(m.client.stillRunning("abcd1234")).toContain("abcd1234");
       expect(m.client.callerDefaultsFailed("session-x")).toContain("session-x");
       expect(m.input.noReplyYet().length).toBeGreaterThan(0);
-      expect(m.logs.timeoutNeedsFollow().length).toBeGreaterThan(0);
+      expect(m.log.timeoutNeedsFollow().length).toBeGreaterThan(0);
       expect(m.run.timeoutWithBackground()).toContain("--background");
       // ls --days and the schedule writer family.
       expect(m.ls.daysInvalid("x")).toContain("x");
@@ -121,7 +149,38 @@ describe("getMessages", () => {
       const hint = m.usage.hint("penguin schedule add", "[options] <name>");
       expect(hint).toContain("penguin schedule add [options] <name>");
       expect(hint).toContain("penguin schedule add --help");
+      // The company-mode family: descriptions, the control-environment default, confirmations.
+      expect(m.org.lsDesc.length).toBeGreaterThan(0);
+      expect(m.org.ticketCreateDesc.length).toBeGreaterThan(0);
+      expect(m.org.orgId).toContain("PENGUIN_ORG_ID");
+      expect(m.org.orgIdMissing()).toContain("PENGUIN_ORG_ID");
+      expect(m.org.hireTargetConflict()).toContain("--new-agent");
+      expect(m.org.statusInvalid("bogus")).toContain("bogus");
+      expect(m.org.created("acme", "session-x")).toContain("session-x");
+      expect(m.org.created("acme", undefined)).toContain("acme");
+      expect(m.org.hired("dev1", "Developer", "ceo")).toContain("ceo");
+      expect(m.org.ticketMoved("2026-09-02-site", "in_progress")).toContain("in_progress");
+      expect(m.org.calendarWritten("dev1", "standup", m.schedule.enabled(), undefined)).toContain(
+        "dev1/standup",
+      );
+      expect(m.org.ticketHead("2026-09-02-site", "review", false, "waiting")).toContain("waiting");
+      expect(m.org.financeTotal("2026-09", "$1.0000")).toContain("2026-09");
+      // The built-in browser family (its CLI module's own group): the error line keeps its code,
+      // the hint names the app.
+      const browser = (lang === "zh" ? browserZh : browserEn).browser;
+      expect(browser.execDesc.length).toBeGreaterThan(0);
+      expect(browser.errorLine("no_such_tab", "gone")).toContain("no_such_tab");
+      expect(browser.errorLine("no_such_tab", "gone")).toContain("gone");
+      for (const reason of [undefined, "not_desktop", "shell_unsupported", "no_window"]) {
+        expect(browser.unavailableHint(reason)).toContain("PenguinHarness");
+      }
+      expect(browser.tabHead(12, "Orders", "https://a.example/", false)).toContain("12");
+      expect(browser.sourceNotFound("safari", ["chrome"])).toContain("safari");
+      expect(browser.elementsChanged(14)).toContain("14");
     }
+    expect(browserZh.browser.unavailableHint(undefined)).not.toBe(
+      browserEn.browser.unavailableHint(undefined),
+    );
     // Argument errors really are translated, not the English text twice.
     expect(getMessages("zh").usage.missingArgument("sessionId")).not.toBe(
       getMessages("en").usage.missingArgument("sessionId"),
@@ -131,19 +190,41 @@ describe("getMessages", () => {
     );
     // The dictionaries are genuinely two languages, not one copied twice.
     expect(getMessages("zh").ls.desc).not.toBe(getMessages("en").ls.desc);
+    expect(getMessages("zh").session.renamed("s", "t")).not.toBe(
+      getMessages("en").session.renamed("s", "t"),
+    );
     expect(getMessages("zh").client.noServer()).not.toBe(getMessages("en").client.noServer());
   });
 
-  it("header shows the version and Agent / Workspace / Model on their own lines", () => {
+  it("header shows the build and Agent / Workspace / Model / Server on their own lines", () => {
     for (const lang of ["en", "zh"] as const) {
-      const lines = getMessages(lang).header("run", "1.2.3", "ag", "/ws", "mod").split("\n");
-      expect(lines).toHaveLength(4);
+      const lines = getMessages(lang)
+        .header("run", "v1.2.3-4-gabc1234", "ag", "/ws", "mod", "http://localhost:7368 (/dev)")
+        .split("\n");
+      expect(lines).toHaveLength(5);
       expect(lines[0]).toContain("run");
-      expect(lines[0]).toContain("v1.2.3");
+      // The build's own identity, verbatim: a source build names its commit.
+      expect(lines[0]).toContain(" v1.2.3-4-gabc1234");
       expect(lines[1]).toContain("ag");
       expect(lines[2]).toContain("/ws");
       expect(lines[3]).toContain("mod");
+      expect(lines[4]).toContain("http://localhost:7368 (/dev)");
     }
+  });
+});
+
+describe("command summaries (declared with each command)", () => {
+  it("every command of the CLI is summarized in both languages, and not with one text twice", async () => {
+    const summaries = new Map(
+      (await bootBuiltinCommands()).map((command) => [command.key, command.summary]),
+    );
+    for (const summary of summaries.values()) {
+      expect(summary.en.length).toBeGreaterThan(0);
+      expect(summary.zh.length).toBeGreaterThan(0);
+      expect(summary.zh).not.toBe(summary.en);
+    }
+    expect(summaries.get("run")!.en).toContain("Task");
+    expect(summaries.get("cost")!.zh).toContain("Token");
   });
 });
 

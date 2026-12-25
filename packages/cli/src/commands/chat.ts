@@ -6,51 +6,111 @@
  *                [--thinking <level>] [--resume [sessionId]] [--verbose] [--server <url>]
  *
  * The REPL machinery (persistent readline, bracketed paste, the Ctrl-C state machine)
- * is unchanged; the transport is the server: each turn POSTs a task and consumes the
- * Session's SSE stream (subscribe first, POST second) through the shared watcher.
+ * is unchanged; the transport is the server. Once the chat has a Session it holds one
+ * subscription to it (session-view.ts), and every run is shown through it, whoever started
+ * it: the prompt makes way while one runs and comes back when it ends. A message is one
+ * POST /tasks with `steerIfBusy` — a new Task when idle, steering when a run is under way,
+ * the server deciding.
  * `/goal[:<budget>] <objective>` runs goal mode; `/compact` POSTs a compaction and
- * renders its progress; `/clear` creates a fresh server Session in place; `/thinking`
- * shows or re-pins the Session's thinking level; `/verbose` toggles tool-output
- * collapsing (display only); `/exit` or `/quit` exits. Typing while a turn runs POSTs
- * a steering message (delivered between turns); Ctrl-C during a run POSTs /abort.
+ * renders its progress; `/clear` starts over, the next message creating a fresh Session;
+ * `/thinking` shows or re-pins the Session's thinking level; `/switch-model <provider>
+ * <model_id>` switches the Session's model in place (compacting on the current model
+ * first) and bare `/switch-model` shows the current one; `/verbose` toggles tool-output
+ * collapsing (display only); `/exit` or `/quit` exits, during a run too, which then goes on
+ * on the server. Typing while a run is followed steers it (delivered between turns); Ctrl-C
+ * during a run POSTs /abort.
+ *
+ * A new chat creates its Session at the first message, never before: opening the chat and
+ * leaving it writes nothing on the server (no Session row, no Trace, no sidebar entry). The
+ * banner shows the agent, Workspace and model the Session will have; `/thinking` and
+ * `/switch-model` typed before then change what it is created with, `/compact` and `/clear`
+ * say there is no conversation yet. When creating it fails, the message is kept: the next
+ * Enter sends it again. So it is when the server refuses that first message (a 4xx: no goal
+ * plugin, no model credential), and the Session just created for it is deleted — it never ran,
+ * and left behind it would be an empty conversation in every Web sidebar.
  *
  * `--resume` reuses an existing Session (full id or unique fragment; omitted = the
- * agent's most recent Session) and first renders its history from GET /messages.
+ * agent's most recent Session) and first renders its history from GET /messages; it
+ * takes no model flags — `/switch-model` changes the model inside the chat. A Session still
+ * running then (the terminal that started its Task closed, or another surface started one)
+ * needs nothing of its own: the view joins the run under way and the chat follows it before
+ * its first prompt, as it follows any run.
  * Ctrl-C behavior (state-dependent): buffer has content -> clear it; awaiting approval
  * -> deny; running -> abort the current turn; empty buffer -> y/N exit confirmation.
  * Docs: /docs/cli § "penguin chat".
  */
-import { createInterface, type Interface } from "node:readline";
+import { clearLine, createInterface, cursorTo, type Interface, type Key } from "node:readline";
 import type { Command } from "commander";
-import { VERSION } from "@prismshadow/penguin-core";
-import type { ApprovalDecision, OmniMessage, ToolCallPayload } from "@prismshadow/penguin-core";
-import type { SessionInfo } from "@prismshadow/penguin-server/api";
-import { StreamRenderer, dim, renderHistory } from "../render.js";
-import { parseGoalCommand } from "../goal-command.js";
-import { parseThinkingCommand, resolveThinkingLevel } from "../thinking-command.js";
-import { parseApprovalAnswer, resolveApprovalMode } from "../approval.js";
-import { LineComposer, PasteFilter } from "../input.js";
+import type {
+  ApprovalDecision,
+  AmspRecord,
+  ThinkingLevelName,
+  ToolCallPayload,
+} from "@prismshadow/penguin-core";
+import { buildInfo } from "@prismshadow/penguin-core";
+
+import type { SessionInfo, Messages } from "@prismshadow/penguin-server/cli";
 import {
+  parseApprovalAnswer,
+  resolveApprovalMode,
   ApiError,
+  connectionLabel,
   resolveAgentId,
   resolveConnection,
   resolveProjectId,
   resolveSessionRef,
   ServerClient,
-} from "../client.js";
+  listAgentSessions,
+  terminalInput,
+} from "@prismshadow/penguin-server/cli";
+import type { TaskCreateResponse } from "@prismshadow/penguin-server/api";
+import { StreamRenderer, dim, renderHistory } from "../render.js";
+import { composerModeCommand } from "../composer-mode-command.js";
+import { parseGoalCommand } from "../goal-command.js";
+import { parseThinkingCommand, resolveThinkingLevel } from "../thinking-command.js";
+import {
+  formatModelLabel,
+  parseSwitchModelCommand,
+  switchModelRefusal,
+  type ModelTarget,
+} from "../switch-model-command.js";
+
+import { LineComposer, PasteFilter } from "../input.js";
+
 import {
   callerSessionContext,
   createServerSession,
   getSessionInfo,
-  getSessionMessages,
-  listAgentSessions,
   pinThinkingLevel,
+  projectDefaultModel,
   resolveWorkspace,
 } from "../server-session.js";
-import { SessionStream, watchTask } from "../server-task.js";
-import type { Messages } from "../i18n.js";
+import { SessionView, type SessionViewOptions } from "../session-view.js";
+import { Bind, Component } from "@prismshadow/penguin-core/kernel";
+import type { CliCommandCode, CliCommandProgram } from "@prismshadow/penguin-core/cli";
 
+/** The node the host located for a key, typed with this package's commander. */
+const node = (command: CliCommandProgram): Command => command as Command;
 export type ChatState = "idle" | "running" | "approving" | "confirming-exit";
+
+/** What the prompt answers when a run starts while it waits: the main loop follows it.
+ *
+ * A registry key: the CLI process can load this command module's package twice (a direct link
+ * and a pnpm virtual-store copy), and the sentinel must stay identical across every copy. */
+const BUSY = Symbol.for("penguin-harness.cli.chat.busy");
+
+/**
+ * What a new chat's Session is created with at the first message: the flags, the calling
+ * Session's values inside an agent, and what `/thinking` and `/switch-model` changed since.
+ * No model is the Project's default; no level, the agent's configured one.
+ */
+interface PendingSession {
+  workspace: string;
+  modelId?: string;
+  provider?: string;
+  approvalMode?: string;
+  thinkingLevel?: ThinkingLevelName;
+}
 
 export type SigintAction = "deny" | "abort" | "clear" | "confirm-exit" | "exit";
 
@@ -71,10 +131,21 @@ interface RlInternals {
 const MAIN_PROMPT = "> ";
 const CONT_PROMPT = "… ";
 
-export function registerChatCommand(program: Command, t: Messages): void {
-  program
-    .command("chat")
-    .description(t.chat.desc)
+/**
+ * Semantic prompt marks (OSC 133, the FinalTerm sequences shells emit for shell integration):
+ * `A` where the main prompt starts, `B` where input starts after it, `C` when a submitted
+ * prompt's turn starts, `D;<0|1>` when it ends (1 = it ended in an error). Terminals that know
+ * them can jump between prompts and select a turn's output; a host embedding the chat can tell
+ * that it is back at its prompt and takes input. Zero-width and ignored by terminals that do
+ * not know them; written only when stdin and stdout are both a terminal and `TERM` is not
+ * `dumb`. Advisory: model output reaches the terminal unfiltered and can carry them too.
+ */
+function promptMark(kind: "A" | "B" | "C" | "D", exitCode?: number): string {
+  return `\x1b]133;${kind}${exitCode === undefined ? "" : `;${exitCode}`}\x07`;
+}
+
+export function registerChatCommand(chat: Command, t: Messages): void {
+  chat
     .option("--project-id <id>", t.common.projectId)
     .option("--agent-id <id>", t.common.agentId)
     .option("--workspace <path>", t.common.workspace)
@@ -93,8 +164,9 @@ export function registerChatCommand(program: Command, t: Messages): void {
         process.exitCode = 1;
         return;
       }
-      // --resume excludes --workspace and the model pair (neither can change once the
-      // Session exists); checked before any connection is made.
+      // --resume excludes --workspace and the model pair (the resumed Session keeps its
+      // own; /switch-model changes the model inside the chat); checked before any
+      // connection is made.
       if (opts.resume !== undefined && (opts.workspace || opts.modelId || opts.provider)) {
         process.stdout.write(`${t.error(t.resumeNoOverride())}\n`);
         process.exitCode = 1;
@@ -111,11 +183,17 @@ export function registerChatCommand(program: Command, t: Messages): void {
       const projectId = resolveProjectId(opts.projectId);
       const agentId = resolveAgentId(opts.agentId);
 
-      // --resume reuses an existing Session (workspace/model fixed at creation); a new
-      // chat creates one on this cwd. `session` is reassigned by /clear after the
-      // closures below capture it, so it stays a let.
-      let session: SessionInfo;
-      let resumedMessages: OmniMessage[] | null = null;
+      // --resume reuses an existing Session (its own workspace and model). A new chat has
+      // none until the first message (see the module doc): `pending` holds what it will be
+      // created with, and `session` stays null. `session` is reassigned by /clear and
+      // /switch-model after the closures below capture it, so it stays a let.
+      let session: SessionInfo | null = null;
+      let pending: PendingSession | null = null;
+      /**
+       * A level the Session created at the first message still has to be pinned to: kept when
+       * that pin failed, for the next message to retry.
+       */
+      let pinAfterCreate: ThinkingLevelName | null = null;
       if (opts.resume !== undefined) {
         let sessionId: string | undefined;
         if (typeof opts.resume === "string") {
@@ -129,21 +207,33 @@ export function registerChatCommand(program: Command, t: Messages): void {
           process.exitCode = 1;
           return;
         }
-        session = await getSessionInfo(client, sessionId);
-        resumedMessages = await getSessionMessages(client, sessionId);
+        let resumed = await getSessionInfo(client, sessionId);
         if (opts.approve !== undefined) {
-          await client.request("PATCH", `/api/sessions/${session.sessionId}`, {
+          await client.request("PATCH", `/api/sessions/${resumed.sessionId}`, {
             approvalMode: mode,
           });
         }
+        // The thinking level is pinned on the Session (PATCH) and core applies it from the
+        // next LLM request — the soft-limited parameter: a mid-context change is allowed,
+        // and the /thinking reply advises compacting first since it costs the provider's
+        // cached context. `--thinking` under `--resume` pins the existing Session the same
+        // way; `/thinking <level>` re-pins.
+        if (flagThinking) {
+          await pinThinkingLevel(client, resumed.sessionId, flagThinking);
+          resumed = { ...resumed, thinkingLevel: flagThinking };
+        }
+        session = resumed;
       } else {
         // Inside a harness agent, unspecified fields default to the CALLING session's
         // values — the run_subagent inheritance, applied to the CLI surface. Per field:
-        // explicit flag > caller value > the plain fallback.
+        // explicit flag > caller value > the plain fallback. `--thinking` (with no flag, the
+        // caller's level) pins the Session once created (sticky server-side: it rides every
+        // later request of this Session; a subagent it spawns inherits the level its
+        // parent's context opened with, not the pin — run_subagent's own argument sets a
+        // child's level).
         const caller = await callerSessionContext(client, t);
-        session = await createServerSession(client, {
-          projectId,
-          agentId,
+        const thinking = flagThinking ?? caller?.thinkingLevel;
+        pending = {
           workspace: resolveWorkspace(opts.workspace, caller?.workspace),
           ...(opts.modelId
             ? { modelId: opts.modelId, provider: opts.provider }
@@ -155,52 +245,100 @@ export function registerChatCommand(program: Command, t: Messages): void {
             : caller
               ? { approvalMode: caller.approvalMode }
               : {}),
-        });
-        // `--thinking` on a new chat pins the Session (sticky server-side: it rides every
-        // later request of this Session; a subagent it spawns inherits the level its
-        // parent's context opened with, not the pin — run_subagent's own argument sets a
-        // child's level); with no flag, the caller's level pins the same way.
-        const pin = flagThinking ?? caller?.thinkingLevel;
-        if (pin) {
-          await pinThinkingLevel(client, session.sessionId, pin);
-          session = { ...session, thinkingLevel: pin };
+          ...(thinking ? { thinkingLevel: thinking } : {}),
+        };
+      }
+
+      // A new chat that names no model gets the Project's default: read, not created, for the
+      // banner and a bare /switch-model.
+      const projectDefault =
+        pending !== null && pending.modelId === undefined
+          ? await projectDefaultModel(client, projectId)
+          : undefined;
+      /** What stands for the Project's default when it is not a model: none, or unread. */
+      const noModelLabel = (): string =>
+        projectDefault === null ? t.chatNoDefaultModel() : t.chatProjectDefaultModel();
+      /** The model the conversation is on, or will be created on, as /switch-model labels it. */
+      const modelLabel = (): string => {
+        if (session !== null) return formatModelLabel(session.provider, session.modelId);
+        if (pending?.modelId !== undefined) {
+          return formatModelLabel(pending.provider ?? "", pending.modelId);
         }
-      }
-
-      // The thinking level is pinned on the Session (PATCH) and core applies it from the
-      // next LLM request — the soft-limited parameter: a mid-context change is allowed,
-      // and the /thinking reply advises compacting first since it costs the provider's
-      // cached context. `--thinking` under `--resume` pins the existing Session the same
-      // way; `/thinking <level>` re-pins.
-      if (opts.resume !== undefined && flagThinking) {
-        await pinThinkingLevel(client, session.sessionId, flagThinking);
-        session = { ...session, thinkingLevel: flagThinking };
-      }
+        return projectDefault
+          ? formatModelLabel(projectDefault.provider, projectDefault.modelId)
+          : noModelLabel();
+      };
       const sessionThinkingLevel = (): string =>
-        session.thinkingLevel ?? t.chatThinkingConfigured();
+        (session !== null ? session.thinkingLevel : pending?.thinkingLevel) ??
+        t.chatThinkingConfigured();
 
-      let renderer = new StreamRenderer(out, t, { collapseToolOutput: !verbose });
+      // The chat follows runs it did not start, whose input nobody typed here: echo it.
+      const newRenderer = (): StreamRenderer =>
+        new StreamRenderer(out, t, {
+          collapseToolOutput: !verbose,
+          echoInput: true,
+          hideInput: () => hideSteeringPrompt(),
+        });
+      let renderer = newRenderer();
+
+      /**
+       * The view of the Session the chat is on (session-view.ts): one subscription through which
+       * every run is shown, whoever started it. Joined when there is a Session — at once on
+       * --resume, at the first message otherwise — and replaced when the chat moves to another.
+       */
+      const composerModes = new Set<string>();
+      let view: SessionView | null = null;
+      const viewOptions = (sessionId: string): SessionViewOptions => ({
+        client,
+        sessionId,
+        t,
+        renderer: () => renderer,
+        approvalPrompt: (tc) => interactivePrompt(tc),
+        out,
+        onBusy: () => onBusy(),
+      });
 
       out.write(
-        `${t.header("chat", VERSION, session.agentId, session.workspace, session.modelId)}\n` +
+        `${t.header(
+          "chat",
+          buildInfo().describe,
+          session?.agentId ?? agentId,
+          session?.workspace ?? pending?.workspace ?? "",
+          session?.modelId ?? pending?.modelId ?? projectDefault?.modelId ?? noModelLabel(),
+          connectionLabel(client.conn),
+        )}\n` +
+          (session === null ? `${dim(t.chatNewConversation())}\n` : "") +
           `${t.chatHints()}\n`,
       );
       // On resume, first render the history messages of the current context (full
-      // messages, same endpoint the Web history uses), then proceed to regular input.
-      if (resumedMessages !== null) {
-        out.write(`${t.resumedBanner(session.sessionId, resumedMessages.length)}\n`);
-        renderHistory(resumedMessages, out, t, { collapseToolOutput: !verbose });
+      // messages, same endpoint the Web history uses), then proceed to regular input. A run
+      // still under way comes after them (the view draws it once started, below) and is
+      // followed before the first prompt.
+      if (opts.resume !== undefined && session !== null) {
+        const { view: joinedView, joined } = await SessionView.join(viewOptions(session.sessionId));
+        view = joinedView;
+        out.write(`${t.resumedBanner(session.sessionId, joined.count)}\n`);
+        renderHistory(joined.messages, out, t, { collapseToolOutput: !verbose });
+        if (joined.running) {
+          if (joined.legacy) out.write(`${dim(t.chatServerTooOld())}\n`);
+          out.write(`${dim(t.chatFollowingResumed())}\n`);
+          if (joined.omitted > 0) out.write(`${dim(t.chatRunOmitted(joined.omitted))}\n`);
+        }
       }
 
       // TTY: raw mode + bracketed paste + PasteFilter; non-TTY (pipe/test): read stdin directly.
-      const isTTY = Boolean(process.stdin.isTTY);
+      // The keys come from stdin, or from the console itself where the runtime was given no
+      // stdin (the desktop app's launchers on Windows, the server CLI's console-input.ts).
+      const input = terminalInput();
+      const stdin = input.stream;
+      const isTTY = Boolean(stdin.isTTY);
       let pasteFilter: PasteFilter | null = null;
-      let inputStream: NodeJS.ReadableStream = process.stdin;
+      let inputStream: NodeJS.ReadableStream = stdin;
       if (isTTY) {
-        process.stdin.setRawMode(true);
+        stdin.setRawMode(true);
         out.write("\x1b[?2004h");
         pasteFilter = new PasteFilter();
-        process.stdin.pipe(pasteFilter);
+        stdin.pipe(pasteFilter);
         inputStream = pasteFilter;
       }
 
@@ -216,20 +354,88 @@ export function registerChatCommand(program: Command, t: Messages): void {
       // scribble over it — the renderer holds output while the input buffer is non-empty
       // and flushes once the line is submitted or cleared. TTY only.
       const syncInputHold = (): void => {
-        renderer.setInputHold(state === "running" && rli.line.length > 0);
+        renderer.setInputHold(
+          state === "running" && (rli.line.length > 0 || composer.hasPending()),
+        );
+      };
+      let state: ChatState = "idle";
+      let steeringVisible = false;
+      const showSteeringPrompt = (): void => {
+        if (
+          steeringVisible ||
+          state !== "running" ||
+          !view?.acceptsSteering ||
+          !isTTY ||
+          !out.isTTY
+        )
+          return;
+        renderer.setInputHold(true);
+        steeringVisible = true;
+        rl.setPrompt(t.steerPrompt());
+        rl.prompt(true);
+      };
+      // Let readline erase its own wrapped rows. The draft and its cursor survive a
+      // run ending or an approval temporarily taking the terminal.
+      const hideSteeringPrompt = (): (() => void) | undefined => {
+        if (!steeringVisible) return;
+        steeringVisible = false;
+        const { line, cursor } = rli;
+        rli.line = "";
+        rli.cursor = 0;
+        rl.setPrompt("");
+        rl.prompt(true);
+        rli.line = line;
+        rli.cursor = cursor;
+        return showSteeringPrompt;
       };
       if (isTTY) {
-        inputStream.on("data", () => setImmediate(syncInputHold));
+        // Readline echoes a printable key immediately, including keys followed by Enter
+        // in the same stdin chunk. Establish the prompt before its keypress listener.
+        inputStream.prependListener("keypress", (text: string | undefined, key: Key) => {
+          if (
+            (text && !key.ctrl && !key.meta && text >= " ") ||
+            key.name === "up" ||
+            key.name === "down" ||
+            key.name === "tab" ||
+            (key.ctrl && (key.name === "p" || key.name === "n" || key.name === "y"))
+          ) {
+            showSteeringPrompt();
+          }
+        });
+        inputStream.on("keypress", () => {
+          if (rli.line.length === 0 && !composer.hasPending()) hideSteeringPrompt();
+          syncInputHold();
+        });
       }
 
-      let state: ChatState = "idle";
       let closed = false;
-      /** Set while a turn runs; SIGINT posts /abort through it exactly once per turn. */
+      // The marks are output: a TTY stdin is not enough when stdout is redirected to a file or
+      // a pipe, or the terminal is a dumb one.
+      const marksOn = isTTY && out.isTTY === true && process.env.TERM !== "dumb";
+      const mark = (kind: "A" | "B" | "C" | "D", exitCode?: number): void => {
+        if (marksOn) out.write(promptMark(kind, exitCode));
+      };
+      /** Set while a run is followed; SIGINT posts /abort through it exactly once per run. */
       let abortTurn: (() => void) | null = null;
-      let pendingLine: ((line: string | null) => void) | null = null;
+      let pendingLine: ((line: string | null | typeof BUSY) => void) | null = null;
       let pendingApproval: ((decision: ApprovalDecision) => void) | null = null;
-      /** A line typed in the running->idle race window (steer refused): becomes the next prompt instead of being dropped. */
-      let queuedPrompt: string | null = null;
+      /** Settles when readline closes: `/exit` typed while a run is followed leaves it running. */
+      let markClosed: () => void = () => {};
+      const closing = new Promise<void>((resolve) => {
+        markClosed = resolve;
+      });
+      /**
+       * A message that was not sent because its Session could not be created: offered again at
+       * the next prompt — back in the input line on a terminal (a multi-line one waiting in the
+       * composer, like a paste), else sent by the next empty line.
+       */
+      let kept: string | null = null;
+
+      /** The conversation's Session, where one must exist: a turn, a steer, a switch. */
+      const live = (): SessionInfo => {
+        if (session === null) throw new Error("penguin chat: no Session yet");
+        return session;
+      };
 
       const cleanup = () => {
         if (!isTTY) return;
@@ -239,17 +445,23 @@ export function registerChatCommand(program: Command, t: Messages): void {
           /* ignore */
         }
         try {
-          process.stdin.setRawMode(false);
+          stdin.setRawMode(false);
         } catch {
           /* ignore */
         }
         try {
-          if (pasteFilter) process.stdin.unpipe(pasteFilter);
+          if (pasteFilter) stdin.unpipe(pasteFilter);
         } catch {
           /* ignore */
         }
         try {
-          process.stdin.pause();
+          stdin.pause();
+        } catch {
+          /* ignore */
+        }
+        // A console input opened for the chat would keep the process alive: closed here.
+        try {
+          input.release();
         } catch {
           /* ignore */
         }
@@ -257,34 +469,105 @@ export function registerChatCommand(program: Command, t: Messages): void {
       process.once("exit", cleanup);
 
       if (pasteFilter) {
+        // A paste is message text whether or not a Task runs: it waits in the composer for
+        // Enter, which sends it as the next prompt or, mid-run, as steering, the same as a
+        // typed line. Only the y/N answers (approval, exit confirmation) take no paste.
         pasteFilter.on("paste", (text: string) => {
-          if (state !== "idle") return; // ignore paste while running
+          if (state !== "idle" && state !== "running") return;
           const { lineCount, normalized } = composer.pushPaste(text);
           if (lineCount === 0) return;
-          out.write(`${normalized}\n`);
+          if (state === "running") {
+            // Through the renderer, which finishes an open streamed line first; the hold then
+            // keeps further output off the pasted text until it is sent.
+            showSteeringPrompt();
+            if (steeringVisible) out.write(`${normalized}\n`);
+            else renderer.printLine(normalized);
+            syncInputHold();
+          } else {
+            out.write(`${normalized}\n`);
+          }
           rl.setPrompt(CONT_PROMPT);
           rl.prompt();
         });
       }
 
-      // Mid-run steering over the API: POST /steer; a 409 (the task just finished — the
-      // running->idle race) must not drop the line, so it becomes the next prompt — fed
-      // straight to a waiting askLine, else stashed for the next one.
+      /**
+       * A message, sent as one request whatever the Session is doing (`steerIfBusy`): idle, it
+       * starts a Task; running, the server hands it to the run as steering; compacting, it waits
+       * in the queue for the compaction to end. The run it starts or waits behind is followed by
+       * the view, so nothing here waits for it.
+       */
+      const postMessage = async (
+        text: string,
+        promptHooks: string[] = [],
+      ): Promise<TaskCreateResponse> => {
+        // Its echo, should it start a run, is on the screen already: the typed line.
+        renderer.expectInput(text);
+        try {
+          const response = await client.request<TaskCreateResponse>(
+            "POST",
+            `/api/sessions/${live().sessionId}/tasks`,
+            {
+              input: [{ type: "text", text }],
+              steerIfBusy: true,
+              ...(promptHooks.length ? { promptHooks } : {}),
+            },
+          );
+          if (response.steered === true) {
+            renderer.expectInput(null);
+            renderer.printSubmissionResult(dim(t.steerQueued(text)));
+          } else if (response.queued === true) {
+            renderer.printSubmissionResult(dim(t.messageQueued(text)));
+          }
+          return response;
+        } catch (err) {
+          renderer.expectInput(null);
+          throw err;
+        }
+      };
+
+      /**
+       * The lines for a request that failed. A message refused as `task_in_progress` met a
+       * server that ignores `steerIfBusy`: an older one, which is worth upgrading.
+       */
+      const errorLines = (err: unknown): string[] => [
+        t.error(err instanceof Error ? err.message : String(err)),
+        ...(err instanceof ApiError && err.code === "task_in_progress"
+          ? [dim(t.chatServerTooOld())]
+          : []),
+      ];
+      const writeError = (err: unknown): void => {
+        out.write(`\n${errorLines(err).join("\n")}\n`);
+      };
+
+      // Typed while a run is followed: sent the same way, never awaited by the prompt.
       const steer = (text: string): void => {
-        void client
-          .request("POST", `/api/sessions/${session.sessionId}/steer`, { text })
-          .then(() => {
-            renderer.printLine(dim(t.steerQueued(text)));
-          })
-          .catch(() => {
-            if (pendingLine) {
-              const resolve = pendingLine;
-              pendingLine = null;
-              resolve(text);
-            } else {
-              queuedPrompt = text;
-            }
-          });
+        postMessage(text).catch((err: unknown) => {
+          for (const line of errorLines(err)) renderer.printSubmissionResult(line);
+        });
+      };
+
+      /**
+       * A run started while the chat waits at its prompt — another surface's, or a message that
+       * waited behind a compaction: the prompt makes way (a half-typed line stays, holding the
+       * output until it is sent) and the waiting askLine hands the run to the main loop.
+       */
+      const onBusy = (): void => {
+        if (state !== "idle" || pendingLine === null) return;
+        state = "running";
+        if (rli.line.length === 0 && !composer.hasPending()) {
+          if (isTTY) {
+            cursorTo(out, 0);
+            clearLine(out, 0);
+          } else {
+            out.write("\n");
+          }
+        }
+        if (rli.line.length > 0 || composer.hasPending()) showSteeringPrompt();
+        syncInputHold();
+        const resolve = pendingLine;
+        pendingLine = null;
+        resolve(BUSY);
       };
 
       rl.on("line", (line) => {
@@ -320,10 +603,27 @@ export function registerChatCommand(program: Command, t: Messages): void {
           resolve(parseApprovalAnswer(line, "allow"));
           return;
         }
-        // running: a non-empty line becomes a steering message for the running Task.
+        // running: a non-empty message becomes a steering message for the running Task, a
+        // paste waiting in the composer included (this Enter sends it whole).
         if (state === "running") {
-          const text = line.trim();
+          // Readline has committed this line and moved the cursor to the next row.
+          steeringVisible = false;
+          const { message } = composer.pushTypedLine(line);
+          if (message === undefined) {
+            if (isTTY && out.isTTY && view?.acceptsSteering) showSteeringPrompt();
+            else {
+              rl.setPrompt(CONT_PROMPT);
+              rl.prompt();
+            }
+            return;
+          }
+          const text = message.trim();
           if (text.length === 0) return;
+          // Leaving: the subscription ends, the run goes on on the server.
+          if (text === "/exit" || text === "/quit") {
+            rl.close();
+            return;
+          }
           steer(text);
         }
       });
@@ -363,6 +663,7 @@ export function registerChatCommand(program: Command, t: Messages): void {
 
       rl.on("close", () => {
         closed = true;
+        markClosed();
         if (pendingLine) {
           const resolve = pendingLine;
           pendingLine = null;
@@ -370,81 +671,240 @@ export function registerChatCommand(program: Command, t: Messages): void {
         }
       });
 
-      const askLine = (): Promise<string | null> =>
+      /** The next line typed at the prompt; null once closed; BUSY when a run starts meanwhile. */
+      const askLine = (): Promise<string | null | typeof BUSY> =>
         new Promise((resolve) => {
           if (closed) {
             resolve(null);
             return;
           }
-          // A line typed in the running->idle race window (steer refused): submit it as this
-          // prompt immediately — the text is already echoed on screen, no re-prompt needed.
-          if (queuedPrompt !== null) {
-            const line = queuedPrompt;
-            queuedPrompt = null;
-            state = "idle";
-            resolve(line);
+          if (view?.busy === true) {
+            resolve(BUSY);
             return;
           }
           state = "idle";
           pendingLine = resolve;
+          // A message whose Session could not be created comes back on a terminal: a multi-line
+          // one waits in the composer like a paste (shown again, under the continuation prompt),
+          // a one-line one goes back into the input line below.
+          if (kept !== null && isTTY && kept.includes("\n")) {
+            composer.pushPaste(kept);
+            out.write(`\n${kept}`);
+            kept = null;
+          }
+          // A paste made while the Task ran and not sent yet stays, under the continuation
+          // prompt: the next Enter sends it as this prompt.
+          if (composer.hasPending()) {
+            out.write("\n");
+            rl.setPrompt(CONT_PROMPT);
+            rl.prompt();
+            return;
+          }
           composer.reset();
-          rli.line = "";
-          rli.cursor = 0;
           out.write("\n");
+          mark("A");
           rl.setPrompt(MAIN_PROMPT);
-          rl.prompt();
+          rl.prompt(true);
+          mark("B");
+          if (kept !== null && isTTY) {
+            const message = kept;
+            kept = null;
+            rl.write(message);
+          }
         });
 
       // Interactive approval prompt: reuses the persistent readline; the tool call is
       // already rendered above via streaming, so it is not re-rendered here.
-      const interactivePrompt = (_tc: OmniMessage<ToolCallPayload>): Promise<ApprovalDecision> =>
+      const interactivePrompt = (_tc: AmspRecord<ToolCallPayload>): Promise<ApprovalDecision> =>
         new Promise((resolve) => {
+          const { line, cursor } = rli;
+          rli.line = "";
+          rli.cursor = 0;
           state = "approving";
           pendingApproval = (decision) => {
             state = "running";
+            rli.line = line;
+            rli.cursor = cursor;
+            // A paste still waiting for Enter holds output again before the screen unlocks
+            // and drains what queued during the question.
+            syncInputHold();
             resolve(decision);
+            if (line.length > 0 || composer.hasPending()) queueMicrotask(showSteeringPrompt);
           };
           rl.setPrompt(t.approvePrompt());
           rl.prompt();
         });
 
-      /**
-       * One server-driven turn: subscribe, POST via `post`, watch to idle. Returns once
-       * the turn (or compaction/goal) has fully settled. Wires this turn's Ctrl-C to
-       * POST /abort exactly once.
-       */
-      const runTurn = async (
-        post: () => Promise<unknown>,
-        watch: { goal?: boolean } = {},
-      ): Promise<void> => {
-        const stream = new SessionStream(client, session.sessionId, t);
+      /** The view of `current`, joined now when the chat has none on it (a Session just created or switched to). */
+      const viewOn = async (current: SessionInfo): Promise<SessionView> => {
+        if (view !== null && view.sessionId === current.sessionId) return view;
+        view?.close();
+        view = null;
+        const { view: joined } = await SessionView.join(viewOptions(current.sessionId));
+        joined.start();
+        view = joined;
+        return joined;
+      };
+
+      /** Runs `body` as this chat's turn on `current`: Ctrl-C POSTs /abort, exactly once. */
+      const asTurn = async <T>(current: SessionView, body: () => Promise<T>): Promise<T> => {
         let aborted = false;
         abortTurn = () => {
           if (aborted) return;
           aborted = true;
           void client
-            .request("POST", `/api/sessions/${session.sessionId}/abort`)
+            .request("POST", `/api/sessions/${current.sessionId}/abort`)
             .catch(() => undefined);
         };
         try {
-          await stream.waitReady();
-          await post();
-          await watchTask(stream, {
-            client,
-            sessionId: session.sessionId,
-            t,
-            renderer,
-            approvalPrompt: interactivePrompt,
-            ...(watch.goal ? { goal: { out } } : {}),
-          });
+          return await body();
         } finally {
           abortTurn = null;
-          stream.close();
         }
+      };
+
+      /**
+       * Until a run ends after `after` runs had (SessionView.untilIdle) — or the chat closes:
+       * `/exit` stops following and leaves the run going.
+       */
+      const runEnds = (current: SessionView, after: number): Promise<void> =>
+        Promise.race([current.untilIdle(after), closing]);
+
+      /**
+       * One request that may start a run — a message, /goal, /compact, /switch-model — then the
+       * run it started, steered or queued behind, followed to its end. `inline` recognizes a
+       * response that settled the request inside the POST (nothing runs for it); the result
+       * says whether a run was followed.
+       */
+      const runTurn = async (
+        post: () => Promise<unknown>,
+        watch: { goal?: boolean; inline?: (response: unknown) => boolean } = {},
+      ): Promise<boolean> => {
+        const current = await viewOn(live());
+        return asTurn(current, async () => {
+          const after = current.runsEnded;
+          current.expectGoal(watch.goal === true);
+          let response: unknown;
+          try {
+            response = await post();
+          } catch (err) {
+            current.expectGoal(false);
+            throw err;
+          }
+          if (watch.inline?.(response)) {
+            current.expectGoal(false);
+            return false;
+          }
+          await runEnds(current, after);
+          return true;
+        });
       };
 
       // Whether this Session already has (or gained) history worth a resume hint.
       let resumable = opts.resume !== undefined;
+
+      /**
+       * `/switch-model <provider> <model_id>`: POST /switch-model through runTurn. A 202
+       * streams like /compact — an ordinary compaction, rendered as any compaction is (none
+       * for a context just compacted) — and the Session is re-read once it ends. A 200 carries
+       * the Session back: it never ran, so it switched inside the request (under a new id when
+       * the server had to rebuild one that left no Trace, which the chat follows). The model
+       * line prints only when the model actually changed, since a failed compaction already
+       * said why it did not. A 409 prints one localized line per refusal code.
+       */
+      const switchModel = async (target: ModelTarget): Promise<void> => {
+        const previous = live();
+        const startedAt = Date.now();
+        let streamed: boolean;
+        let switched: SessionInfo | undefined;
+        try {
+          streamed = await runTurn(
+            () =>
+              client.request("POST", `/api/sessions/${previous.sessionId}/switch-model`, target),
+            // 200 SessionResponse vs 202 TaskCreateResponse: only the former has `session`.
+            {
+              inline: (response) => {
+                switched = (response as { session?: SessionInfo } | null)?.session;
+                return switched !== undefined;
+              },
+            },
+          );
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            const line = switchModelRefusal(err, target, previous.projectId, t);
+            if (line !== null) {
+              out.write(`${line}\n`);
+              return;
+            }
+          }
+          throw err;
+        } finally {
+          renderer.endCompact(Date.now() - startedAt);
+        }
+        if (streamed) resumable = true;
+        const now = switched ?? (await getSessionInfo(client, previous.sessionId));
+        session = now;
+        // Rebuilt under a new id: the chat follows that Session from here.
+        if (now.sessionId !== previous.sessionId) await viewOn(now);
+        if (now.provider !== previous.provider || now.modelId !== previous.modelId) {
+          out.write(
+            `${t.switchModelDone(
+              formatModelLabel(previous.provider, previous.modelId),
+              formatModelLabel(now.provider, now.modelId),
+            )}\n`,
+          );
+        }
+      };
+
+      /**
+       * Creates the Session at the first message, with what `pending` holds — the first write
+       * this chat makes — and pins the held level. Retried by the next message when either
+       * step failed: a Session created whose pin failed stays this chat's, and only the pin is
+       * tried again.
+       */
+      const ensureSession = async (): Promise<SessionInfo> => {
+        let current = session;
+        if (current === null) {
+          const held: PendingSession = pending ?? { workspace: process.cwd() };
+          current = await createServerSession(client, {
+            projectId,
+            agentId,
+            workspace: held.workspace,
+            ...(held.modelId !== undefined
+              ? { modelId: held.modelId, provider: held.provider }
+              : {}),
+            ...(held.approvalMode !== undefined ? { approvalMode: held.approvalMode } : {}),
+          });
+          session = current;
+          pending = null;
+          pinAfterCreate = held.thinkingLevel ?? null;
+        }
+        if (pinAfterCreate !== null) {
+          const level = pinAfterCreate;
+          await pinThinkingLevel(client, current.sessionId, level);
+          current = { ...current, thinkingLevel: level };
+          session = current;
+          pinAfterCreate = null;
+        }
+        return current;
+      };
+
+      /**
+       * The Session a message goes to, created now when it is the first (ensureSession), or
+       * null when that failed: the error is shown and the message kept, offered again at the
+       * next prompt, so a server that was down or a sign-in that lapsed costs no typed text.
+       */
+      const sessionFor = async (message: string): Promise<SessionInfo | null> => {
+        if (session !== null && pinAfterCreate === null) return session;
+        try {
+          return await ensureSession();
+        } catch (err) {
+          out.write(`\n${t.error(err instanceof Error ? err.message : String(err))}\n`);
+          out.write(`${dim(t.chatMessageKept())}\n`);
+          kept = message;
+          return null;
+        }
+      };
 
       // The copy-pastable resume command for one Session: includes this run's Project /
       // Agent options so it works as-is.
@@ -454,25 +914,55 @@ export function registerChatCommand(program: Command, t: Messages): void {
         (opts.agentId ? ` --agent-id ${opts.agentId}` : "");
 
       try {
+        // The resumed Session's view draws the run under way, if any, and follows from here.
+        view?.start();
         for (;;) {
           const line = await askLine();
           if (line === null) break;
-          const text = line.trim();
+          if (line === BUSY) {
+            // A run this chat did not start (still under way when it resumed, or another
+            // surface's): followed like one of its own.
+            const current = view;
+            if (current === null) continue;
+            state = "running";
+            mark("C");
+            let failed = false;
+            try {
+              await asTurn(current, () => runEnds(current, current.runsEnded));
+            } catch (err) {
+              failed = true;
+              writeError(err);
+            } finally {
+              state = "idle";
+              mark("D", failed ? 1 : 0);
+            }
+            continue;
+          }
+          let text = line.trim();
+          // A message that was not sent goes again on an empty line where it could not be put
+          // back into the input line (a pipe); a non-empty line replaces it.
+          if (text.length === 0 && kept !== null) text = kept;
+          kept = null;
           if (text === "/exit" || text === "/quit") break;
           if (text.length === 0) continue;
 
           // Instant local commands (no Task runs, state stays idle). Typed mid-run they
-          // are steering text.
+          // are steering text. Before the first message they change what the Session is
+          // created with.
           if (text === "/thinking" || text.startsWith("/thinking ")) {
             const parsed = parseThinkingCommand(text);
             if (!parsed.ok) {
               out.write(`${t.error(t.thinkingInvalid(parsed.value))}\n`);
             } else if (parsed.level === null) {
               out.write(`${t.thinkingCurrent(sessionThinkingLevel())}\n`);
+            } else if (session === null) {
+              if (pending !== null) pending.thinkingLevel = parsed.level;
+              out.write(`${t.thinkingHeld(parsed.level)}\n`);
             } else {
               try {
                 await pinThinkingLevel(client, session.sessionId, parsed.level);
                 session = { ...session, thinkingLevel: parsed.level };
+                pinAfterCreate = null;
                 out.write(`${t.thinkingSet(parsed.level)}\n`);
               } catch (err) {
                 out.write(`${t.error(err instanceof Error ? err.message : String(err))}\n`);
@@ -480,24 +970,84 @@ export function registerChatCommand(program: Command, t: Messages): void {
             }
             continue;
           }
+          let switchTarget: ModelTarget | null = null;
+          if (text === "/switch-model" || text.startsWith("/switch-model ")) {
+            const parsed = parseSwitchModelCommand(text);
+            if (!parsed.ok) {
+              out.write(`${t.error(t.switchModelUsage())}\n`);
+              continue;
+            }
+            if (parsed.target === null) {
+              out.write(`${t.switchModelCurrent(modelLabel())}\n`);
+              continue;
+            }
+            if (session === null) {
+              // Nothing to switch yet: the Session created at the first message runs on it, and
+              // the server checks it then.
+              if (pending !== null) {
+                pending.provider = parsed.target.provider;
+                pending.modelId = parsed.target.modelId;
+              }
+              out.write(
+                `${t.switchModelHeld(formatModelLabel(parsed.target.provider, parsed.target.modelId))}\n`,
+              );
+              continue;
+            }
+            switchTarget = parsed.target;
+          }
           if (text === "/verbose") {
             verbose = !verbose;
             renderer.setCollapseToolOutput(!verbose);
             out.write(`${verbose ? t.verboseOn() : t.verboseOff()}\n`);
             continue;
           }
+          if ((text === "/compact" || text === "/clear") && session === null) {
+            out.write(`${t.chatNoConversation()}\n`);
+            continue;
+          }
+          if (text === "/clear") {
+            // Start over: the next message creates a brand-new blank Session on the same
+            // Workspace and model, pinned to the same level (whether it came from --thinking,
+            // /thinking or the calling session's context). Nothing is created now. The old
+            // Session stays on the server (resumable), so its resume command is printed first.
+            const previous = live();
+            composerModes.clear();
+            const level = previous.thinkingLevel ?? pinAfterCreate ?? undefined;
+            if (resumable) out.write(`${dim(t.resumeHint(resumeCommand(previous.sessionId)))}\n`);
+            pending = {
+              workspace: previous.workspace,
+              modelId: previous.modelId,
+              provider: previous.provider,
+              approvalMode: previous.approvalMode,
+              ...(level !== undefined ? { thinkingLevel: level } : {}),
+            };
+            session = null;
+            pinAfterCreate = null;
+            view?.close();
+            view = null;
+            renderer = newRenderer();
+            resumable = false;
+            out.write(`${t.clearDone()}\n`);
+            continue;
+          }
 
           state = "running";
+          mark("C");
+          let failed = false;
+          // What a Session this message creates is created with, for the catch below to put back.
+          const unstarted: {
+            pending: PendingSession | null;
+            pinAfterCreate: ThinkingLevelName | null;
+          } | null = session === null ? { pending, pinAfterCreate } : null;
           try {
             if (text === "/compact") {
               // Proactive context compaction: POST /compact and render its paired events
               // from the stream; a 409 (nothing to compact / just compacted) prints one
               // line of feedback. endCompact settles the renderer's counters afterwards.
               const startedAt = Date.now();
+              const sessionId = live().sessionId;
               try {
-                await runTurn(() =>
-                  client.request("POST", `/api/sessions/${session.sessionId}/compact`),
-                );
+                await runTurn(() => client.request("POST", `/api/sessions/${sessionId}/compact`));
                 resumable = true;
               } catch (err) {
                 if (err instanceof ApiError && err.status === 409) {
@@ -508,69 +1058,99 @@ export function registerChatCommand(program: Command, t: Messages): void {
               } finally {
                 renderer.endCompact(Date.now() - startedAt);
               }
-            } else if (text === "/clear") {
-              // Start over with a brand-new blank Session on the same Workspace and model.
-              // The old Session stays on the server (resumable), so its resume command is
-              // printed first. The new Session is created before the old one is dropped: a
-              // failure keeps the current conversation intact.
-              const next = await createServerSession(client, {
-                projectId,
-                agentId,
-                workspace: session.workspace,
-                modelId: session.modelId,
-                provider: session.provider,
-                approvalMode: session.approvalMode,
-              });
-              // Carry the current session's pinned thinking level over (whether it came
-              // from --thinking or from the calling session's context).
-              const pin = session.thinkingLevel;
-              if (pin) await pinThinkingLevel(client, next.sessionId, pin);
-              if (resumable) out.write(`${dim(t.resumeHint(resumeCommand(session.sessionId)))}\n`);
-              session = pin ? { ...next, thinkingLevel: pin } : next;
-              renderer = new StreamRenderer(out, t, { collapseToolOutput: !verbose });
-              resumable = false;
-              out.write(`${t.clearDone()}\n`);
+            } else if (switchTarget !== null) {
+              await switchModel(switchTarget);
             } else if (text === "/goal" || text.startsWith("/goal:") || text.startsWith("/goal ")) {
               // Goal mode: one POST drives the whole loop server-side; Ctrl-C aborts the
-              // entire goal.
+              // entire goal. A malformed one creates no Session.
               const parsed = parseGoalCommand(text);
               if (!parsed.ok) {
                 const message =
                   parsed.reason === "budget" ? t.goalBudgetInvalid(parsed.value) : t.goalUsage();
                 out.write(`${t.error(message)}\n`);
               } else {
-                resumable = true;
-                await runTurn(
-                  () =>
-                    client.request("POST", `/api/sessions/${session.sessionId}/tasks`, {
-                      input: [{ type: "text", text: parsed.objective }],
-                      goal: { budget: parsed.budget },
-                    }),
-                  { goal: true },
-                );
+                const current = await sessionFor(text);
+                if (current === null) {
+                  failed = true;
+                } else {
+                  resumable = true;
+                  // The goal's echo is its objective, which the typed /goal line holds.
+                  renderer.expectInput(parsed.objective);
+                  await runTurn(
+                    () =>
+                      client.request("POST", `/api/sessions/${current.sessionId}/tasks`, {
+                        input: [{ type: "text", text: parsed.objective }],
+                        goal: { budget: parsed.budget },
+                      }),
+                    { goal: true },
+                  );
+                }
               }
             } else {
-              resumable = true;
-              await runTurn(() =>
-                client.request("POST", `/api/sessions/${session.sessionId}/tasks`, {
-                  input: [{ type: "text", text }],
-                }),
+              const mode = await composerModeCommand(
+                client,
+                session?.projectId ?? projectId,
+                session?.agentId ?? agentId,
+                text,
               );
+              if (mode) {
+                const enabled = mode.body.length > 0 || !composerModes.has(mode.name);
+                if (enabled) composerModes.add(mode.name);
+                else composerModes.delete(mode.name);
+                out.write(`${t.composerModeState(mode.command, enabled)}\n`);
+                if (!mode.body) continue;
+                text = mode.body;
+              }
+              const current = await sessionFor(text);
+              if (current === null) {
+                failed = true;
+              } else {
+                resumable = true;
+                await runTurn(() => postMessage(text, [...composerModes]));
+              }
             }
           } catch (err) {
-            out.write(`\n${t.error(err instanceof Error ? err.message : String(err))}\n`);
+            failed = true;
+            writeError(err);
+            // The server refused the first message of the Session this message just created (no
+            // goal plugin, no model credential): that Session never ran and never will, and left
+            // on the server it is an empty conversation in every Web sidebar. It goes, and the
+            // message is kept for the next one, the way a failed create keeps it. A network error
+            // or a 5xx keeps the Session: the request may have reached it, and a resend goes there.
+            if (
+              unstarted !== null &&
+              session !== null &&
+              err instanceof ApiError &&
+              err.status >= 400 &&
+              err.status < 500
+            ) {
+              const refused = session.sessionId;
+              view?.close();
+              view = null;
+              await client.request("DELETE", `/api/sessions/${refused}`).catch(() => undefined);
+              session = null;
+              ({ pending, pinAfterCreate } = unstarted);
+              resumable = false;
+              kept = text;
+              out.write(`${dim(t.chatMessageKept())}\n`);
+            }
           } finally {
             state = "idle";
+            mark("D", failed ? 1 : 0);
           }
         }
       } finally {
+        // Only the subscription ends: a run under way goes on on the server.
+        view?.close();
         rl.close();
         cleanup();
         process.removeListener("exit", cleanup);
         // On exit, print a dimmed resume command example; skipped when the Session has
-        // no history yet (nothing to resume). The Session itself lives on the server.
-        if (resumable) {
-          out.write(`${dim(t.resumeHint(resumeCommand(session.sessionId)))}\n`);
+        // no history yet (nothing to resume), and when there is no Session at all. The
+        // Session itself lives on the server.
+        if (resumable && session !== null) {
+          // Through the renderer, which ends a line a run left open (`/exit` mid-reply).
+          renderer.printLine(dim(t.resumeHint(resumeCommand(session.sessionId))));
         }
       }
     });
@@ -585,5 +1165,31 @@ function clearCurrentLine(rl: Interface, rli: RlInternals, out: NodeJS.WritableS
   } else {
     out.write("\r\x1b[K");
     rl.prompt(true);
+  }
+}
+
+/** `penguin chat`. */
+@Component({
+  contributes: {
+    "CliCommandsModule.commands": [
+      {
+        id: "cli.chat",
+        key: "chat",
+        summary: {
+          en: "Open the interactive REPL",
+          zh: "打开交互式 REPL",
+        },
+      },
+    ],
+  },
+})
+export class ChatCommand {
+  @Bind("cli.chat") command!: CliCommandCode<Messages>;
+  setup() {
+    this.command = {
+      register: (command, ctx) => {
+        registerChatCommand(node(command), ctx.messages);
+      },
+    };
   }
 }

@@ -1,6 +1,6 @@
 ---
 name: penguin-harness-manual-test
-description: Use when standing PenguinHarness up to try a change by hand — launching the Web App, the desktop shell, the landing page or the docs site to click through it, screenshot it, or reproduce a report. Covers the four dev entry points and their ports, which data root each writes to, and the four ways a healthy setup looks broken.
+description: Use when standing PenguinHarness up to try a change by hand — launching the Web App, the desktop shell, the landing page, the docs site or the component gallery to click through it, screenshot it, or reproduce a report. Covers the dev entry points and their ports, which data root each writes to, and the four ways a healthy setup looks broken.
 ---
 
 # Standing PenguinHarness up to test by hand
@@ -14,13 +14,17 @@ workspace deps); `pnpm desktop` runs a full `pnpm -r build`, so it is slow to st
 | --- | --- | --- |
 | `pnpm dev` | http://localhost:7365 | `~/.penguin/dev-data` |
 | `pnpm desktop` | its own window | `~/.penguin/dev-data` |
+| installed app, launched with `--dev` | its own window | `~/.penguin/dev-data` |
 | `pnpm dev:landing` | http://localhost:7366 | none (static) |
 | `pnpm dev:docs` | http://localhost:7367 | none (static) |
+| `pnpm dev:gallery` | http://localhost:7372 | none (static) |
 
 Other fixed ports (`packages/core/src/internal/ports.ts`): 7364 installed server, 7368 dev backend,
 7369 `pnpm penguin web` (data root `~/.penguin/dev-data-cli` — its own, so it can serve while an
 Agent it hosts runs `pnpm dev`; the lock is per root). On a shared box, `ss -tln` before assuming
-one is free; `PORT=` inline moves it.
+one is free; `PORT=` inline moves it. The gallery's port is strict — a busy 7372 fails instead of
+drifting, because quoted gallery links and `pnpm --filter @prismshadow/penguin-ui-gallery shots`
+name it.
 
 The user's installed app, server and CLI all use `~/.penguin/data` — their real Agents, Sessions
 and keys. Never point a dev run there. Both surfaces print the root they took (`Data root: …`,
@@ -80,11 +84,9 @@ them the URL and wait. A restart prints a fresh one, so it is recoverable, but o
 them. Being blocked here is an acceptable outcome: report how far you got and what stayed
 unverified rather than guessing.
 
-**Under `pnpm dev` the printed link carries the wrong port.** `index.ts` builds it as
-`http://<host>:<port>/api/auth/claim?token=…` from the server's own listener, which in dev is the
-backend on 7368 — but the App is Vite on 7365, and Vite is what serves the page the redirect lands
-on. Swap the port before handing the link over: `http://localhost:7365/api/auth/claim?token=…`.
-The token is the same either way; only the origin that ends up holding the cookie changes.
+**Under `pnpm dev` the printed link points at Vite's 7365**, where the App is: `pnpm dev` passes
+`PENGUIN_DEV_APP_PORT=7365` to the backend. `pnpm dev:server` on its own prints the backend's 7368,
+which serves the last `packages/web` build.
 
 ## Editing while it runs
 

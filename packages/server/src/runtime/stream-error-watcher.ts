@@ -13,13 +13,18 @@
  * - `fatal` → unexpected (`llm_fatal`): a definitive rejection (provider 4xx, credentials,
  *   fast mode on a model without a fast tier) the engine never retries; the run stopped on
  *   it and only a human changing config or credentials can fix it.
- * - `retryable` → depends on whether the retry ladder carried it:
+ * - `retryable` (a response cut off at its output cap, `output_truncated`, included) → depends
+ *   on whether the retry ladder carried it:
  *     - another attempt followed (a `request_begin` resolved the pending record) → expected
  *       (`llm_retried`): recorded for the record, not raised at an operator;
  *     - nothing followed but the end of the run (an `abort`, or close) → unexpected
  *       (`llm_failed`): the retries did not recover it, the user lost the turn, needs a human.
  * - `aborted` / `completed` are not recorded (the former is a user-initiated interrupt,
  *   not an error).
+ * A refused request the engine hands off ends `retryable` (`retry_in_ms: 0`) and resolves as
+ * `llm_retried` at the next context's first request; the hand-off is its `compaction_end`'s row.
+ * A compaction's own requests (inside its span) are not read here: its `compaction_end` speaks
+ * for them (source = `compaction`, below).
  *
  * The message uses the real reason: `request_end` carries the error detail on
  * non-completed statuses (`error_message`, from LLMOutcome), and the `abort` event's reason is
@@ -38,17 +43,19 @@
  * Pending state is bucketed by origin: subagent messages interleave with the parent
  * session's (even more so with parallel subagents), and mixing them up would misattribute.
  *
- * Environment (source = `environment`): reads `tool_call_output`'s stop_reason —
- * `fatal` (and the legacy failed/timeout spellings) → expected (the error is fed back to
- * the model, and the Agent adjusts on its own; `aborted` is denial/interruption, not
- * recorded). Exactly one shape is
- * dropped: a command tool's ordinary non-zero exit, which is how a shell command reports
- * information rather than a fault — see isOrdinaryCommandExit; the same tools' environment
- * faults (killed by a signal, spawn failure, tool timeout) still record.
+ * Environment (source = `environment`): reads `tool_call_output`'s `status` —
+ * `fatal` → expected (the error is fed back to the model, and the Agent adjusts on its own;
+ * `aborted` is a denial or an interruption, not recorded). A command's exit status is not among
+ * them: core records a command that ran as `completed` whatever its exit code or signal (the
+ * status is the output's last note), so only the command tools' own faults — a spawn failure, a
+ * tool timeout — reach this table.
  * `tool_call_output` only has tool_call_id, no tool name, so `tool_call_id → tool name`
  * is cached (tool_call always arrives before its output), and the tool name is written
- * into code (`tool_failed:exec_command`) — so the stats dashboard's "most common error
+ * into code (`tool_fatal:exec_command`) — so the stats dashboard's "most common error
  * code" and the error table can show at a glance which tool failed.
+ * Inside a compaction span, a `fatal` output for a call that never reached an
+ * `approval_decision` is the harness refusing it and is not recorded; an approved call that
+ * then failed still is.
  *
  * **Attribution (ctx) is recorded against the session that actually produced the error,
  * not always the parent Session**: a subagent's LLM failures and tool failures also flow
@@ -65,9 +72,15 @@
  */
 import { isEventMessage, isModelMessage, isSessionMeta } from "@prismshadow/penguin-core";
 import path from "node:path";
-import type { OmniMessage, SessionMetaMessage, StopReason } from "@prismshadow/penguin-core";
+import type {
+  AmspRecord,
+  SessionMetaMessage,
+  StopReason,
+  ToolStatus,
+} from "@prismshadow/penguin-core";
 import { MESSAGE_MAX } from "./error-recorder.js";
-import type { ErrorContext, ErrorKind, ErrorSink } from "./error-recorder.js";
+import type { ErrorContext, ErrorKind } from "@prismshadow/penguin-library-observability";
+import type { ErrorSink } from "./error-recorder.js";
 
 /** Cap on the tool-name cache (bounded, to prevent unbounded growth over a long run; over the limit, evicts the oldest by registration order). */
 export const TOOL_NAMES_MAX = 1000;
@@ -125,59 +138,8 @@ const LLM_RETRIED: FailureSpec = {
   text: "LLM request failed (the engine reconnects and retries).",
 };
 
-/** Recorded tool failure states (`aborted` = denial/interruption, not an error): `fatal` is the live spelling, failed/timeout the legacy Trace ones. */
-type ToolFailure = "fatal" | "failed" | "timeout";
-
 function isLlmFailure(s: unknown): s is LlmFailure {
   return s === "retryable" || s === "fatal";
-}
-
-function isToolFailure(s: unknown): s is ToolFailure {
-  return s === "fatal" || s === "failed" || s === "timeout";
-}
-
-/**
- * The command tools. Both funnel their exit status through core's `resultForExit`, which maps
- * *any* non-zero exit to `failed` — and a non-zero exit is how shell commands return
- * information, not a fault: `grep` exits 1 when nothing matches, `test -f` when the file is
- * absent, `diff` when files differ. Recording those made the cost center's error table mostly a
- * log of ordinary Agent work, burying the real errors and eating the row cap that exists to
- * protect them. (Only the row cap: the recorder's dedup key carries the error code, so this
- * noise could ever have crowded out only *itself*.) The Agent sees the failure in the tool
- * output and adjusts — nothing about it needs a human.
- *
- * Both belong here: `input_command` is how a backgrounded `exec_command` is polled for its
- * eventual exit, so covering only one would record the *same* command's non-zero exit when it
- * finishes in the background and drop it when it finishes in the foreground.
- */
-const COMMAND_TOOLS: ReadonlySet<string> = new Set(["exec_command", "input_command"]);
-
-/**
- * `resultForExit`'s terminal marker for an ordinary non-zero exit. Anchored to the end because
- * the marker is a `note`, which Environment appends after the (possibly truncated) output — a
- * command's own stdout may contain anything, including this text.
- */
-const ORDINARY_EXIT_NOTE = /\[exit code: [^\]\n]*\]\s*$/;
-
-/**
- * Whether a command-tool failure is just an ordinary non-zero exit — the one failure shape the
- * error table is better off without (see COMMAND_TOOLS).
- *
- * The discrimination is by note rather than by tool name, because `failed` from these tools is
- * not only "the command exited non-zero": it also covers termination by signal (an OOM kill, a
- * segfault), a spawn failure (nonexistent workdir, EMFILE, an unresolvable shell), a missing
- * command session manager, and a tool timeout. Those are config/environment faults — the
- * recorder's own "needs a human" category — and no amount of Agent self-correction resolves
- * them, so they must keep landing in the table. `resultForExit` writes the exit code as the
- * output's last note, which tells the two apart precisely.
- *
- * An unknown name (tool_call evicted from the cache, or never seen) still qualifies: only these
- * two tools ever emit that marker, so dropping it beats recording a nameless
- * `tool_failed:unknown` for exactly the noise this exists to remove.
- */
-function isOrdinaryCommandExit(name: string | undefined, output: string): boolean {
-  if (name !== undefined && !COMMAND_TOOLS.has(name)) return false;
-  return ORDINARY_EXIT_NOTE.test(output);
 }
 
 /** A user-interrupt abort message (core's `aborted by user` / `aborted during …`): not a failure reason. */
@@ -186,14 +148,14 @@ function isUserAbortReason(reason: string): boolean {
 }
 
 /** The session a message belongs to (last origin element; empty string for the main session) — both pending state and the tool-name cache are bucketed by it. */
-function originKey(msg: OmniMessage): string {
+function originKey(msg: AmspRecord): string {
   const origin = msg.origin;
   return origin && origin.length > 0 ? origin[origin.length - 1]! : "";
 }
 
 /**
  * Take the **tail** of the tool output (not the head) as the message: core appends the
- * failure reason (`[tool error] …` / `[tool timeout: …]` / exit code) at the end of the
+ * failure reason (`[tool error] …` / `[tool timeout: …]` / `[spawn error: …]`) at the end of the
  * output, so truncating from the head would leave only a chunk of normal stdout and
  * drop the reason.
  */
@@ -213,6 +175,10 @@ export class StreamErrorWatcher {
   private readonly toolNames = new Map<string, string>();
   /** Subagent identity: origin → that subagent's `{agentId, sessionId}` (see the file header's attribution section). */
   private readonly originCtx = new Map<string, { agentId: string; sessionId: string }>();
+  /** Sessions (by origin key) inside a compaction span (see the file header). */
+  private readonly compacting = new Set<string>();
+  /** Compaction-span calls (`origin \0 tool_call_id`) awaiting an approval decision. */
+  private readonly unapproved = new Set<string>();
 
   constructor(
     private readonly errors: ErrorSink,
@@ -220,7 +186,7 @@ export class StreamErrorWatcher {
   ) {}
 
   /** Consume one outgoing message; messages irrelevant to this watcher are a no-op. */
-  observe(msg: OmniMessage): void {
+  observe(msg: AmspRecord): void {
     if (isSessionMeta(msg)) {
       this.registerOrigin(msg);
       return;
@@ -238,6 +204,8 @@ export class StreamErrorWatcher {
     this.pending.clear();
     this.toolNames.clear();
     this.originCtx.clear();
+    this.compacting.clear();
+    this.unapproved.clear();
   }
 
   // —— Attribution (see file header) ——
@@ -279,7 +247,7 @@ export class StreamErrorWatcher {
 
   // —— LLM ——
 
-  private observeLlm(msg: OmniMessage): void {
+  private observeLlm(msg: AmspRecord): void {
     const p = msg.payload as {
       type?: string;
       status?: StopReason;
@@ -289,8 +257,21 @@ export class StreamErrorWatcher {
       retry_in_ms?: number;
     };
     const key = originKey(msg);
+    if (p.type === "compaction_begin") {
+      this.compacting.add(key);
+      return;
+    }
     if (p.type === "compaction_end") {
+      this.compacting.delete(key);
       this.observeCompactionEnd(msg, key);
+      return;
+    }
+    if (p.type === "approval_decision") {
+      const id = (msg.payload as { tool_call_id?: unknown }).tool_call_id;
+      if (typeof id === "string") this.unapproved.delete(`${key}\0${id}`);
+      return;
+    }
+    if ((p.type === "request_end" || p.type === "request_begin") && this.compacting.has(key)) {
       return;
     }
     if (p.type === "request_end") {
@@ -377,39 +358,68 @@ export class StreamErrorWatcher {
   }
 
   /**
-   * A failed compaction becomes its own error record (source = `compaction`) — a compaction
-   * is an ordinary LLM request whose failures (unusable summary and transport alike) core
-   * retries under the standard budget, so a `failed` end means the retries ran out
-   * (issue #170). This is the single record a failed compaction produces: the compaction
-   * request's own request_begin/request_end pair is written to Trace only and never reaches
-   * this stream, so the llm-source records above cannot double-count it. `completed` is not
-   * an error and `aborted` is a user interrupt — neither is recorded. kind is unexpected for
-   * the same reason `llm_failed` is: the budget is exhausted, and while the original context
-   * is kept, the trigger still holds — the session keeps re-entering compaction until a
-   * human changes something. The message carries the attempts and the last error detail
-   * (compaction_end's share of the RetryDetail block) so the cost center shows what failed.
+   * A compaction's outcome as its own error record (source = `compaction`), the one record for
+   * all of its requests (see the file header). The codes stay apart so the short-window dedup on
+   * `(source, code, Project)` never folds one into another:
+   * - `completed` with the error pair: `compaction_degraded`, expected — no full summary, but the
+   *   run carried on; with `error_code` `rejected`, `context_refused`, expected — usually the
+   *   configured window is larger than the one the provider enforces.
+   * - `fatal` (the next context could not be opened), and an older core's abandoned `retryable`
+   *   / `failed` (issue #170): `compaction_failed`, unexpected — the trigger still holds, so the
+   *   Session re-enters compaction until a human changes something.
+   * - A full summary and `aborted` are not errors.
+   * The message carries the attempts and the error detail (compaction_end's share of RetryDetail).
    */
-  private observeCompactionEnd(msg: OmniMessage, key: string): void {
+  private observeCompactionEnd(msg: AmspRecord, key: string): void {
     const p = msg.payload as {
       mode?: string;
       reason?: string;
       status?: StopReason;
       attempt?: number;
+      error_code?: string;
       error_message?: string;
     };
-    // Abandoned (retryable — made up at the next trigger) and fatal ends both record;
-    // legacy Traces spell the abandoned case "failed".
     const status = p.status as string | undefined;
-    if (status !== "retryable" && status !== "fatal" && status !== "failed") return;
+    const mode = p.mode ?? "summarize";
     const attempts =
       typeof p.attempt === "number" && p.attempt > 0
         ? ` after ${p.attempt} attempt${p.attempt === 1 ? "" : "s"}`
         : "";
-    const detail =
-      typeof p.error_message === "string" && p.error_message ? `: ${p.error_message}` : "";
+    const detail = (text: unknown): string =>
+      typeof text === "string" && text !== "" ? `: ${text}` : "";
+    if (status === "completed") {
+      // Either half of the pair marks the completion degraded — the same test replay applies.
+      if (p.error_code === undefined && p.error_message === undefined) return;
+      if (p.error_code === "rejected") {
+        this.errors.record({
+          source: "compaction",
+          err: `the provider refused a request on this context${detail(p.error_message)}; it was handed off to a new context from its Trace. Too little room was left under the model's window: check the model's context_window or lower compaction.max_context_length.`,
+          ctx: this.ctxFor(key),
+          code: "context_refused",
+          kind: "expected",
+        });
+        return;
+      }
+      this.errors.record({
+        source: "compaction",
+        err: `${mode} compaction completed without a full summary${attempts}${detail(p.error_message || p.error_code)}; the next context opens with a Trace hand-off note.`,
+        ctx: this.ctxFor(key),
+        code: "compaction_degraded",
+        kind: "expected",
+      });
+      return;
+    }
+    let err: string;
+    if (status === "fatal") {
+      err = `${mode} compaction failed${attempts}${detail(p.error_message)}; the next context could not be opened; original context kept.`;
+    } else if (status === "retryable" || status === "failed") {
+      err = `${mode} compaction failed${attempts}${detail(p.error_message)}; trigger ${p.reason ?? "unknown"}, original context kept.`;
+    } else {
+      return;
+    }
     this.errors.record({
       source: "compaction",
-      err: `${p.mode ?? "summarize"} compaction failed${attempts}${detail}; trigger ${p.reason ?? "unknown"}, original context kept.`,
+      err,
       ctx: this.ctxFor(key),
       code: "compaction_failed",
       kind: "unexpected",
@@ -418,13 +428,13 @@ export class StreamErrorWatcher {
 
   // —— Environment (tool execution) ——
 
-  private observeTool(msg: OmniMessage): void {
+  private observeTool(msg: AmspRecord): void {
     const p = msg.payload as {
       type?: string;
       name?: string;
       output?: string;
       tool_call_id?: string;
-      stop_reason?: StopReason;
+      status?: ToolStatus;
     };
     if (typeof p.tool_call_id !== "string") return;
     const origin = originKey(msg); // The session that made this call (both attribution and the tool-name cache are bucketed by it)
@@ -438,21 +448,28 @@ export class StreamErrorWatcher {
         const oldest = this.toolNames.keys().next().value;
         if (oldest !== undefined) this.toolNames.delete(oldest);
       }
+      if (this.compacting.has(origin)) {
+        this.unapproved.add(key);
+        if (this.unapproved.size > TOOL_NAMES_MAX) {
+          const oldest = this.unapproved.values().next().value;
+          if (oldest !== undefined) this.unapproved.delete(oldest);
+        }
+      }
       return;
     }
     if (p.type !== "tool_call_output") return;
 
     const name = this.toolNames.get(key);
     this.toolNames.delete(key); // This call has settled: dequeue it, the cache only keeps in-flight calls
-    if (!isToolFailure(p.stop_reason)) return; // completed / aborted (denial, user interrupt) are not errors
+    const refused = this.unapproved.delete(key);
+    if (p.status !== "fatal" || refused) return; // completed / aborted (a denial, an interruption) are not errors
     const output = p.output ?? "";
-    if (isOrdinaryCommandExit(name, output)) return; // a shell's exit status is information, not a fault
     this.errors.record({
       source: "environment",
       err: toolFailureText(output),
       ctx: this.ctxFor(origin),
       // The tool name goes into code: so the stats dashboard's "most common error code" and table can show which tool failed.
-      code: `tool_${p.stop_reason}:${name ?? "unknown"}`,
+      code: `tool_fatal:${name ?? "unknown"}`,
       kind: "expected",
     });
   }

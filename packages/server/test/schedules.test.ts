@@ -1,18 +1,34 @@
 /**
  * Integration tests for the schedule routes: CRUD and permissions (any member can read, only the owner can
  * modify, outsiders get 404), 400 validation, 409 on name collision, hand-edited
- * invalid files landing in invalidFiles, expired one-shot tasks marked missed
- * during reconciliation, and the on-disk file shape.
+ * invalid files landing in invalidFiles, and the on-disk file shape.
+ *
+ * - A write that could never fire — a one-shot whose start_at is past, or a task whose end_at is
+ *   past — is refused with 400 on POST and PUT, and nothing is written.
+ * - Settled tasks are archived into schedule/expired/: absent from the agent and Project listings
+ *   and from the agent card's scheduleCount.
+ * - A task that names no model runs on the Project's default: in a Project with none it is refused
+ *   with 400 `no_default_model`, and nothing is written, while one naming its model is created.
+ * - A schedule's creator is the person who saved it with their own sign-in: one saved with the
+ *   local API token (an Agent's shell), a file found on disk, and a person's schedule edited on
+ *   disk since have none; the person's next save names them again.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { scheduleDir } from "@prismshadow/penguin-core";
-import type { ProjectCreateResponse, ScheduleItem, SchedulesResponse } from "../src/api/types.js";
-import { apiClient, createTestApp, provisionUser } from "./helpers.js";
+import type {
+  AgentsResponse,
+  ProjectCreateResponse,
+  ProjectSchedulesResponse,
+  ScheduleItem,
+  SchedulesResponse,
+} from "../src/api/types.js";
+import { apiClient, createTestApp, provisionUser, tokenClient } from "./helpers.js";
 import type { TestApp } from "./helpers.js";
 
 const FUTURE = "2099-01-01T09:00:00Z";
+const PAST = "2020-01-01T00:00:00Z";
 
 describe("schedules api", () => {
   let t: TestApp;
@@ -38,9 +54,38 @@ describe("schedules api", () => {
     expect(
       (await owner.post(`/api/projects/${projectId}/members`, { userId: "member_b" })).status,
     ).toBe(201);
+    // The default its owner chose (a new Project starts with none).
+    expect(
+      (
+        await owner.put(`/api/projects/${projectId}/models/default`, {
+          provider: "deepseek",
+          modelId: "deepseek-flash",
+        })
+      ).status,
+    ).toBe(200);
   });
   afterEach(async () => {
     await t.cleanup();
+  });
+
+  it("refuses a task naming no model while the Project has no default, and takes one naming its model", async () => {
+    const other = (await (
+      await owner.post("/api/projects", { projectId: "owner_a-bare", name: "no default yet" })
+    ).json()) as ProjectCreateResponse;
+    const bare = `/api/projects/${other.project.projectId}/agents/default_agent/schedules`;
+    const body = { name: "daily", prompt: "Write the report", enabled: true, startAt: FUTURE };
+    const refused = await owner.post(bare, body);
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "no_default_model",
+    );
+    expect(((await (await owner.get(bare)).json()) as SchedulesResponse).schedules).toEqual([]);
+    const named = await owner.post(bare, {
+      ...body,
+      provider: "deepseek",
+      modelId: "deepseek-flash",
+    });
+    expect(named.status).toBe(201);
   });
 
   it("POST creates (owner only) and lands TOML on disk; GET list and single item; DELETE cleans up", async () => {
@@ -166,21 +211,138 @@ describe("schedules api", () => {
     expect(list.invalidFiles).toEqual([]);
   });
 
-  it("hand-edited files: invalid ones land in invalidFiles; expired one-shots are marked missed during reconciliation", async () => {
+  it("hand-edited files: invalid ones land in invalidFiles; a valid one is listed with no creator", async () => {
     const dir = scheduleDir(t.root, projectId, "default_agent");
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, "broken.toml"), "not = toml =", "utf8");
     await fs.writeFile(
-      path.join(dir, "stale.toml"),
-      `prompt = "s"\nenabled = true\nstart_at = "2020-01-01T00:00:00Z"\n`,
+      path.join(dir, "hand.toml"),
+      `prompt = "h"\nenabled = true\nstart_at = "${FUTURE}"\n`,
       "utf8",
     );
     const list = (await (await owner.get(base)).json()) as SchedulesResponse;
     expect(list.invalidFiles.map((f) => f.name)).toEqual(["broken"]);
-    const stale = list.schedules.find((s) => s.name === "stale");
-    expect(stale?.status).toBe("missed");
-    // For a hand-edited file, the creator falls back to the Project owner.
-    expect(stale?.creatorUserId).toBe("owner_a");
+    expect(list.schedules.map((s) => [s.name, s.status, s.creatorUserId])).toEqual([
+      // A file found on disk vouches for nobody: no creator, so its runs are driven by nobody.
+      ["hand", "active", undefined],
+    ]);
+  });
+
+  it("a schedule saved with the local API token, or edited on disk since a person saved it, has no creator", async () => {
+    const body = { prompt: "p", enabled: true, startAt: FUTURE, period: "30m" };
+    const agent = tokenClient(t.app, t.deps.authService.localApiToken()!);
+    const own = "/api/projects/default_project/agents/default_agent/schedules";
+    // A new Project has no default model, so the schedule names its own.
+    const byToken = await agent.post(own, {
+      ...body,
+      name: "by-agent",
+      provider: "deepseek",
+      modelId: "deepseek-flash",
+    });
+    expect(byToken.status).toBe(201);
+    expect(((await byToken.json()) as ScheduleItem).creatorUserId).toBeUndefined();
+
+    const saved = await owner.post(base, { ...body, name: "job" });
+    expect(((await saved.json()) as ScheduleItem).creatorUserId).toBe("owner_a");
+    const file = path.join(scheduleDir(t.root, projectId, "default_agent"), "job.toml");
+    const raw = await fs.readFile(file, "utf8");
+    await fs.writeFile(file, raw.replace('prompt = "p"', 'prompt = "something else"'), "utf8");
+    const edited = (await (await owner.get(base)).json()) as SchedulesResponse;
+    expect(edited.schedules.map((s) => [s.name, s.creatorUserId])).toEqual([["job", undefined]]);
+
+    const again = await owner.put(`${base}/job`, body);
+    expect(((await again.json()) as ScheduleItem).creatorUserId).toBe("owner_a");
+  });
+
+  it("a one-shot whose start_at is past, or a task whose end_at is past, is refused with 400 and writes nothing", async () => {
+    const refusal = async (res: Response): Promise<[number, string]> => [
+      res.status,
+      ((await res.json()) as { error: { message: string } }).error.message,
+    ];
+    expect(
+      await refusal(
+        await owner.post(base, { name: "late", prompt: "p", enabled: true, startAt: PAST }),
+      ),
+    ).toEqual([400, expect.stringContaining("start_at is already past")]);
+    expect(
+      await refusal(
+        await owner.post(base, {
+          name: "over",
+          prompt: "p",
+          enabled: true,
+          startAt: PAST,
+          period: "1d",
+          endAt: "2021-01-01T00:00:00Z",
+        }),
+      ),
+    ).toEqual([400, expect.stringContaining("end_at is already past")]);
+    // A periodic task may start in the past: later slots are still ahead of it. (Disabled here
+    // only so the test does not fire it.)
+    expect(
+      (
+        await owner.post(base, {
+          name: "daily",
+          prompt: "p",
+          enabled: false,
+          startAt: PAST,
+          period: "1d",
+        })
+      ).status,
+    ).toBe(201);
+    // PUT is held to the same rule, and the stored file is left as it was.
+    const file = path.join(scheduleDir(t.root, projectId, "default_agent"), "daily.toml");
+    const before = await fs.readFile(file, "utf8");
+    expect(
+      await refusal(
+        await owner.put(`${base}/daily`, { prompt: "p2", enabled: true, startAt: PAST }),
+      ),
+    ).toEqual([400, expect.stringContaining("start_at is already past")]);
+    expect(await fs.readFile(file, "utf8")).toBe(before);
+    const list = (await (await owner.get(base)).json()) as SchedulesResponse;
+    expect(list.schedules.map((s) => s.name)).toEqual(["daily"]);
+  });
+
+  it("settled tasks are archived: absent from the agent and Project listings and from the agent card's count", async () => {
+    expect(
+      (
+        await owner.post(base, {
+          name: "live",
+          prompt: "p",
+          enabled: true,
+          startAt: FUTURE,
+          period: "30m",
+        })
+      ).status,
+    ).toBe(201);
+    // Hand-edited files the API would refuse: a one-shot already past, a task past end_at.
+    const dir = scheduleDir(t.root, projectId, "default_agent");
+    await fs.writeFile(
+      path.join(dir, "stale.toml"),
+      `prompt = "s"\nenabled = true\nstart_at = "${PAST}"\n`,
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(dir, "over.toml"),
+      `prompt = "o"\nenabled = true\nstart_at = "${PAST}"\nperiod = "1d"\nend_at = "2021-01-01T00:00:00Z"\n`,
+      "utf8",
+    );
+
+    const project = (await (
+      await member.get(`/api/projects/${projectId}/schedules`)
+    ).json()) as ProjectSchedulesResponse;
+    expect(project.schedules.map((s) => s.name)).toEqual(["live"]);
+    const agent = (await (await member.get(base)).json()) as SchedulesResponse;
+    expect(agent.schedules.map((s) => s.name)).toEqual(["live"]);
+    expect((await owner.get(`${base}/stale`)).status).toBe(404);
+    const cards = (await (
+      await member.get(`/api/projects/${projectId}/agents`)
+    ).json()) as AgentsResponse;
+    expect(cards.agents.find((a) => a.agentId === "default_agent")?.scheduleCount).toBe(1);
+    // The files are kept, unchanged, under schedule/expired/.
+    expect((await fs.readdir(path.join(dir, "expired"))).sort()).toEqual([
+      "over.toml",
+      "stale.toml",
+    ]);
   });
 
   it("a hand-edited file is reconciled past a warm mtime cache (an in-place edit moves only the file's mtime)", async () => {
@@ -230,5 +392,61 @@ describe("schedules api", () => {
     expect(list.invalidFiles[0]?.error).toContain("given together");
     // Reading it by name reports the same error rather than 404 or a 500.
     expect((await owner.get(`${base}/legacy`)).status).toBe(400);
+  });
+
+  it("the Project-wide list spans every Agent, stamping each task and each invalid file with its Agent", async () => {
+    expect(
+      (await owner.post(`/api/projects/${projectId}/agents`, { agentId: "agent_two" })).status,
+    ).toBe(201);
+    const secondBase = `/api/projects/${projectId}/agents/agent_two/schedules`;
+    expect(
+      (
+        await owner.post(base, {
+          name: "default-job",
+          prompt: "p",
+          enabled: true,
+          startAt: FUTURE,
+          period: "30m",
+          sessionId: "session-aaa",
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await owner.post(secondBase, {
+          name: "second-job",
+          prompt: "p",
+          enabled: true,
+          startAt: FUTURE,
+          period: "30m",
+          sessionId: "session-bbb",
+        })
+      ).status,
+    ).toBe(201);
+    // A hand-edited file that does not parse is reported under the Agent holding it.
+    const dir = scheduleDir(t.root, projectId, "agent_two");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "broken.toml"), "not = toml =", "utf8");
+
+    // Any member can read the whole Project in one request; Agents come back in id order.
+    const res = await member.get(`/api/projects/${projectId}/schedules`);
+    expect(res.status).toBe(200);
+    const list = (await res.json()) as ProjectSchedulesResponse;
+    expect(list.schedules.map((s) => [s.agentId, s.name, s.sessionId])).toEqual([
+      ["agent_two", "second-job", "session-bbb"],
+      ["default_agent", "default-job", "session-aaa"],
+    ]);
+    for (const item of list.schedules) {
+      expect(item, item.name).toMatchObject({
+        status: "active",
+        nextFireAt: "2099-01-01T09:00:00.000Z",
+      });
+    }
+    expect(list.invalidFiles).toEqual([
+      { agentId: "agent_two", name: "broken", error: expect.any(String) },
+    ]);
+
+    // Same access rule as the per-Agent list: an outsider is told the Project is not there.
+    expect((await outsider.get(`/api/projects/${projectId}/schedules`)).status).toBe(404);
   });
 });

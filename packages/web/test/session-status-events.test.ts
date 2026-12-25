@@ -1,21 +1,38 @@
 /**
- * Live Session status over the user-level event stream (state/sessions.tsx).
+ * Live Session status over the user-level event stream (state/sessions.tsx, applyUserEvent),
+ * and the glyph a sidebar row ends up drawing across a whole run (sessionRowActivity, the
+ * function the row itself calls). A tab subscribes only to the conversation it has open, so
+ * every other row depends on the user channel.
  *
- * A tab subscribes to the one conversation it has open, so the Session channel's `task_state`
- * can only ever move that row's badge; every other row would sit on whatever status its last
- * list fetch returned. The user channel's `session_state` closes that gap, and these tests pin
- * both halves of it: what the store does with the event, and the glyph the row ends up drawing
- * across a whole run — which is the case the feature exists for.
- *
- * The store is exercised directly (createSessionsStore / applyUserEvent): vitest runs this
- * package in Node with no DOM, so there is no React tree to mount. `sessionRowActivity` is the
- * same function the sidebar row calls, so the glyph assertions are the real rule, not a copy.
+ * - session_state moves the named row (state and stamp, compaction as its own state) and
+ *   leaves every other row alone; a stamp change alone still lands.
+ * - session_background sets or clears the named row's counts, and moves neither the glyph nor
+ *   the status.
+ * - session_approvals sets the named row's pending-approval count, zero included.
+ * - session_title renames the named row in place.
+ * - An event for a Session no loaded page holds changes nothing (a status from another Project;
+ *   one of this Project's is fetched — sessions-store.test.ts), and one that matches the row
+ *   already is a no-op (the same array, so nothing re-renders).
+ * - A first run settles into the unread dot, not a blank: the run itself proves the Session
+ *   has a Trace, from the server's flag or a live status, and a Session that ran never goes
+ *   back to blank; a brand-new or genuinely never-run Session stays blank.
+ * - For a Session the user is not looking at: nothing, hourglass, unread dot, and nothing
+ *   again once opened — also for one opened earlier, for compaction, and in a tab that did not
+ *   start the task.
+ * - The open Session finishes as read; its own stream and the user channel converge on one
+ *   row; a status before its row is loaded is dropped.
+ * - web_updated reloads the window, resync_required and this Project's schedule_fired refetch
+ *   the list, and anything else is ignored.
+ * - A machine's own event, delivered as that machine's, lands as that machine's: its Session's
+ *   status moves the row, a Session of its this list lacks is fetched from it, and its web
+ *   being pushed reloads nothing here. A change to the machines list tells every reader of it.
  */
 import { describe, expect, it } from "vitest";
 import type { ServerEvent, SessionInfo, SessionStatus } from "@prismshadow/penguin-server/api";
 import { applyUserEvent, createSessionsStore } from "../src/state/sessions";
-import { isSessionUnread, markSessionSeen } from "../src/lib/session-seen";
-import type { SessionSeenState } from "../src/lib/session-seen";
+import { subscribeMachinesChanged } from "../src/state/machines";
+import { isSessionUnread, markSessionSeen, type SessionSeenState } from "../src/lib/session-seen";
+
 import { sessionBackgroundTasks, sessionRowActivity } from "../src/lib/session-activity";
 
 const CREATED = "2026-08-19T09:00:00.000Z";
@@ -35,6 +52,7 @@ function session(sessionId: string, over: Partial<SessionInfo> = {}): SessionInf
     modelId: "claude-sonnet-4",
     workspace: "/w",
     approvalMode: "allow-all",
+    sandbox: { mode: "danger-full-access", network: "open" },
     createdAt: CREATED,
     lastActiveAt: LOOKED,
     status: "idle",
@@ -62,7 +80,8 @@ const stateEvent = (
   state: SessionStatus,
   lastActiveAt: string,
   hasTrace = true,
-): ServerEvent => ({ type: "session_state", sessionId, state, lastActiveAt, hasTrace });
+  projectId = "proj",
+): ServerEvent => ({ type: "session_state", sessionId, projectId, state, lastActiveAt, hasTrace });
 
 const rowOf = (store: ReturnType<typeof storeWith>, sessionId: string) =>
   store.getState().sessions.find((s) => s.sessionId === sessionId)!;
@@ -95,7 +114,7 @@ const neverReload = () => {
 describe("session_state on the user channel", () => {
   it("moves the named row and leaves every other row alone", () => {
     const store = storeWith(session("a"), session("b"));
-    applyUserEvent(store, stateEvent("b", "running", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("b", "running", STARTED), neverReload);
     expect(rowOf(store, "b").status).toBe("running");
     expect(rowOf(store, "b").lastActiveAt).toBe(STARTED);
     // The untouched row keeps both fields AND its object identity (no needless re-render).
@@ -103,32 +122,16 @@ describe("session_state on the user channel", () => {
     expect(rowOf(store, "a").lastActiveAt).toBe(LOOKED);
   });
 
-  it("ignores a Session no loaded page holds instead of inventing a row", () => {
-    const store = storeWith(session("a"));
-    const before = store.getState().sessions;
-    applyUserEvent(store, stateEvent("not-loaded", "running", STARTED), neverReload);
-    // Same array reference: nothing was appended and nothing re-rendered.
-    expect(store.getState().sessions).toBe(before);
-    expect(store.getState().sessions.map((s) => s.sessionId)).toEqual(["a"]);
-  });
-
-  it("a repeated event is a no-op (state, stamp and trace flag all already match)", () => {
-    const store = storeWith(session("a", { status: "running", lastActiveAt: STARTED }));
-    const before = store.getState().sessions;
-    applyUserEvent(store, stateEvent("a", "running", STARTED), neverReload);
-    expect(store.getState().sessions).toBe(before);
-  });
-
   it("carries a stamp change through even when the state itself did not change", () => {
     // Run start and run end both stamp the row; a goal loop's rounds keep it "running".
     const store = storeWith(session("a", { status: "running" }));
-    applyUserEvent(store, stateEvent("a", "running", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "running", FINISHED), neverReload);
     expect(rowOf(store, "a").lastActiveAt).toBe(FINISHED);
   });
 
   it("compaction reaches the list as its own state, not as plain running", () => {
     const store = storeWith(session("a"));
-    applyUserEvent(store, stateEvent("a", "compacting", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "compacting", STARTED), neverReload);
     expect(rowOf(store, "a").status).toBe("compacting");
   });
 });
@@ -142,7 +145,7 @@ describe("session_background on the user channel", () => {
 
   it("sets the named row's counts and leaves every other row alone", () => {
     const store = storeWith(session("a"), session("b"));
-    applyUserEvent(store, backgroundEvent("b", 1, 2), neverReload);
+    applyUserEvent(store, [], backgroundEvent("b", 1, 2), neverReload);
     expect(rowOf(store, "b").backgroundTasks).toEqual({ processes: 1, subagents: 2 });
     expect(sessionBackgroundTasks(rowOf(store, "b"))).toBe(3);
     expect("backgroundTasks" in rowOf(store, "a")).toBe(false);
@@ -150,42 +153,40 @@ describe("session_background on the user channel", () => {
 
   it("clears the field at zero, the shape a list fetch returns", () => {
     const store = storeWith(session("a", { backgroundTasks: { processes: 1, subagents: 0 } }));
-    applyUserEvent(store, backgroundEvent("a", 0, 0), neverReload);
+    applyUserEvent(store, [], backgroundEvent("a", 0, 0), neverReload);
     // Absent, not present-and-empty: every "has background work" check is one key test.
     expect("backgroundTasks" in rowOf(store, "a")).toBe(false);
     expect(sessionBackgroundTasks(rowOf(store, "a"))).toBe(0);
   });
 
-  it("ignores a Session no loaded page holds instead of inventing a row", () => {
-    const store = storeWith(session("a"));
-    const before = store.getState().sessions;
-    applyUserEvent(store, backgroundEvent("not-loaded", 1, 0), neverReload);
-    expect(store.getState().sessions).toBe(before);
-  });
-
-  it("is a no-op when the counts already match", () => {
-    const store = storeWith(session("a", { backgroundTasks: { processes: 2, subagents: 1 } }));
-    const before = store.getState().sessions;
-    applyUserEvent(store, backgroundEvent("a", 2, 1), neverReload);
-    expect(store.getState().sessions).toBe(before);
-    // Zero onto an already-clear row is the same non-event.
-    const clear = storeWith(session("b"));
-    const beforeClear = clear.getState().sessions;
-    applyUserEvent(clear, backgroundEvent("b", 0, 0), neverReload);
-    expect(clear.getState().sessions).toBe(beforeClear);
-  });
-
   it("moves neither the glyph nor the status: an idle, read row keeps its blank glyph and gains the mark", () => {
     const store = storeWith(session("a"));
     const seen = seenAt("a", LOOKED);
-    applyUserEvent(store, backgroundEvent("a", 1, 0), neverReload);
+    applyUserEvent(store, [], backgroundEvent("a", 1, 0), neverReload);
     expect(glyph(store, "a", seen)).toBeNull();
     expect(rowOf(store, "a").status).toBe("idle");
     expect(sessionBackgroundTasks(rowOf(store, "a"))).toBe(1);
     // A run ending does not touch the count either: the mark outlives the hourglass.
-    applyUserEvent(store, stateEvent("a", "running", STARTED), neverReload);
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED), neverReload);
     expect(sessionBackgroundTasks(rowOf(store, "a"))).toBe(1);
+  });
+});
+
+describe("session_approvals on the user channel", () => {
+  const approvalsEvent = (sessionId: string, count: number): ServerEvent => ({
+    type: "session_approvals",
+    sessionId,
+    count,
+  });
+
+  it("sets the named row's count and leaves every other row alone, then clears it at zero", () => {
+    const store = storeWith(session("a"), session("b"));
+    applyUserEvent(store, [], approvalsEvent("b", 2), neverReload);
+    expect(rowOf(store, "b").pendingApprovalCount).toBe(2);
+    expect(rowOf(store, "a").pendingApprovalCount).toBe(0);
+    applyUserEvent(store, [], approvalsEvent("b", 0), neverReload);
+    expect(rowOf(store, "b").pendingApprovalCount).toBe(0);
   });
 });
 
@@ -200,27 +201,62 @@ describe("session_title on the user channel", () => {
     // Titles land at Task start — before the tab watching the brand-new conversation has
     // subscribed to its Session channel — so the list depends on this delivery.
     const store = storeWith(session("a"), session("b"));
-    applyUserEvent(store, titleEvent("b", "Login page bug"), neverReload);
+    applyUserEvent(store, [], titleEvent("b", "Login page bug"), neverReload);
     expect(rowOf(store, "b").title).toBe("Login page bug");
     expect(rowOf(store, "a").title).toBeUndefined();
   });
+});
 
-  it("ignores a Session no loaded page holds instead of inventing a row", () => {
+describe("events that need no change", () => {
+  const events: ServerEvent[] = [
+    stateEvent("not-loaded", "running", STARTED, true, "another-project"),
+    { type: "session_background", sessionId: "not-loaded", processes: 1, subagents: 0 },
+    { type: "session_title", sessionId: "not-loaded", title: "whatever" },
+    { type: "session_approvals", sessionId: "not-loaded", count: 1 },
+  ];
+
+  it("an event for a Session no loaded page holds invents no row and re-renders nothing", () => {
+    // The user channel carries every Session this user can see, most of them absent from
+    // this list: an unlisted id must not churn the array and re-render every row.
     const store = storeWith(session("a"));
     const before = store.getState().sessions;
-    applyUserEvent(store, titleEvent("not-loaded", "whatever"), neverReload);
-    expect(store.getState().sessions.map((s) => s.sessionId)).toEqual(["a"]);
-    // The user channel carries every Session this user can see, most of them absent from this
-    // list: an unlisted id must not churn the array and re-render every row.
+    for (const event of events) applyUserEvent(store, [], event, neverReload);
     expect(store.getState().sessions).toBe(before);
   });
 
-  it("is a no-op when the row already carries that title (both channels deliver it)", () => {
-    const store = storeWith(session("a"));
-    applyUserEvent(store, titleEvent("a", "Login page bug"), neverReload);
-    const after = store.getState().sessions;
-    applyUserEvent(store, titleEvent("a", "Login page bug"), neverReload);
-    expect(store.getState().sessions).toBe(after);
+  it("an event the row already matches is a no-op (both channels deliver the same facts)", () => {
+    const store = storeWith(
+      session("a", {
+        status: "running",
+        lastActiveAt: STARTED,
+        title: "Login page bug",
+        backgroundTasks: { processes: 2, subagents: 1 },
+      }),
+      session("b"),
+    );
+    const before = store.getState().sessions;
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload);
+    applyUserEvent(
+      store,
+      [],
+      { type: "session_background", sessionId: "a", processes: 2, subagents: 1 },
+      neverReload,
+    );
+    applyUserEvent(
+      store,
+      [],
+      { type: "session_title", sessionId: "a", title: "Login page bug" },
+      neverReload,
+    );
+    applyUserEvent(store, [], { type: "session_approvals", sessionId: "a", count: 0 }, neverReload);
+    // Zero onto an already-clear row is the same non-event.
+    applyUserEvent(
+      store,
+      [],
+      { type: "session_background", sessionId: "b", processes: 0, subagents: 0 },
+      neverReload,
+    );
+    expect(store.getState().sessions).toBe(before);
   });
 });
 
@@ -233,10 +269,10 @@ describe("hasTrace across a status flip", () => {
     const store = storeWith(freshSession("a"));
     expect(glyph(store, "a", neverSeen)).toBeNull();
 
-    applyUserEvent(store, stateEvent("a", "running", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload);
     expect(glyph(store, "a", neverSeen)).toBe("running");
 
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED), neverReload);
     expect(rowOf(store, "a").hasTrace).toBe(true);
     expect(glyph(store, "a", neverSeen)).toBe("completedUnread");
   });
@@ -244,7 +280,7 @@ describe("hasTrace across a status flip", () => {
   it("the server's flag alone settles a first run seen only at its end", () => {
     // This tab connected mid-run, so the only event it gets is the settle.
     const store = storeWith(freshSession("a"));
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED, true), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED, true), neverReload);
     expect(glyph(store, "a", neverSeen)).toBe("completedUnread");
   });
 
@@ -264,7 +300,7 @@ describe("hasTrace across a status flip", () => {
   it("never regresses to blank once the Session has run", () => {
     const store = storeWith(session("a", { hasTrace: true }));
     // A stale or conservative flag must not un-run a Session: has_trace is a one-way cache.
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED, false), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED, false), neverReload);
     expect(rowOf(store, "a").hasTrace).toBe(true);
   });
 
@@ -281,7 +317,7 @@ describe("hasTrace across a status flip", () => {
     expect(glyph(store, "new-one", neverSeen)).toBeNull();
 
     // The moment it actually runs, that same row earns the dot.
-    applyUserEvent(store, stateEvent("new-one", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("new-one", "idle", FINISHED), neverReload);
     expect(glyph(store, "new-one", neverSeen)).toBe("completedUnread");
   });
 
@@ -289,7 +325,7 @@ describe("hasTrace across a status flip", () => {
     const store = storeWith(freshSession("a"));
     // An idle republish for a Session with no Trace (e.g. an approval resolution on a row that
     // never started a Task) must not invent a completion.
-    applyUserEvent(store, stateEvent("a", "idle", CREATED, false), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", CREATED, false), neverReload);
     expect(glyph(store, "a", neverSeen)).toBeNull();
   });
 });
@@ -301,10 +337,10 @@ describe("the full sequence, for a Session the user is not looking at", () => {
     let seen = neverSeen;
     expect(glyph(store, "a", seen)).toBeNull();
 
-    applyUserEvent(store, stateEvent("a", "running", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload);
     expect(glyph(store, "a", seen)).toBe("running");
 
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED), neverReload);
     expect(glyph(store, "a", seen)).toBe("completedUnread");
 
     // Opening it is what marks it read (sidebar's openSession -> noteSessionSeen), and a read
@@ -313,23 +349,42 @@ describe("the full sequence, for a Session the user is not looking at", () => {
     expect(glyph(store, "a", seen)).toBeNull();
   });
 
+  it("a background Session shows the hourglass while it runs but never the unread dot", () => {
+    for (const source of ["api", "schedule", "subagent", "cli"] as const) {
+      const store = storeWith({ ...freshSession("bg"), source });
+      applyUserEvent(store, [], stateEvent("bg", "running", STARTED), neverReload);
+      expect(glyph(store, "bg", neverSeen)).toBe("running");
+      applyUserEvent(store, [], stateEvent("bg", "idle", FINISHED), neverReload);
+      expect(glyph(store, "bg", neverSeen)).toBeNull();
+    }
+  });
+
+  it("a person's conversation, marked or not yet known, still settles to the unread dot", () => {
+    for (const over of [{ source: "user" as const }, {}]) {
+      const store = storeWith({ ...freshSession("p"), ...over });
+      applyUserEvent(store, [], stateEvent("p", "running", STARTED), neverReload);
+      applyUserEvent(store, [], stateEvent("p", "idle", FINISHED), neverReload);
+      expect(glyph(store, "p", neverSeen)).toBe("completedUnread");
+    }
+  });
+
   it("a Session the user opened earlier still goes unread when it later runs", () => {
     const store = storeWith(session("a"));
     const seen = seenAt("a", LOOKED);
     expect(glyph(store, "a", seen)).toBeNull();
 
-    applyUserEvent(store, stateEvent("a", "running", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload);
     expect(glyph(store, "a", seen)).toBe("running");
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED), neverReload);
     expect(glyph(store, "a", seen)).toBe("completedUnread");
   });
 
   it("compaction shows the hourglass too, and settles to the unread dot", () => {
     const store = storeWith(session("a"));
     const seen = seenAt("a", LOOKED);
-    applyUserEvent(store, stateEvent("a", "compacting", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "compacting", STARTED), neverReload);
     expect(glyph(store, "a", seen)).toBe("compacting");
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED), neverReload);
     expect(glyph(store, "a", seen)).toBe("completedUnread");
   });
 
@@ -340,9 +395,9 @@ describe("the full sequence, for a Session the user is not looking at", () => {
     const open = "elsewhere";
     const seen = neverSeen;
     expect(glyph(store, "a", seen, open)).toBeNull();
-    applyUserEvent(store, stateEvent("a", "running", STARTED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload);
     expect(glyph(store, "a", seen, open)).toBe("running");
-    applyUserEvent(store, stateEvent("a", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("a", "idle", FINISHED), neverReload);
     expect(glyph(store, "a", seen, open)).toBe("completedUnread");
     // And the conversation this tab IS looking at was never touched: read, so nothing.
     expect(glyph(store, "elsewhere", seen, open)).toBeNull();
@@ -360,7 +415,7 @@ describe("the open Session", () => {
     expect(glyph(store, "open", seen, "open")).toBe("running");
 
     // The user channel settles the row first, moving lastActiveAt past the marker.
-    applyUserEvent(store, stateEvent("open", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("open", "idle", FINISHED), neverReload);
     expect(glyph(store, "open", seen, "open")).toBeNull();
     // Then this tab's own stream reports the same flip: still no dot.
     store.getState().setStatus("open", "idle");
@@ -376,7 +431,7 @@ describe("the open Session", () => {
 
   it("the two sources converge on the same row rather than overwriting each other", () => {
     const store = storeWith(session("open", { status: "running" }));
-    applyUserEvent(store, stateEvent("open", "idle", FINISHED), neverReload);
+    applyUserEvent(store, [], stateEvent("open", "idle", FINISHED), neverReload);
     store.getState().setStatus("open", "idle");
     expect(rowOf(store, "open").status).toBe("idle");
     expect(rowOf(store, "open").lastActiveAt).toBe(FINISHED);
@@ -394,7 +449,7 @@ describe("other user-channel events keep their behaviour", () => {
   it("web_updated reloads the window and touches no row", () => {
     const store = storeWith(session("a"));
     let reloaded = 0;
-    applyUserEvent(store, { type: "web_updated", rev: "abc" }, () => (reloaded += 1));
+    applyUserEvent(store, [], { type: "web_updated", rev: "abc" }, () => (reloaded += 1));
     expect(reloaded).toBe(1);
     expect(rowOf(store, "a").status).toBe("idle");
   });
@@ -402,9 +457,10 @@ describe("other user-channel events keep their behaviour", () => {
   it("an event this list has no use for is ignored", () => {
     const store = storeWith(session("a"));
     const before = store.getState().sessions;
-    applyUserEvent(store, { type: "hello" }, neverReload);
+    applyUserEvent(store, [], { type: "hello" }, neverReload);
     applyUserEvent(
       store,
+      [],
       {
         type: "schedule_queued",
         projectId: "proj",
@@ -425,7 +481,7 @@ describe("other user-channel events keep their behaviour", () => {
         reloads += 1;
       },
     });
-    applyUserEvent(store, { type: "resync_required" }, neverReload);
+    applyUserEvent(store, [], { type: "resync_required" }, neverReload);
     expect(reloads).toBe(1);
   });
 
@@ -444,9 +500,51 @@ describe("other user-channel events keep their behaviour", () => {
       name: "nightly",
       sessionId: "a",
     });
-    applyUserEvent(store, fired("another-project"), neverReload);
+    applyUserEvent(store, [], fired("another-project"), neverReload);
     expect(reloads).toBe(0);
-    applyUserEvent(store, fired("proj"), neverReload);
+    applyUserEvent(store, [], fired("proj"), neverReload);
     expect(reloads).toBe(1);
+  });
+});
+
+describe("a machine's events, delivered on the aggregate", () => {
+  it("move the machine's Session like its own stream did", () => {
+    const store = storeWith(session("a"), session("b"));
+    applyUserEvent(store, [], stateEvent("a", "running", STARTED), neverReload, "gpu-box");
+    expect(rowOf(store, "a")).toMatchObject({ status: "running", lastActiveAt: STARTED });
+    expect(rowOf(store, "b").status).toBe("idle");
+  });
+
+  it("fetch a Session of the machine's this list lacks, from that machine", () => {
+    const store = storeWith(session("a"));
+    const adopted: [string, string | null][] = [];
+    store.setState({
+      adoptLiveSession: async (sessionId: string, source: string | null) => {
+        adopted.push([sessionId, source]);
+      },
+    });
+    applyUserEvent(store, [], stateEvent("new", "running", STARTED), neverReload, "gpu-box");
+    expect(adopted).toEqual([["new", "gpu-box"]]);
+  });
+
+  it("reload nothing here when the machine's own web is pushed", () => {
+    const store = storeWith(session("a"));
+    applyUserEvent(store, [], { type: "web_updated", rev: "x" }, neverReload, "gpu-box");
+  });
+
+  it("a change to the machines list tells every reader of it, once, and moves no row", () => {
+    const store = storeWith(session("a"));
+    const before = store.getState().sessions;
+    let told = 0;
+    // A reader listens the way the machines provider does.
+    const stop = subscribeMachinesChanged(() => {
+      told += 1;
+    });
+    applyUserEvent(store, [], { type: "machines_changed" }, neverReload);
+    // Only this server speaks for the machines list: a machine's word about its own is not it.
+    applyUserEvent(store, [], { type: "machines_changed" }, neverReload, "gpu-box");
+    stop();
+    expect(told).toBe(1);
+    expect(store.getState().sessions).toBe(before);
   });
 });

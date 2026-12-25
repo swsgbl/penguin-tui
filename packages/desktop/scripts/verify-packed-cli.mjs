@@ -14,13 +14,34 @@
  * Every app directory found is checked for the launchers and the bundled entry. The
  * launcher is then actually run: a cross-architecture bundle that cannot execute on this
  * host is reported and skipped, but at least one has to run and report a version.
+ *
+ * It is also checked for what the Machines page installs on another computer from it: the
+ * server bundle at the path the server recognizes as a packaged app, the release installers
+ * and the install image (the harness a machine runs, in the hot push's format) beside it,
+ * and the app's own package.json naming this build's version — the release a machine
+ * downloads. None of them is imported by anything, so an app without them builds, starts
+ * and runs its CLI, and only an install on a machine fails. So is the main window's preload, a
+ * bundle nothing imports either: an app without it starts, and its Windows and Linux windows
+ * have no button to minimize, maximize or close them.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { libraryParts } from "@prismshadow/penguin-core";
 
 const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { FAR_SIDE_SCRIPTS } = await import(
+  pathToFileURL(path.resolve(pkgDir, "..", "..", "scripts", "far-side-scripts.mjs")).href
+);
+// The market covers ride beside the server bundle too, and nothing imports them either: an app
+// without them starts, and its plugin market draws generated covers until a fetch succeeds.
+const { MARKET_COVERS_NAME, marketCoverFiles } = await import(
+  pathToFileURL(path.resolve(pkgDir, "..", "..", "scripts", "market-covers.mjs")).href
+);
+const coverFiles = marketCoverFiles(path.resolve(pkgDir, "..", "..")).map(
+  (rel) => `dist/${MARKET_COVERS_NAME}/${rel}`,
+);
 const outDir = path.join(pkgDir, "out");
 const ownPkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
 const version = ownPkg.version;
@@ -60,6 +81,27 @@ function namesThisBuild(printed) {
   return printed === `v${version}` || printed.startsWith(`v${version}-`);
 }
 
+// The TypeScript compiler the build staged (scripts/build-assets.mjs): its entry and the default
+// library files it reads from its own directory. electron-builder leaves every `*.d.ts` out of
+// `files`, so the library files travel as extra resources (electron-builder.yml); an app packed
+// without them resolves the compiler and then fails every workflow it compiles.
+const compilerDir = path.join(pkgDir, "dist", "node_modules", "typescript");
+const compilerFiles = fs.existsSync(path.join(compilerDir, "lib"))
+  ? [
+      "package.json",
+      ...fs
+        .readdirSync(path.join(compilerDir, "lib"))
+        .sort()
+        .map((name) => `lib/${name}`),
+    ].map((rel) => `dist/node_modules/typescript/${rel}`)
+  : [];
+if (compilerFiles.length === 0) {
+  console.error(
+    `[verify-packed-cli] no staged compiler under ${compilerDir} — run the desktop build first.`,
+  );
+  process.exit(1);
+}
+
 const problems = [];
 let ran = 0;
 
@@ -79,14 +121,34 @@ for (const app of dirs) {
   // The plugin library travels as electron-builder's collected dependencies, at the app root's
   // node_modules: the packed server resolves each package by name from there, and a plugin
   // that did not make it in is simply absent from every Agent's library, with nothing else
-  // failing.
-  const pluginFiles = pluginNames.map((name) => `node_modules/${name}/plugin.json`);
+  // failing. Verify each package's actual declarations, including server-only modules.
+  const pluginFiles = pluginNames.map((name) => `node_modules/${name}/package.json`);
+  for (const name of pluginNames) {
+    const dir = path.join(app, "node_modules", name);
+    const parts = libraryParts(dir);
+    if (!Object.values(parts).some(Boolean)) {
+      problems.push(`${dir}: no declared Agent contributions or loadable server module.`);
+    }
+    for (const sub of ["skills", "hooks", "workbenches"]) {
+      if (parts[sub] && !fs.existsSync(path.join(dir, sub))) {
+        problems.push(`${dir}: missing declared ${sub}/.`);
+      }
+    }
+  }
   for (const rel of [
     "bin/penguin",
     "bin/penguin.cmd",
     "dist/penguin.js",
+    "dist/server.js",
+    // The main window's preload, a bundle of its own (tsup.config.ts): without it Windows and
+    // Linux windows have no minimize, maximize or close button at all.
+    "dist/preload.cjs",
+    ...FAR_SIDE_SCRIPTS.map(({ name }) => `dist/${name}`),
+    ...coverFiles,
+    "dist/install-image.gz",
     "web-dist/index.html",
     ...pluginFiles,
+    ...compilerFiles,
   ]) {
     const file = path.join(app, ...rel.split("/"));
     if (!fs.existsSync(file)) {
@@ -100,6 +162,18 @@ for (const app of dirs) {
       if ((fs.statSync(file).mode & 0o111) === 0)
         problems.push(`${app}: ${rel} is not executable.`);
     }
+  }
+
+  let packedVersion = null;
+  try {
+    packedVersion = JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8")).version;
+  } catch {
+    // Reported below with the rest.
+  }
+  if (packedVersion !== version) {
+    problems.push(
+      `${app}: package.json names version ${JSON.stringify(packedVersion)}, want ${version} — the release a machine install downloads.`,
+    );
   }
 
   const launcher =
@@ -132,6 +206,21 @@ for (const app of dirs) {
   }
   ran += 1;
   console.log(`[verify-packed-cli] ${app}: penguin --version -> ${printed}`);
+  // Exercise the native engine from the server's installed prefix, with no PATH Git or network.
+  const gitPlugin = path.join(app, "plugins/node_modules/@penguinharness/agent-state-git");
+  // A macOS app carries Git for its own architecture alone (build/mac-native-git.cjs), so the
+  // other architecture's app, whose launcher Rosetta may still have run, has none for this Node.
+  const hostGit = path.join(gitPlugin, "dist/native", `${process.platform}-${process.arch}`);
+  if (process.platform === "darwin" && !fs.existsSync(hostGit)) {
+    console.log(`[verify-packed-cli] ${app}: built for another architecture, native Git not run.`);
+    continue;
+  }
+  const gitSmoke = spawnSync(
+    process.execPath,
+    [path.resolve(pkgDir, "../../plugins/agent-state-git/test/packed.mjs"), gitPlugin],
+    { stdio: "inherit" },
+  );
+  if (gitSmoke.status !== 0) problems.push(`${app}: native Git failed to save and read a version.`);
 }
 
 if (ran === 0 && problems.length === 0) {

@@ -5,101 +5,138 @@
  * Info column has three lines: title line (small avatar + bold name + agentId); single-line
  * truncated description; and a stats line — icon + number only (Session count / tool count) plus
  * relative time (today/yesterday/n days ago), with meaning folded into the hover title; the
- * tool / skill / hook / memory / vault-key / schedule counts deep-link to the settings page's
- * matching tab (?tab=tools|skills|hooks|memory|vault|schedules) and appear in the settings tabs'
- * order.
+ * tool / skill / hook / workbench / memory / vault-key / schedule counts deep-link to the settings
+ * page's matching tab or Plugins sub-page (?tab=tools|skills|hooks|workbenches|memory|vault|
+ * schedules) and appear in the settings tabs' order. A workbench counts whether or not it is
+ * switched on, as a Skill or a hook package counts whatever its switch says: the count is what
+ * its sub-page lists.
+ * A click anywhere on a card's body goes to the Agent's settings page (lib/card-open.ts), and every
+ * control inside it acts on its own; the Agent's name is the link to that page, the keyboard's way in.
  * Buttons sit to the right of the sparkline: "New Chat" (draft state, same as sidebar group
  * header) and "Settings" (goes to settings page) show text labels; "Usage" (deep links via
- * ?agentId= to the usage center) and "Delete" (with confirmation; built-in Agents show a
+ * ?agentId= to the usage center), "Export" (agent-export-dialog.tsx) and "Delete" (with
+ * confirmation; built-in Agents show a
  * non-interactive light gray placeholder with an undeletable tooltip) are square icon buttons
- * (tooltip shows the full name); "Create Agent" fills in name + description and picks what the
- * new Agent starts with — plugins from the library (each one's skills and hook package), and
- * Skills from a project directory's .agents/skills or .claude/skills — through form-variant
- * dropdowns over the shared multi-select panel, with select all / select none. A plain new Agent
- * otherwise starts with none.
+ * (tooltip shows the full name); "Create Agent" (create-agent-dialog.tsx) fills in name +
+ * description and picks what the new Agent starts with — plugins from the library (each one's
+ * skills, hook package and MCP servers), and Skills from a project directory's .agents/skills or
+ * .claude/skills. A plain new Agent otherwise starts with none. A picked plugin with a stdio MCP
+ * server asks before the Agent is created, showing the command it runs on this server.
+ *
+ * A machine's Agents are that machine's own (lib/agent-location.ts), and they sit in the same
+ * list as this server's, the way the sidebar mixes machine Workspaces with local ones: one order
+ * for all (lib/machine-agent-lists.ts `mixAgents`), each machine card named `[SSH: alias]` after
+ * the Agent's name as a machine's Workspace group is. Every control on such a card acts on that
+ * machine — its settings page there, a new chat in its temporary workspace, its delete. A machine
+ * out of reach keeps what it was last seen holding on the list, greyed, every control off, with
+ * the reason beside the tag and on each control. A connected machine's cards show what it last
+ * answered from the first paint, greyed and inert without the plug until it answers in this page
+ * load (lib/machine-agent-lists.ts); back on the page later they are live at once.
+ *
+ * The list is grouped by who made each Agent unless the reader picks no grouping, a choice this
+ * browser remembers (agent-groups.ts): collapsible sections in the Plugins page's shape, each
+ * card unframed inside its section, employees filed under their author. With no grouping the
+ * list is one column, the organizations' employees in a ruled section after it.
+ *
+ * The list is read again after a delete or a kernel update with the old one on screen: the
+ * skeleton only stands in while no list of the Project has arrived yet. A delete answers once the
+ * Agent has left every list; its files are removed in the background, on a progress card that
+ * appears when that takes a while (agent-deletion-progress.ts).
  */
-import { useEffect, useRef, useState } from "react";
-import type { ChangeEvent } from "react";
-import { useLocation, useNavigate } from "react-router";
-import type {
-  AgentCreateRequest,
-  PluginItem,
-  SkillMetadataItem,
-} from "@prismshadow/penguin-server/api";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+
+import { Link, useLocation, useNavigate } from "react-router";
+import type { AgentAuthor, AgentSummary } from "@prismshadow/penguin-server/api";
+import {
+  AgentAvatar,
+  Pill,
+  Button,
+  Card,
+  CollapsibleSection,
+  ConfirmModal,
+  EmptyState,
+  GlyphIcon,
+  ICONS,
+  ICON_GAP,
+  ICON_SIZE,
+  Input,
+  NoticeStrip,
+  PageFrame,
+  PageHeader,
+  RuledSection,
+  Select,
+  Skeleton,
+  SkeletonCard,
+  Waiting,
+  Sparkline,
+  TodoNotice,
+  UpdatePill,
+  toastSuccess,
+} from "@prismshadow/penguin-ui";
 import * as api from "../../api/endpoints";
+import { ApiError } from "../../api/client";
+import { useAgentAvatarSrc } from "../../lib/agent-avatar";
 import { S } from "../../lib/strings";
 import { apiErrorText } from "../../lib/api-error";
-import { SEMANTIC_ID_PATTERN } from "../../lib/semantic-id";
+import { cardBodyClick } from "../../lib/card-open";
 import { formatDateTime, formatRelativeDays } from "../../lib/format";
 import { useDocumentTitle } from "../../lib/use-document-title";
-import { useUpdateBadges } from "../../lib/use-update-badges";
-import { dismissTodo } from "../../lib/todo-dismissals";
-import { bulkOutcome, failedList, firstFailure, noticeCounts } from "../../lib/bulk-update";
+import {
+  useUpdateBadges,
+  dismissTodo,
+  bulkOutcome,
+  failedList,
+  firstFailure,
+  noticeCounts,
+} from "../todos";
 import { useAuth } from "../../state/auth";
 import { useLocale } from "../../state/locale";
 import { agentDisplayName, useProject } from "../../state/project";
-import { Button } from "../../components/ui/button";
-import { Input, Textarea } from "../../components/ui/input";
-import { FieldError, FieldHint, FieldLabel } from "../../components/ui/field";
-import { FormPicker } from "../../components/ui/form-picker";
-import { Modal } from "../../components/ui/modal";
-import { ConfirmModal } from "../../components/ui/confirm-modal";
-import { toastError, toastSuccess } from "../../components/ui/toast";
-import { Badge } from "../../components/ui/badge";
-import { Skeleton, SkeletonCard } from "../../components/ui/skeleton";
-import { EmptyState } from "../../components/ui/empty-state";
-import { AgentAvatar } from "../../components/ui/agent-avatar";
-import { GlyphIcon } from "../../components/ui/glyph-icon";
-import { UpdatePill } from "../../components/ui/update-dot";
-import { TodoNotice } from "../../components/ui/todo-notice";
-import {
-  CloseIcon,
-  GEAR_ICON,
-  HOOK_ICON,
-  PLUGIN_ICON,
-  SCHEDULE_ICON,
-} from "../../components/ui/icons";
 import { STAT_ICONS } from "../../lib/stat-icons";
-import { DRAFT_SESSION_ID } from "../chat/chat-page";
-import { parkActiveDraft } from "../chat/draft-sessions";
-import { ActivitySparkline } from "./activity-sparkline";
+import { DRAFT_SESSION_ID, prepareNewChatDraft } from "../chat";
+import { AiCreateModal, AiCreateButtons } from "../ai-create";
+import { agentKey, agentSettingsPath } from "../../lib/agent-location";
+import { mixAgents, useMachineAgents } from "../../lib/machine-agent-lists";
+import type { PlacedAgent } from "../../lib/machine-agent-lists";
+import { toneInk } from "../../lib/tone";
+import { employmentsOf, splitByEmployment } from "../../lib/agent-employment";
+import { holdsSystemAgentId, isBuiltinAgent, isSystemAgent } from "../../lib/builtin-agents";
+import { useSystemApps } from "../../lib/system-apps";
 import {
-  SNAPSHOT_ACCEPT,
-  SNAPSHOT_BUTTON_CLASS,
-  agentIdFromSnapshotName,
-  fileToBase64,
-} from "./snapshot-file";
-import { HiddenFileInput } from "../../components/ui/hidden-file-input";
-import { WorkspaceSelect } from "../chat/workspace-select";
-import { SkillPickList } from "../skills/skill-pick-list";
-import type { PickableItem } from "../skills/skill-pick-list";
-import { addSkillNames, removeSkillNames, toggleSkillName } from "../skills/skill-selection";
-import { ICON_SIZE } from "../../lib/icon-scale";
-
-/** Built-in Agent shipped with every Project (default_agent only; the server also rejects deletion, so no delete entry point is shown here). */
-const BUILTIN_AGENT_IDS = new Set(["default_agent"]);
+  AGENT_GROUP_BYS,
+  groupByAuthor,
+  initialAgentsGroupBy,
+  initialFoldedAuthors,
+  storeAgentsGroupBy,
+  storeFoldedAuthors,
+  type AgentGroupBy,
+} from "./agent-groups";
+import { CreateAgentDialog, pluginPickItems } from "./create-agent-dialog";
+import { AgentExportDialog } from "./agent-export-dialog";
+import { AgentImportDialog } from "./agent-import-dialog";
+import { followAgentDeletion } from "../../lib/agent-deletion-progress";
+import type { PluginPickItem } from "./create-agent-dialog";
+import { toastApiError } from "../../lib/toast-api-error";
+import { failureNode } from "../../lib/failure";
 
 /** Card button icons (24x24 line path, rendered via GlyphIcon). */
 const CARD_ICONS = {
   /** New chat (plus sign) */
-  newChat: "M12 5v14M5 12h14",
+  newChat: ICONS.plus,
   /** Delete (trash can) */
-  trash:
-    "M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0l-1 13a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L6 7m4 4v6m4-6v6",
+  trash: ICONS.trash,
   /** Total session count (chat bubble) */
-  sessions: "M8 10h8M8 14h5M21 12a9 9 0 1 1-4-7.5",
+  sessions: ICONS.bubbleLines,
   /** Vault key count (key: bow + teeth) */
-  vaultKeys: "M15.5 7.5l3 3L22 7l-3-3M21 2l-9.6 9.6M13 15.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0z",
+  vaultKeys: ICONS.key,
   /** Schedule count: the alarm clock every scheduled-task surface wears. */
-  schedules: SCHEDULE_ICON,
-  /** Installed skill count (open book, same family as the plugin library) */
-  skills:
-    "M12 6.5C10.5 5 8 4.5 4 5v12c4-.5 6.5 0 8 1.5 1.5-1.5 4-2 8-1.5V5c-4-.5-6.5 0-8 1.5zm0 0V18",
+  schedules: ICONS.alarmClock,
+  /** Installed skill count: the open book every skill surface wears (skill-use's BOOK_ICON). */
+  skills: ICONS.bookOpen,
   /** Usage (bar chart, same as sidebar "Usage Center") */
-  usage: "M4 20V10m6 10V4m6 16v-7m4 7H2",
-  /** Memory (brain: two hemispheres + inner fold, lucide simplified), opens the settings tab */
-  memory:
-    "M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18ZM12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18ZM15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4",
+  usage: ICONS.barChart,
+  /** Memory count: the brain every Memory surface wears; opens the settings tab. */
+  memory: ICONS.brain,
 } as const;
 
 /**
@@ -111,12 +148,84 @@ const STAT_LINK_CLASS =
   "transition-colors duration-150 hover:text-gray-800 dark:hover:text-gray-200";
 
 /**
- * The library's plugins as picker rows. A row is a Skill's metadata, which a plugin's manifest
- * already carries (name, descriptions, icon, version); a plugin without an icon.svg draws the
- * puzzle piece rather than the book.
+ * The mark an Agent whose public API is on carries after its name: the plug the API wears
+ * everywhere (the sidebar's Background rows included), with its meaning in the tooltip and for
+ * screen readers. An Agent with the API off carries nothing.
  */
-function pluginPickItems(plugins: readonly PluginItem[]): PickableItem[] {
-  return plugins.map((plugin) => ({ ...plugin, fallbackIcon: PLUGIN_ICON }));
+export function AgentApiMark({ enabled }: { enabled: boolean }) {
+  if (!enabled) return null;
+  return (
+    <span data-tooltip={S.agent.apiOn} className="shrink-0 text-fg-subtle">
+      <GlyphIcon d={ICONS.plug} size={ICON_SIZE.inlineGlyph} />
+      <span className="sr-only">{S.agent.apiOn}</span>
+    </span>
+  );
+}
+
+/**
+ * An Agent's card: a click anywhere on its body goes to the Agent's settings page, while each
+ * control inside it (the name's link, New chat, Settings, the stat links, Usage, Delete, the
+ * update pill) acts on its own. The card itself is no control; the keyboard's way in is the name
+ * (`AgentNameLink`). A machine's Agent whose machine is out of reach opens nothing.
+ */
+export function AgentCard({
+  onOpen,
+  dimmed = false,
+  framed = true,
+  children,
+}: {
+  /** Enters the Agent's settings page; null for one that cannot be reached right now. */
+  onOpen: (() => void) | null;
+  /** Greyed: a machine's Agent as last seen, while that machine cannot be asked or has not answered yet. */
+  dimmed?: boolean;
+  /** False inside a group's section, which owns the frame: the card is then marked by its hover fill. */
+  framed?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <Card
+      padding="md"
+      framed={framed}
+      data-agent-card=""
+      interactive={onOpen !== null}
+      className={`flex flex-wrap items-center gap-x-6 gap-y-2 ${dimmed ? "opacity-60" : ""}`}
+      {...(onOpen === null ? {} : { onClick: cardBodyClick(onOpen) })}
+    >
+      {children}
+    </Card>
+  );
+}
+
+/**
+ * The Agent's name on its card: a link to the Agent's settings page, wherever the Agent lives —
+ * the card's keyboard way in, and a real address a middle click opens in a new tab — or plain
+ * text for an Agent that cannot be reached right now.
+ */
+export function AgentNameLink({
+  agentId,
+  name,
+  machineId = null,
+  onFollow,
+}: {
+  agentId: string;
+  name: string;
+  /** The machine the Agent lives on; null for this server. */
+  machineId?: string | null;
+  /** What following the link also does (make it the current Agent); null for plain text. */
+  onFollow: (() => void) | null;
+}) {
+  // min-w-0: a flex child does not shrink below its content by default, and a long name must truncate.
+  const className = "min-w-0 break-words text-base font-bold [overflow-wrap:anywhere]";
+  if (onFollow === null) return <span className={className}>{name}</span>;
+  return (
+    <Link
+      to={agentSettingsPath(agentId, machineId)}
+      onClick={onFollow}
+      className={`${className} rounded-sm hover:underline`}
+    >
+      {name}
+    </Link>
+  );
 }
 
 export function AgentsPage() {
@@ -125,80 +234,56 @@ export function AgentsPage() {
   const { locale } = useLocale();
   const { user } = useAuth();
   const { currentProject, agents, agentsLoading, reloadAgents, setCurrentAgentId } = useProject();
+  const avatarSrc = useAgentAvatarSrc();
+  /** The system apps the viewer sees: the system Agent's card counts them. */
+  const systemAppCount = useSystemApps().length;
+  /**
+   * An Agent of the user's holding the id reserved for the system Agent, which the Project then
+   * lacks: its owner is asked to move it, the only way the system Agent can be added.
+   */
+  const heldSystemId =
+    currentProject?.role === "owner" ? (agents.find(holdsSystemAgentId) ?? null) : null;
+  /** Header search, the Models page's shape: name, id and description, case-insensitive. */
+  const [query, setQuery] = useState("");
+  /** The header's grouping select and the folded author sections, both remembered per browser. */
+  const [groupBy, setGroupBy] = useState<AgentGroupBy>(() => initialAgentsGroupBy());
+  const [folded, setFolded] = useState<ReadonlySet<AgentAuthor>>(() => initialFoldedAuthors());
+  const chooseGroupBy = (by: AgentGroupBy) => {
+    setGroupBy(by);
+    storeAgentsGroupBy(by);
+  };
+  const toggleFold = (author: AgentAuthor) =>
+    setFolded((prev) => {
+      const next = new Set(prev);
+      if (next.has(author)) next.delete(author);
+      else next.add(author);
+      storeFoldedAuthors(next);
+      return next;
+    });
   /** The kernel trail's raised badge, or undefined — the notice under the title acts on it or clears it. */
   const kernelTodo = useUpdateBadges().todos.agents;
   /** The bulk kernel update's confirmation is open. */
   const [kernelConfirmOpen, setKernelConfirmOpen] = useState(false);
   const [kernelRunning, setKernelRunning] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [agentId, setAgentId] = useState("");
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  // The id is the only validated create field; format problems and the server's duplicate-id rejection land beside it.
-  const [idError, setIdError] = useState<string | undefined>(undefined);
+  /** The header's "Import agent" dialog. */
+  const [importOpen, setImportOpen] = useState(false);
+  /** The card whose export icon opened the export dialog. */
+  const [exporting, setExporting] = useState<PlacedAgent | null>(null);
+  /** The "Create with AI" dialog, a separate surface from the form above: neither path is a step of the other. */
+  const [aiOpen, setAiOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   /**
    * Plugin library for the create dialog's picker, flattened out of its groups: the picker is a
    * flat searchable list (the same panel the composer uses), so the grouping the library page
    * renders carries no meaning here. `null` until a fetch succeeds.
    */
-  const [library, setLibrary] = useState<PickableItem[] | null>(null);
-  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [library, setLibrary] = useState<PluginPickItem[] | null>(null);
+  const [libraryError, setLibraryError] = useState<ReactNode>(null);
   /** In-flight guard for that fetch (StrictMode runs the effect twice), released on failure so reopening retries. */
   const libraryPending = useRef(false);
-  /** Library plugins to install into the new Agent (each one's skills and hook package), in pick order. */
-  const [createPlugins, setCreatePlugins] = useState<string[]>([]);
-  const [pluginsOpen, setPluginsOpen] = useState(false);
-  /**
-   * Skills imported from a directory instead of the library, kept as its own field rather than
-   * merged into the list above: the server lets a directory Skill and a library plugin's Skill
-   * share a name (the directory one wins), which one flat list of picked names could not express.
-   */
-  const [skillsDir, setSkillsDir] = useState("");
-  const [dirSkills, setDirSkills] = useState<SkillMetadataItem[] | null>(null);
-  const [dirSkillsError, setDirSkillsError] = useState<string | null>(null);
-  const [createDirSkills, setCreateDirSkills] = useState<string[]>([]);
-  const [dirSkillsOpen, setDirSkillsOpen] = useState(false);
-  /**
-   * Snapshot package to initialize the new Agent from (null = default template). Picking one
-   * hides the two seed fields: the package carries its own skills and hooks, and the server
-   * rejects the combination.
-   */
-  const [snapshotFile, setSnapshotFile] = useState<File | null>(null);
-
-  /** Open the create dialog: don't keep the previous draft, always start from an empty form. */
-  const openCreate = () => {
-    setAgentId("");
-    setName("");
-    setDescription("");
-    setIdError(undefined);
-    setCreatePlugins([]);
-    setPluginsOpen(false);
-    setSkillsDir("");
-    setDirSkills(null);
-    setDirSkillsError(null);
-    setCreateDirSkills([]);
-    setDirSkillsOpen(false);
-    setSnapshotFile(null);
-    setCreateOpen(true);
-  };
-
-  const onPickSnapshot = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    setSnapshotFile(file);
-    // Seeding and the package are mutually exclusive; drop any picks made before.
-    setCreatePlugins([]);
-    setSkillsDir("");
-    setCreateDirSkills([]);
-    // Suggest the id from the package name (exported as <agentId>-v<n>.tar.gz) while the
-    // field is still empty; the suggestion stays editable, an unusable derivation is dropped.
-    if (!agentId.trim()) {
-      const derived = agentIdFromSnapshotName(file.name);
-      if (SEMANTIC_ID_PATTERN.test(derived)) setAgentId(derived);
-    }
-  };
+  /** Open the create dialog. Its form mounts with it, so every opening starts empty. */
+  const openCreate = () => setCreateOpen(true);
 
   // The library is fetched the first time the dialog opens, not on page load: the list itself
   // never needs it, and a failure here must not keep the dialog from creating a plain Agent —
@@ -207,20 +292,22 @@ export function AgentsPage() {
     if (!createOpen || library !== null || libraryPending.current) return;
     libraryPending.current = true;
     setLibraryError(null);
+    // This server's library: the dialog's default location. A machine picked there reads its own.
     api
-      .getPluginLibrary()
+      .getPluginLibrary(null)
       .then((res) => setLibrary(pluginPickItems(res.groups.flatMap((g) => g.plugins))))
       .catch((e: unknown) => {
         // Leave `library` unset and release the guard, so the next open tries again.
         libraryPending.current = false;
-        setLibraryError(apiErrorText(e));
+        setLibraryError(failureNode(e, { what: "the plugin library could not be read" }));
       });
   }, [createOpen, library]);
 
   // Cross-page create intent (the sidebar's mode-dependent "new" button navigates here
   // with { create: true } route state — the chat draft's route-state idiom): open the
   // existing create dialog once, then strip the state so a refresh or back-nav doesn't
-  // reopen it.
+  // reopen it. That button names no path, so it opens the form; the AI path is one click
+  // away on the header the dialog sits over.
   const location = useLocation();
   const createIntent = (location.state as { create?: boolean } | null)?.create === true;
   useEffect(() => {
@@ -229,97 +316,32 @@ export function AgentsPage() {
     navigate(location.pathname, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createIntent]);
-  /** Agent pending delete confirmation (null = none). */
-  const [deleting, setDeleting] = useState<{ agentId: string; name: string } | null>(null);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  /** Agent pending delete confirmation (null = none), with the machine it is deleted on. */
+  const [deleting, setDeleting] = useState<{
+    agentId: string;
+    name: string;
+    machine: { machineId: string; label: string } | null;
+  } | null>(null);
+  const [deleteError, setDeleteError] = useState<ReactNode>(null);
 
   const projectId = currentProject?.projectId;
+  /** Each installed machine's own Agents, mixed into this server's list (lib/machine-agent-lists.ts). */
+  const { lists: machineLists, reload: reloadMachine } = useMachineAgents(projectId ?? null);
 
-  // Re-read whenever the picked directory changes. A directory that carries no Skills answers with
-  // an empty list, which the field states in place of its hint rather than treating as a failure.
-  useEffect(() => {
-    if (!createOpen || !skillsDir || !projectId) {
-      setDirSkills(null);
-      setDirSkillsError(null);
+  /**
+   * The dialog created an Agent: close it, and land on the new Agent's settings — on the machine
+   * it was created on, whose list is read again for its card.
+   */
+  const onCreated = async (createdId: string, machineId: string | null) => {
+    setCreateOpen(false);
+    if (machineId !== null) {
+      reloadMachine(machineId);
+      navigate(agentSettingsPath(createdId, machineId));
       return;
     }
-    let cancelled = false;
-    // The previous directory's Skills go first: keeping them would leave their rows on offer and
-    // their picked names submittable against the newly picked directory.
-    setDirSkills(null);
-    setDirSkillsError(null);
-    api
-      .listDirectorySkills(projectId, skillsDir)
-      .then((res) => {
-        if (!cancelled) setDirSkills(res.skills);
-      })
-      .catch((e: unknown) => {
-        if (cancelled) return;
-        setDirSkills(null);
-        setDirSkillsError(apiErrorText(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [createOpen, projectId, skillsDir]);
-
-  // Picked names are dropped when they are no longer on offer, so switching directories cannot
-  // submit a name the new one does not carry.
-  useEffect(() => {
-    if (dirSkills === null) {
-      setCreateDirSkills((prev) => (prev.length === 0 ? prev : []));
-      return;
-    }
-    const available = new Set(dirSkills.map((skill) => skill.name));
-    setCreateDirSkills((prev) => {
-      const next = prev.filter((name) => available.has(name));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [dirSkills]);
-
-  const create = async () => {
-    if (!projectId) return;
-    const id = agentId.trim();
-    if (!id) {
-      setIdError(S.common.requiredField);
-      return;
-    }
-    if (!SEMANTIC_ID_PATTERN.test(id)) {
-      setIdError(S.agent.idHint);
-      return;
-    }
-    setBusy(true);
-    setIdError(undefined);
-    try {
-      // Name defaults to the id (leave blank to let the server fill it in from the id).
-      const body: AgentCreateRequest = { agentId: id };
-      if (name.trim()) body.name = name.trim();
-      if (description.trim()) body.description = description.trim();
-      if (snapshotFile !== null) {
-        // Initialize from the picked package; seeding is mutually exclusive (the package
-        // carries its own skills and hooks), and picking the file already cleared those fields.
-        body.dataBase64 = await fileToBase64(snapshotFile);
-      } else {
-        // Picked plugins are seeded server-side inside the same create call, so a failure leaves
-        // no half-equipped Agent behind.
-        if (createPlugins.length > 0) body.plugins = createPlugins;
-        // The pair only means anything together, so it is sent only when a directory actually
-        // contributed something — picking a directory and then no Skills from it is a plain Agent.
-        if (skillsDir && createDirSkills.length > 0) {
-          body.skillsDirectory = skillsDir;
-          body.directorySkills = createDirSkills;
-        }
-      }
-      const res = await api.createAgent(projectId, body);
-      setCreateOpen(false);
-      await reloadAgents();
-      setCurrentAgentId(res.agent.agentId);
-      navigate(`/agents/${res.agent.agentId}`);
-    } catch (e) {
-      setIdError(apiErrorText(e));
-    } finally {
-      setBusy(false);
-    }
+    await reloadAgents();
+    setCurrentAgentId(createdId);
+    navigate(agentSettingsPath(createdId, null));
   };
 
   /**
@@ -329,36 +351,127 @@ export function AgentsPage() {
    * overrides it, ensuring that clicking "New Chat" on a given card always lands on that Agent
    * rather than the previous one from the cache.
    */
-  const newChat = (agentId: string) => {
-    // Typed-but-unsent draft text becomes a parked draft conversation first (draft-sessions.ts).
-    if (user && projectId) parkActiveDraft(user.userId, projectId);
-    setCurrentAgentId(agentId);
-    navigate(`/chat/${DRAFT_SESSION_ID}`, { state: { agentId } });
+  const newChat = (agentId: string, machineId: string | null = null) => {
+    // Typed-but-unsent draft text becomes a parked draft conversation first, and every field
+    // but the Agent starts on the Project's new-chat defaults (new-chat.ts).
+    if (user && projectId) prepareNewChatDraft(user.userId, projectId);
+    // The current Agent is one of THIS server's. An id that only a machine has matches none of
+    // them, and the chat page renders nothing — the draft included — until there is a current
+    // Agent, so naming one here left a placeholder that never resolved. The draft takes a
+    // machine's Agent from the route state below, and validates it against that machine's list.
+    if (machineId === null) setCurrentAgentId(agentId);
+    navigate(`/chat/${DRAFT_SESSION_ID}`, {
+      // An Agent that lives on a machine runs there: the draft is handed that machine with an
+      // empty Workspace, which is the temporary workspace ON it. The draft applies a machine
+      // only together with a path, since a machine without one would send the Session to a
+      // machine the chosen path is not on.
+      state: machineId === null ? { agentId } : { agentId, workspace: "", machineId },
+    });
   };
+
+  /** Header search, over name, id, description and an employee's organizations and titles. */
+  const searching = query.trim() !== "";
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return (a: AgentSummary) =>
+      needle === "" ||
+      [
+        agentDisplayName(a),
+        a.agentId,
+        a.description ?? "",
+        ...employmentsOf(a).flatMap((e) => [e.orgName, e.title]),
+      ].some((field) => field.toLowerCase().includes(needle));
+  }, [query]);
+  /** Every Agent, this server's and each machine's, in one order; then what the search leaves. */
+  const shownAgents = useMemo(
+    () => mixAgents(agents, machineLists).filter((row) => matches(row.agent)),
+    [agents, machineLists, matches],
+  );
+  /**
+   * The system Agent, pinned above the list whichever way it is grouped: no author made it and no
+   * organization employs it, so it is in no group and no group's count. The rest is the list.
+   */
+  const systemRows = useMemo(
+    () => shownAgents.filter((row) => isSystemAgent(row.agent)),
+    [shownAgents],
+  );
+  const listedAgents = useMemo(
+    () => shownAgents.filter((row) => !isSystemAgent(row.agent)),
+    [shownAgents],
+  );
+  /**
+   * The list in two sections: the Agents the user works with directly, then the employees of
+   * the Project's organizations (agent-employment.ts), a machine's among them. The search box
+   * filters both.
+   */
+  const sections = useMemo(
+    () => splitByEmployment(listedAgents, (row) => row.agent),
+    [listedAgents],
+  );
+  /** The same Agents by who made them, for the grouping by author: employees go with their author. */
+  const authorGroups = useMemo(
+    () => groupByAuthor(listedAgents, (row) => row.agent),
+    [listedAgents],
+  );
 
   /**
    * Stat icon click: same navigation as the "Settings" button plus `?tab=` so the settings
-   * page lands directly on the matching tab (unknown keys fall back to Overview there, so
-   * "skills" is harmless until the Skills tab ships).
+   * page lands directly on the matching tab — the Skill, hook package and workbench counts on
+   * the Plugins tab's sub-page that lists them.
    */
   const openSettingsTab = (
     agentId: string,
-    tab: "overview" | "tools" | "vault" | "schedules" | "skills" | "hooks" | "memory",
+    tab:
+      | "overview"
+      | "tools"
+      | "vault"
+      | "schedules"
+      | "plugins"
+      | "skills"
+      | "hooks"
+      | "workbenches"
+      | "memory",
+    machineId: string | null = null,
   ) => {
-    setCurrentAgentId(agentId);
-    navigate(`/agents/${agentId}?tab=${tab}`);
+    // The current Agent is one of THIS server's: a machine's Agent never becomes it.
+    if (machineId === null) setCurrentAgentId(agentId);
+    navigate(agentSettingsPath(agentId, machineId, tab));
+  };
+
+  /** Where a click on a card's body goes: the page its "Settings" button opens. */
+  const openSettings = (agentId: string, machineId: string | null = null) => {
+    if (machineId === null) setCurrentAgentId(agentId);
+    navigate(agentSettingsPath(agentId, machineId));
   };
 
   const doDelete = async () => {
     if (!projectId || !deleting) return;
+    const machineId = deleting.machine?.machineId ?? null;
     setBusy(true);
     setDeleteError(null);
     try {
-      await api.deleteAgent(projectId, deleting.agentId);
+      const answer = await api.deleteAgent(projectId, deleting.agentId, machineId);
       setDeleting(null);
-      await reloadAgents();
+      // The Agent is gone from every list already; its files go in the background, on a card
+      // that shows once that takes a while (an older server answered after removing them).
+      if (answer !== undefined) {
+        void followAgentDeletion({
+          projectId,
+          machineId,
+          name: deleting.name,
+          deletion: answer.deletion,
+        });
+      }
+      if (machineId !== null) reloadMachine(machineId);
+      else await reloadAgents();
     } catch (e) {
-      setDeleteError(apiErrorText(e));
+      setDeleteError(failureNode(e, { what: "an Agent could not be deleted" }));
+      // Hired since the list was read: re-read it, so the card moves to the employees and its
+      // delete button turns off.
+      if (e instanceof ApiError && e.code === "agent_employed") {
+        if (machineId !== null) reloadMachine(machineId);
+        else void reloadAgents().catch(() => {});
+      }
     } finally {
       setBusy(false);
     }
@@ -381,15 +494,18 @@ export function AgentsPage() {
       const agent = agents.find((a) => a.agentId === agentId);
       return agent ? agentDisplayName(agent) : agentId;
     });
+    // The notice counts this server's Agents only; a machine's Agent is updated from its own
+    // settings page.
     const results = await Promise.allSettled(
-      targets.map((agentId) => api.kernelUpdateAgentConfig(projectId, agentId)),
+      targets.map((agentId) => api.kernelUpdateAgentConfig(projectId, agentId, null)),
     );
     const outcome = bulkOutcome(labels, results);
     if (outcome.allOk) toastSuccess(S.todo.bulkDone(outcome.ok));
     else {
-      toastError(
-        `${S.todo.bulkPartial(outcome.ok, failedList(outcome.failed, S.todo.listSeparator))} — ${apiErrorText(firstFailure(results))}`,
-      );
+      const failure = firstFailure(results);
+      toastApiError(failure, {
+        text: `${S.todo.bulkPartial(outcome.ok, failedList(outcome.failed, S.todo.listSeparator))} — ${apiErrorText(failure)}`,
+      });
     }
     // The gate reads `AgentSummary.kernelOutdated` off the Project's Agent list, so the dot only
     // goes down once that list is re-read. Runs after a partial failure too — some Agent moved.
@@ -399,459 +515,515 @@ export function AgentsPage() {
     try {
       await reloadAgents();
     } catch (e) {
-      toastError(apiErrorText(e));
+      toastApiError(e);
     } finally {
       setKernelRunning(false);
       setKernelConfirmOpen(false);
     }
   };
 
-  return (
-    <div className="h-full overflow-y-auto p-4 md:p-6">
-      <div className="mx-auto max-w-5xl">
-        {/* The title row and the notice under it share one block, so the gap below the block
-            (to the list) is the same whether or not the notice is showing — the models page's
-            header has the same shape. */}
-        <div className="mb-4">
-          <div className="flex items-center justify-between gap-2">
-            <h1 className="text-xl font-semibold">{S.agent.listTitle}</h1>
-            <Button variant="primary" onClick={openCreate}>
-              {S.agent.create}
-            </Button>
-          </div>
-
-          {/* Last stop on the kernel trail, in the one shape all four dismissible trails use.
-              An Agent's kernel is never NEW — the Agent already exists and its config is simply
-              behind the defaults generation — so the line states the upgradable count alone
-              rather than padding it with a zero the page has no meaning for. The per-card capsule
-              below and the per-Agent update in settings are untouched. */}
-          {kernelTodo && (
-            <TodoNotice
-              text={S.todo.changesUpgradable(noticeCounts(kernelTodo).updated)}
-              actionLabel={S.todo.updateNow}
-              busy={kernelRunning}
-              onAction={() => setKernelConfirmOpen(true)}
-              dismissLabel={S.todo.dismiss}
-              onDismiss={() => dismissTodo(projectId ?? null, "agents", kernelTodo.signature)}
+  /**
+   * One Agent's card: the same band for every Agent. `on` is the machine's list for a machine's
+   * Agent — every control then acts on that machine, and while the machine cannot be reached the
+   * card is greyed and inert, its controls disabled with the reason — and null for this server's.
+   */
+  const renderCard = ({ agent: a, on }: PlacedAgent, framed = true) => {
+    const builtin = isBuiltinAgent(a);
+    // The system Agent holds no conversation and no data of its own to export: its card keeps
+    // only its settings, and its words come from the dictionary.
+    const system = isSystemAgent(a);
+    const pluginCount =
+      "pluginCount" in a && typeof a.pluginCount === "number" ? a.pluginCount : undefined;
+    const machineId = on?.machine.machineId ?? null;
+    /** Whether the server holding the Agent can be acted on right now (this one always can). */
+    const reachable = on === null || on.live;
+    /**
+     * Why a control is off on a machine's card that is not live: the machine's reason, or — it is
+     * connected and its first answer in this page load is awaited — that it is being read.
+     */
+    const offReason =
+      on === null || on.live ? null : (on.reason ?? S.agent.readingMachineAgents(on.machine.label));
+    /** The lifted plug: the machine is out of reach or failed to answer — not while it is read. */
+    const outOfReach = on !== null && !on.live && on.reason !== null;
+    // An organization's employee: its delete waits for it to leave (the server refuses
+    // with 409 agent_employed), and the card says where it works.
+    const employments = employmentsOf(a);
+    const employedTitle =
+      employments.length === 0 ? null : S.agent.employedUndeletable(employments);
+    return (
+      <AgentCard
+        key={agentKey(machineId, a.agentId)}
+        onOpen={reachable ? () => openSettings(a.agentId, machineId) : null}
+        dimmed={!reachable}
+        framed={framed}
+      >
+        <div className="min-w-0 flex-[1_1_18rem]">
+          <div className="flex min-w-0 items-start gap-2">
+            <AgentAvatar
+              id={a.agentId}
+              size={18}
+              className="shrink-0 rounded"
+              src={avatarSrc(a.agentId, machineId)}
             />
-          )}
+            <AgentNameLink
+              agentId={a.agentId}
+              name={agentDisplayName(a)}
+              machineId={machineId}
+              onFollow={
+                !reachable
+                  ? null
+                  : machineId === null
+                    ? () => setCurrentAgentId(a.agentId)
+                    : () => {}
+              }
+            />
+          </div>
+          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            {/* The machine the Agent lives on, written as a machine's Workspace group writes it;
+                its hint says what that means. A machine out of reach adds the lifted plug, its
+                reason in the hint; one whose list is still being read adds nothing. */}
+            {on !== null && (
+              <span
+                className="max-w-full truncate font-mono text-xs normal-case text-fg-subtle"
+                data-tooltip={S.agent.onMachineHint(on.machine.label)}
+                data-tooltip-extra
+              >
+                {S.chat.machineTag(on.machine.label)}
+              </span>
+            )}
+            {outOfReach && offReason !== null && (
+              <span
+                role="img"
+                aria-label={offReason}
+                data-tooltip={offReason}
+                data-tooltip-extra
+                className={`shrink-0 ${toneInk.attention}`}
+              >
+                <GlyphIcon d={ICONS.plugLifted} size={ICON_SIZE.inlineGlyph} />
+              </span>
+            )}
+            <AgentApiMark enabled={a.apiEnabled} />
+            <span
+              className="max-w-full truncate font-mono text-xs text-fg-subtle"
+              data-tooltip={a.agentId}
+            >
+              {a.agentId}
+            </span>
+            {system ? (
+              <Pill tooltip={S.agent.systemTagHint}>{S.agent.systemTag}</Pill>
+            ) : (
+              <Pill>v{a.version}</Pill>
+            )}
+            {/* Kernel-outdated pill: the card the sidebar's Agents dot leads to, so it
+                        names the state in words rather than as another bare dot — a capsule in
+                        the version badge's own geometry, in the attention tint (behind is
+                        unfinished, not failed), opening the settings overview where the update
+                        action lives. Not on a card that cannot open it. */}
+            {a.kernelOutdated && reachable && !system && (
+              <UpdatePill onClick={() => openSettingsTab(a.agentId, "overview", machineId)}>
+                {S.agent.kernelUpdateNeeded}
+              </UpdatePill>
+            )}
+          </div>
+          {/* Description truncated to one line (an empty description still takes up a line, keeping card heights equal) */}
+          <p className="mt-1.5 min-h-4 truncate text-xs text-gray-500 dark:text-gray-400">
+            {system ? S.agent.systemDescription : (a.description ?? "")}
+          </p>
+          {/* An employee's organizations, one line each: the building every company
+                      surface wears, then `<organization> · <title>`. */}
+          {employments.map((e) => (
+            <p
+              key={e.orgId}
+              className={`mt-1.5 flex min-w-0 items-center ${ICON_GAP.row} text-xs text-gray-500 dark:text-gray-400`}
+            >
+              <GlyphIcon d={ICONS.building} size={ICON_SIZE.inlineGlyph} className="shrink-0" />
+              <span className="min-w-0 truncate">{S.agent.employmentLine(e.orgName, e.title)}</span>
+            </p>
+          ))}
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-subtle">
+            {!system && (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 tabular-nums"
+                data-tooltip={S.agent.sessionCount(a.sessionCount)}
+              >
+                <GlyphIcon d={CARD_ICONS.sessions} size={ICON_SIZE.inlineGlyph} />
+                {a.sessionCount}
+              </span>
+            )}
+            {(
+              [
+                ["tools", STAT_ICONS.toolCalls, a.toolCount, S.agent.toolCount(a.toolCount)],
+                [
+                  "plugins",
+                  ICONS.puzzle,
+                  pluginCount ?? "—",
+                  pluginCount === undefined
+                    ? S.agent.pluginCountUnknown
+                    : S.plugins.pluginCount(pluginCount),
+                ],
+                ["skills", CARD_ICONS.skills, a.skillCount, S.skills.skillCount(a.skillCount)],
+                ["hooks", ICONS.fishHook, a.hookCount, S.hooks.hookCount(a.hookCount)],
+                [
+                  "workbenches",
+                  ICONS.anvil,
+                  a.workbenchCount ?? 0,
+                  S.workbenches.count(a.workbenchCount ?? 0),
+                ],
+                ["memory", CARD_ICONS.memory, a.memoryCount, S.agent.memoryCount(a.memoryCount)],
+                [
+                  "vault",
+                  CARD_ICONS.vaultKeys,
+                  a.vaultKeyCount,
+                  S.agent.vaultKeyCount(a.vaultKeyCount),
+                ],
+                [
+                  "schedules",
+                  CARD_ICONS.schedules,
+                  a.scheduleCount,
+                  S.agent.scheduleCount(a.scheduleCount),
+                ],
+              ] as const
+            )
+              .filter(([tab]) => !system || tab === "skills" || tab === "plugins")
+              .map(([tab, glyph, count, label]) => (
+                <button
+                  key={tab}
+                  type="button"
+                  className={STAT_LINK_CLASS}
+                  disabled={!reachable}
+                  data-tooltip={label}
+                  aria-label={label}
+                  onClick={() => openSettingsTab(a.agentId, tab, machineId)}
+                >
+                  <GlyphIcon d={glyph} size={ICON_SIZE.inlineGlyph} />
+                  {count}
+                </button>
+              ))}
+            {system ? (
+              <button
+                type="button"
+                className={STAT_LINK_CLASS}
+                aria-label={S.agent.systemAppCount(systemAppCount)}
+                data-tooltip={S.agent.systemAppCount(systemAppCount)}
+                onClick={() => openSettingsTab(a.agentId, "workbenches", machineId)}
+              >
+                <GlyphIcon d={ICONS.tiles} size={ICON_SIZE.inlineGlyph} />
+                {systemAppCount}
+              </button>
+            ) : (
+              <span
+                className="inline-flex shrink-0 items-center gap-1"
+                data-tooltip={`${S.agent.updatedAt} ${a.updatedAt ? formatDateTime(a.updatedAt) : "—"}`}
+                data-tooltip-extra={Boolean(a.updatedAt)}
+              >
+                <GlyphIcon d={STAT_ICONS.elapsed} size={ICON_SIZE.inlineGlyph} />
+                {a.updatedAt ? formatRelativeDays(a.updatedAt, locale) : "—"}
+              </span>
+            )}
+          </div>
         </div>
 
-        {agentsLoading ? (
-          /* Same single-column row styling as the real list (space-y-3 + px-5 py-4), with a
-             three-line info column plus sparkline/button-group placeholders, so no layout shift
-             occurs once the skeleton disappears */
-          <div className="space-y-3">
-            {Array.from({ length: 4 }, (_, i) => (
-              <SkeletonCard
-                key={i}
-                className="flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-4"
-              >
-                <div className="min-w-[14rem] flex-1">
-                  <Skeleton className="h-[18px] w-40" />
-                  <Skeleton className="mt-1.5 h-4 w-2/3" />
-                  <Skeleton className="mt-1.5 h-4 w-48" />
-                </div>
-                <Skeleton className="hidden h-9 w-40 md:block" />
-                <Skeleton className="h-8 w-52" />
-              </SkeletonCard>
-            ))}
-          </div>
-        ) : agents.length === 0 ? (
-          <EmptyState title={S.common.none} />
-        ) : (
-          /* GitHub-repo-list-style single column: separate cards with row spacing; each row is
-             one horizontal band of "info | sparkline | button group", with the info column
-             compressed to two lines of text (name line + combined description/stats line) to
-             minimize row height */
-          <div className="space-y-3">
-            {agents.map((a) => {
-              const builtin = BUILTIN_AGENT_IDS.has(a.agentId);
-              return (
-                <div
-                  key={a.agentId}
-                  className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-md border border-gray-200 bg-white px-5 py-4 dark:border-gray-800 dark:bg-gray-900"
-                >
-                  {/* Info column: once it can't fit within 14rem, everything after it
-                      (sparkline/buttons) wraps as a whole. The avatar counts as the first line
-                      (same line as the name); description/stats share the same left edge as the
-                      avatar (the column's left edge) */}
-                  <div className="min-w-[14rem] flex-1">
-                    {/* Title line: small avatar + name + agentId + version badge */}
-                    <div className="flex items-center gap-2">
-                      <AgentAvatar
-                        id={a.agentId}
-                        name={agentDisplayName(a)}
-                        size={18}
-                        className="shrink-0 rounded"
-                      />
-                      {/* min-w-0: flex children don't shrink below their content by default; needed here to truncate overly long names */}
-                      <span className="min-w-0 truncate text-base font-bold">
-                        {agentDisplayName(a)}
-                      </span>
-                      <span className="hidden shrink-0 font-mono text-xs text-gray-400 md:inline dark:text-gray-500">
-                        {a.agentId}
-                      </span>
-                      <Badge tone="gray">v{a.version}</Badge>
-                      {/* Kernel-outdated pill: the card the sidebar's Agents dot leads to, so it
-                          names the state in words rather than as another bare dot — a capsule in
-                          the version badge's own geometry, tinted the same pale red the dots on
-                          this trail carry, opening the settings overview where the update action
-                          lives. */}
-                      {a.kernelOutdated && (
-                        <UpdatePill onClick={() => openSettingsTab(a.agentId, "overview")}>
-                          {S.agent.kernelUpdateNeeded}
-                        </UpdatePill>
-                      )}
-                    </div>
-                    {/* Description truncated to one line (an empty description still takes up a line, keeping card heights equal) */}
-                    <p className="mt-1.5 min-h-4 truncate text-xs text-gray-500 dark:text-gray-400">
-                      {a.description ?? ""}
-                    </p>
-                    {/* Stats on their own line: same color/font size as the description; each
-                        item hugs its content, with spacing left to the container's uniform
-                        gap-x-4; meaning folded into the hover title. Tool/skill/hook/memory/
-                        vault/schedule counts are buttons deep-linking to the matching settings tab,
-                        listed in the settings tabs' order (also for built-in Agents — their
-                        Settings entry point has no gating either); session count and
-                        last-modified stay plain text.
-                        flex-wrap is load-bearing: every item is shrink-0 (a count must not be
-                        cut in half) and the row has no scroll box, so with nowrap the seven
-                        items simply spill past the card's padding once the info column is
-                        narrower than they are — a phone. Wrapping spends a second line instead,
-                        and never triggers where the row already fits. */}
-                    <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
-                      <span
-                        className="inline-flex shrink-0 items-center gap-1 tabular-nums"
-                        title={S.agent.sessionCount(a.sessionCount)}
-                      >
-                        <GlyphIcon d={CARD_ICONS.sessions} size={ICON_SIZE.inlineGlyph} />
-                        {a.sessionCount}
-                      </span>
-                      <button
-                        type="button"
-                        className={STAT_LINK_CLASS}
-                        title={S.agent.toolCount(a.toolCount)}
-                        aria-label={S.agent.toolCount(a.toolCount)}
-                        onClick={() => openSettingsTab(a.agentId, "tools")}
-                      >
-                        <GlyphIcon d={STAT_ICONS.toolCalls} size={ICON_SIZE.inlineGlyph} />
-                        {a.toolCount}
-                      </button>
-                      <button
-                        type="button"
-                        className={STAT_LINK_CLASS}
-                        title={S.skills.skillCount(a.skillCount)}
-                        aria-label={S.skills.skillCount(a.skillCount)}
-                        onClick={() => openSettingsTab(a.agentId, "skills")}
-                      >
-                        <GlyphIcon d={CARD_ICONS.skills} size={ICON_SIZE.inlineGlyph} />
-                        {a.skillCount}
-                      </button>
-                      <button
-                        type="button"
-                        className={STAT_LINK_CLASS}
-                        title={S.hooks.hookCount(a.hookCount)}
-                        aria-label={S.hooks.hookCount(a.hookCount)}
-                        onClick={() => openSettingsTab(a.agentId, "hooks")}
-                      >
-                        <GlyphIcon d={HOOK_ICON} size={ICON_SIZE.inlineGlyph} />
-                        {a.hookCount}
-                      </button>
-                      <button
-                        type="button"
-                        className={STAT_LINK_CLASS}
-                        title={S.agent.memoryCount(a.memoryCount)}
-                        aria-label={S.agent.memoryCount(a.memoryCount)}
-                        onClick={() => openSettingsTab(a.agentId, "memory")}
-                      >
-                        <GlyphIcon d={CARD_ICONS.memory} size={ICON_SIZE.inlineGlyph} />
-                        {a.memoryCount}
-                      </button>
-                      <button
-                        type="button"
-                        className={STAT_LINK_CLASS}
-                        title={S.agent.vaultKeyCount(a.vaultKeyCount)}
-                        aria-label={S.agent.vaultKeyCount(a.vaultKeyCount)}
-                        onClick={() => openSettingsTab(a.agentId, "vault")}
-                      >
-                        <GlyphIcon d={CARD_ICONS.vaultKeys} size={ICON_SIZE.inlineGlyph} />
-                        {a.vaultKeyCount}
-                      </button>
-                      <button
-                        type="button"
-                        className={STAT_LINK_CLASS}
-                        title={S.agent.scheduleCount(a.scheduleCount)}
-                        aria-label={S.agent.scheduleCount(a.scheduleCount)}
-                        onClick={() => openSettingsTab(a.agentId, "schedules")}
-                      >
-                        <GlyphIcon d={CARD_ICONS.schedules} size={ICON_SIZE.inlineGlyph} />
-                        {a.scheduleCount}
-                      </button>
-                      <span
-                        className="inline-flex shrink-0 items-center gap-1"
-                        title={`${S.agent.updatedAt} ${a.updatedAt ? formatDateTime(a.updatedAt) : "—"}`}
-                      >
-                        <GlyphIcon d={STAT_ICONS.elapsed} size={ICON_SIZE.inlineGlyph} />
-                        {a.updatedAt ? formatRelativeDays(a.updatedAt, locale) : "—"}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Session activity sparkline (hidden on narrow screens first, giving the horizontal space back to content and buttons) */}
-                  <ActivitySparkline
-                    data={a.sessionActivity}
-                    label={S.agent.activity(a.sessionActivity.length || 30)}
-                    className="hidden shrink-0 md:block"
-                  />
-
-                  {/* Button group to the right of the sparkline: "New Chat" shows text, the rest are square icon buttons (tooltip shows the full name) */}
-                  <div className="flex shrink-0 items-center gap-2">
-                    <Button size="sm" variant="primary" onClick={() => newChat(a.agentId)}>
-                      <GlyphIcon d={CARD_ICONS.newChat} />
-                      {S.chat.newSessionMenu}
-                    </Button>
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        setCurrentAgentId(a.agentId);
-                        navigate(`/agents/${a.agentId}`);
-                      }}
-                    >
-                      <GlyphIcon d={GEAR_ICON} />
-                      {S.common.settings}
-                    </Button>
-                    <Button
-                      size="icon"
-                      title={S.nav.usage}
-                      aria-label={S.nav.usage}
-                      onClick={() => navigate(`/usage?agentId=${encodeURIComponent(a.agentId)}`)}
-                    >
-                      <GlyphIcon
-                        d={CARD_ICONS.usage}
-                        size={15}
-                        className="text-gray-600 dark:text-gray-300"
-                      />
-                    </Button>
-                    {/* Built-in Agents can't be deleted: shown as a non-button light gray
-                        placeholder (no border/background, no hover response, disabled cursor,
-                        explained via tooltip); the transparent border keeps the same box size as
-                        an icon button so column widths stay consistent across cards */}
-                    {builtin ? (
-                      <span
-                        role="img"
-                        title={S.agent.builtinUndeletable}
-                        aria-label={S.agent.builtinUndeletable}
-                        className="inline-flex cursor-not-allowed items-center justify-center rounded-md border border-transparent p-1.5 text-gray-300 dark:text-gray-600"
-                      >
-                        <GlyphIcon d={CARD_ICONS.trash} size={15} />
-                      </span>
-                    ) : (
-                      <Button
-                        size="icon"
-                        variant="danger"
-                        title={S.agent.deleteAgent}
-                        aria-label={S.agent.deleteAgent}
-                        onClick={() =>
-                          setDeleting({ agentId: a.agentId, name: agentDisplayName(a) })
-                        }
-                      >
-                        <GlyphIcon d={CARD_ICONS.trash} size={15} />
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+        {/* Session activity sparkline, GitHub Pulse style: daily active Session counts
+                    against zero with a faint fill, in the success ink (an agent in use is a
+                    healthy one). Hidden on narrow screens first, giving the horizontal space back
+                    to content and buttons. */}
+        {/* None on the system Agent's card: it never holds a conversation, so the line would
+            only ever be flat, and out of step with the other cards' beside its shorter buttons. */}
+        {!system && (
+          <Sparkline
+            values={a.sessionActivity}
+            label={S.agent.activity(a.sessionActivity.length || 30)}
+            area
+            tone="success"
+            width={100}
+            height={30}
+            className="hidden shrink-0 md:block"
+          />
         )}
-      </div>
 
-      <Modal
-        open={createOpen}
-        title={S.agent.createTitle}
-        onClose={() => setCreateOpen(false)}
-        footer={
+        {/* Button group to the right of the sparkline: "New Chat" shows text, the rest are square icon buttons (tooltip shows the full name) */}
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          {!system && (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!reachable}
+              {...(offReason !== null ? { title: offReason, "data-tooltip-extra": true } : {})}
+              onClick={() => newChat(a.agentId, machineId)}
+            >
+              <GlyphIcon d={CARD_ICONS.newChat} />
+              {S.chat.newSessionMenu}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            disabled={!reachable}
+            {...(offReason !== null ? { title: offReason, "data-tooltip-extra": true } : {})}
+            onClick={() => openSettings(a.agentId, machineId)}
+          >
+            <GlyphIcon d={ICONS.gear} />
+            {S.common.settings}
+          </Button>
+          {/* The usage center reads this server's records: a machine's Agent has none here. */}
+          {!system && (
+            <Button
+              size="icon"
+              title={machineId !== null ? S.agent.usageThisServerOnly : S.nav.usage}
+              aria-label={S.nav.usage}
+              disabled={machineId !== null}
+              onClick={() => navigate(`/usage?agentId=${encodeURIComponent(a.agentId)}`)}
+            >
+              <GlyphIcon
+                d={CARD_ICONS.usage}
+                size={15}
+                className="text-gray-600 dark:text-gray-300"
+              />
+            </Button>
+          )}
+          {!system && (
+            <Button
+              size="icon"
+              title={offReason ?? S.agent.exportAgent}
+              aria-label={S.agent.exportAgent}
+              disabled={!reachable}
+              onClick={() => setExporting({ agent: a, on })}
+            >
+              <GlyphIcon
+                d={ICONS.download}
+                size={ICON_SIZE.iconButton}
+                className="text-gray-600 dark:text-gray-300"
+              />
+            </Button>
+          )}
+          {/* Built-in Agents can't be deleted: shown as a non-button light gray
+                      placeholder (no border/background, no hover response, disabled cursor,
+                      explained via tooltip); the transparent border keeps the same box size as
+                      an icon button so column widths stay consistent across cards */}
+          {builtin ? (
+            <span
+              role="img"
+              data-tooltip={S.agent.builtinUndeletable}
+              aria-label={S.agent.builtinUndeletable}
+              className="inline-flex cursor-not-allowed items-center justify-center rounded-md border border-transparent p-1.5 text-gray-300 dark:text-gray-600"
+            >
+              <GlyphIcon d={CARD_ICONS.trash} size={15} />
+            </span>
+          ) : (
+            <Button
+              size="icon"
+              variant="danger"
+              title={offReason ?? employedTitle ?? S.agent.deleteAgent}
+              aria-label={S.agent.deleteAgent}
+              disabled={!reachable || employedTitle !== null}
+              onClick={() =>
+                setDeleting({
+                  agentId: a.agentId,
+                  name: agentDisplayName(a),
+                  machine:
+                    on === null
+                      ? null
+                      : { machineId: on.machine.machineId, label: on.machine.label },
+                })
+              }
+            >
+              <GlyphIcon d={CARD_ICONS.trash} size={15} />
+            </Button>
+          )}
+        </div>
+      </AgentCard>
+    );
+  };
+
+  /**
+   * Until the Project has an agent of its own, the list ends in the AI path's call to action: the
+   * built-in default is not one the user set up. Hidden while searching (the list itself is being
+   * filtered).
+   */
+  const firstAgentCall = !searching && agents.every(isBuiltinAgent) && (
+    <EmptyState
+      title={S.agent.firstAgentTitle}
+      description={S.agent.firstAgentDesc}
+      action={<AiCreateButtons size="sm" onAi={() => setAiOpen(true)} onManual={openCreate} />}
+    />
+  );
+
+  return (
+    <PageFrame>
+      {/* The title row and the notice under it share one header block, so the gap below it (to
+          the list) is the same whether or not the notice is showing — the models page's header
+          has the same shape. Search plus the create pair sit at the end of the title row: on a
+          narrow screen they wrap onto their own line and the box shrinks with it, fixed width
+          from sm up. Both controls take the form rung — CreateButtons defaults to it — so the
+          buttons read at the size of the box beside them. */}
+      <PageHeader
+        title={S.agent.listTitle}
+        actions={
           <>
-            <Button onClick={() => setCreateOpen(false)}>{S.common.cancel}</Button>
-            <Button variant="primary" disabled={busy} onClick={() => void create()}>
-              {S.common.create}
+            {/* The search box and the grouping select share a line on a phone, the box taking
+                what the select leaves; the Plugins page header has the same pair. */}
+            <div className="flex min-w-0 basis-full items-center gap-2 sm:basis-auto">
+              <div className="min-w-0 flex-1 sm:w-56 sm:flex-none">
+                <Input
+                  size="sm"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={S.agent.searchPlaceholder}
+                />
+              </div>
+              <div className="w-40 shrink-0">
+                <Select
+                  size="sm"
+                  aria-label={S.agent.groupByLabel}
+                  value={groupBy}
+                  onChange={(e) => chooseGroupBy(e.target.value as AgentGroupBy)}
+                >
+                  {AGENT_GROUP_BYS.map((by) => (
+                    <option key={by} value={by}>
+                      {S.agent.groupBy[by]}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            </div>
+            <AiCreateButtons onAi={() => setAiOpen(true)} onManual={openCreate} />
+            <Button size="sm" onClick={() => setImportOpen(true)}>
+              <GlyphIcon d={ICONS.upload} />
+              {S.agent.importAgent}
             </Button>
           </>
         }
       >
+        {/* Last stop on the kernel trail, in the one shape all four dismissible trails use.
+            An Agent's kernel is never NEW — the Agent already exists and its config is simply
+            behind the defaults generation — so the line states the upgradable count alone
+            rather than padding it with a zero the page has no meaning for. The per-card capsule
+            below and the per-Agent update in settings are untouched. */}
+        {heldSystemId !== null && (
+          <NoticeStrip tone="attention" as="p" className="rounded-md border px-3 py-2 text-xs">
+            {S.agent.systemIdHeld(agentDisplayName(heldSystemId))}
+          </NoticeStrip>
+        )}
+        {kernelTodo && (
+          <TodoNotice
+            text={S.todo.changesUpgradable(noticeCounts(kernelTodo).updated)}
+            actionLabel={S.todo.updateNow}
+            busy={kernelRunning}
+            onAction={() => setKernelConfirmOpen(true)}
+            dismissLabel={S.todo.dismiss}
+            onDismiss={() => dismissTodo(projectId ?? null, "agents", kernelTodo.signature)}
+          />
+        )}
+      </PageHeader>
+
+      {agentsLoading ? (
+        /* Same single-column row styling as the real list (space-y-3 + the card's p-4), with a
+           three-line info column plus sparkline/button-group placeholders, so no layout shift
+           occurs once the skeleton disappears */
+        <Waiting className="space-y-3">
+          {Array.from({ length: 4 }, (_, i) => (
+            <SkeletonCard key={i} className="flex flex-wrap items-center gap-x-6 gap-y-2 p-4">
+              <div className="min-w-[14rem] flex-1">
+                <Skeleton className="h-[18px] w-40" />
+                <Skeleton className="mt-1.5 h-4 w-2/3" />
+                <Skeleton className="mt-1.5 h-4 w-48" />
+              </div>
+              <Skeleton className="hidden h-9 w-40 md:block" />
+              <Skeleton className="h-8 w-52" />
+            </SkeletonCard>
+          ))}
+        </Waiting>
+      ) : shownAgents.length === 0 ? (
+        <EmptyState title={query.trim() === "" ? S.common.none : S.agent.searchEmpty} />
+      ) : groupBy === "author" ? (
+        /* One collapsible section per author, the Plugins page's grouping: a search opens every
+           section it leaves, since a match folded away would read as a missing one. */
         <div className="space-y-3">
-          <Input
-            label={S.agent.id}
-            required
-            size="sm"
-            value={agentId}
-            onChange={(e) => {
-              setAgentId(e.target.value);
-              setIdError(undefined);
-            }}
-            error={idError}
-            hint={S.agent.idHint}
-            autoFocus
-          />
-          <Input
-            label={S.common.name}
-            size="sm"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            hint={S.agent.nameHint}
-          />
-          <Textarea
-            label={S.agent.description}
-            size="sm"
-            rows={3}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-          {/* Optional snapshot seed: the new Agent starts from an exported package instead of
-              the default template. Picking one hides the two seed fields below — the package
-              carries its own skills and hooks, and the server rejects the combination. */}
-          <div>
-            <FieldLabel>{S.agent.createSnapshot}</FieldLabel>
-            {snapshotFile === null ? (
-              <label
-                className={`${SNAPSHOT_BUTTON_CLASS} ${busy ? "pointer-events-none opacity-60" : ""}`}
-              >
-                <HiddenFileInput
-                  accept={SNAPSHOT_ACCEPT}
-                  disabled={busy}
-                  onChange={onPickSnapshot}
-                />
-                {S.agent.createSnapshotPick}
-              </label>
-            ) : (
-              <div className="flex min-w-0 items-center gap-1.5">
-                <span className="min-w-0 truncate rounded-md border border-gray-300 bg-gray-50 px-2.5 py-1 font-mono text-xs dark:border-gray-700 dark:bg-gray-900">
-                  {snapshotFile.name}
-                </span>
-                <button
-                  type="button"
-                  title={S.agent.createSnapshotClear}
-                  aria-label={S.agent.createSnapshotClear}
-                  disabled={busy}
-                  onClick={() => setSnapshotFile(null)}
-                  className="shrink-0 rounded-md p-1 text-gray-400 transition-colors duration-150 hover:text-gray-600 dark:hover:text-gray-300"
-                >
-                  <CloseIcon size={12} />
-                </button>
-              </div>
-            )}
-            <FieldHint>
-              {snapshotFile === null ? S.agent.createSnapshotHint : S.agent.createSnapshotSkillsOff}
-            </FieldHint>
-          </div>
-          {snapshotFile === null && (
-            <>
-              {/* Seed plugins: the form-variant picker (same trigger as the schedule dialog's
-              model and workspace pickers) over the shared multi-select panel, so a dialog field
-              and the composer's dropdown offer one list with one set of row semantics. */}
-              <div>
-                <FieldLabel>{S.agent.createPlugins}</FieldLabel>
-                <FormPicker
-                  open={pluginsOpen}
-                  setOpen={setPluginsOpen}
-                  label={
-                    createPlugins.length === 0
-                      ? S.agent.createPluginsPlaceholder
-                      : S.agent.createPluginsPicked(createPlugins.length)
-                  }
-                  muted={createPlugins.length === 0}
-                  title={S.agent.createPlugins}
-                  ariaLabel={S.agent.createPlugins}
-                  disabled={busy}
-                  menuClass="w-[26rem]"
-                >
-                  <SkillPickList
-                    skills={library ?? []}
-                    selected={createPlugins}
-                    onToggle={(pluginName) =>
-                      setCreatePlugins((prev) => toggleSkillName(prev, pluginName))
-                    }
-                    onSelectAll={(names) => setCreatePlugins((prev) => addSkillNames(prev, names))}
-                    onSelectNone={(names) =>
-                      setCreatePlugins((prev) => removeSkillNames(prev, names))
-                    }
-                    emptyHint={library === null ? S.common.loading : S.agent.createPluginsEmpty}
-                    searchPlaceholder={S.plugins.searchPlaceholder}
-                  />
-                </FormPicker>
-                {libraryError ? (
-                  <FieldError>{libraryError}</FieldError>
-                ) : (
-                  <FieldHint>{S.agent.createPluginsHint}</FieldHint>
-                )}
-              </div>
-              {/* Skills a checkout already carries: pick the project directory, then pick from what
-              its .agents/skills / .claude/skills hold. Separate from the library field because a
-              directory Skill may share a library plugin's Skill name and still be the one installed. */}
-              <div>
-                <FieldLabel>{S.agent.createDirSkills}</FieldLabel>
-                <WorkspaceSelect
-                  projectId={projectId ?? ""}
-                  workspace={skillsDir}
-                  onChange={setSkillsDir}
-                  variant="form"
-                  fieldLabel={S.agent.createDirSkills}
-                  emptyLabel={S.agent.createDirSkillsPick}
-                  menuHint={S.agent.createDirSkillsHint}
-                  clearLabel={S.agent.createDirSkillsClear}
-                />
-                {skillsDir && dirSkills !== null && dirSkills.length > 0 && (
-                  <div className="mt-2">
-                    <FormPicker
-                      open={dirSkillsOpen}
-                      setOpen={setDirSkillsOpen}
-                      label={
-                        createDirSkills.length === 0
-                          ? S.agent.createSkillsPlaceholder
-                          : S.agent.createSkillsPicked(createDirSkills.length)
-                      }
-                      muted={createDirSkills.length === 0}
-                      title={S.agent.createDirSkills}
-                      ariaLabel={S.agent.createDirSkills}
-                      disabled={busy}
-                      menuClass="w-[26rem]"
-                    >
-                      <SkillPickList
-                        skills={dirSkills}
-                        selected={createDirSkills}
-                        onToggle={(skillName) =>
-                          setCreateDirSkills((prev) => toggleSkillName(prev, skillName))
-                        }
-                        onSelectAll={(names) =>
-                          setCreateDirSkills((prev) => addSkillNames(prev, names))
-                        }
-                        onSelectNone={(names) =>
-                          setCreateDirSkills((prev) => removeSkillNames(prev, names))
-                        }
-                        emptyHint={S.agent.createDirSkillsEmpty}
-                      />
-                    </FormPicker>
-                  </div>
-                )}
-                {dirSkillsError ? (
-                  <FieldError>{dirSkillsError}</FieldError>
-                ) : (
-                  <FieldHint>
-                    {!skillsDir
-                      ? S.agent.createDirSkillsHint
-                      : dirSkills === null
-                        ? S.common.loading
-                        : dirSkills.length === 0
-                          ? S.agent.createDirSkillsEmpty
-                          : S.agent.createDirSkillsFound(dirSkills.length)}
-                  </FieldHint>
-                )}
-              </div>
-            </>
-          )}
+          {systemRows.map((row) => renderCard(row))}
+          {authorGroups.map(({ author, items }) => (
+            <CollapsibleSection
+              key={author}
+              title={S.agent.authorGroups[author]}
+              meta={S.agent.agentCount(items.length)}
+              open={searching || !folded.has(author)}
+              onOpenChange={() => toggleFold(author)}
+            >
+              <div className="space-y-2 p-2">{items.map((row) => renderCard(row, false))}</div>
+            </CollapsibleSection>
+          ))}
+          {firstAgentCall}
         </div>
-      </Modal>
+      ) : (
+        /* GitHub-repo-list-style single column: separate cards with row spacing; each row is
+           one horizontal band of "info | sparkline | button group", with the info column
+           compressed to two lines of text (name line + combined description/stats line) to
+           minimize row height. The organizations' employees follow in a ruled section of their
+           own, shown only when there is one to list. */
+        <>
+          <div className="space-y-3">
+            {systemRows.map((row) => renderCard(row))}
+            {sections.agents.map((row) => renderCard(row))}
+            {firstAgentCall}
+          </div>
+          {sections.employees.length > 0 && (
+            <RuledSection
+              title={S.agent.employeesSection}
+              count={sections.employees.length}
+              info={S.agent.employeesSectionInfo}
+              className={sections.agents.length + systemRows.length > 0 ? "mt-8" : ""}
+            >
+              <div className="space-y-3">{sections.employees.map((row) => renderCard(row))}</div>
+            </RuledSection>
+          )}
+        </>
+      )}
+
+      <CreateAgentDialog
+        open={createOpen}
+        projectId={projectId ?? null}
+        library={library}
+        libraryError={libraryError}
+        machines={machineLists
+          .filter((list) => list.machine.link === "connected")
+          .map((list) => ({ value: list.machine.machineId, label: list.machine.label }))}
+        onClose={() => setCreateOpen(false)}
+        onImport={() => {
+          setCreateOpen(false);
+          setImportOpen(true);
+        }}
+        onCreated={onCreated}
+      />
+
+      {projectId && importOpen && (
+        <AgentImportDialog
+          projectId={projectId}
+          machineId={null}
+          onClose={() => setImportOpen(false)}
+        />
+      )}
+      {projectId && exporting !== null && (
+        <AgentExportDialog
+          projectId={projectId}
+          agentId={exporting.agent.agentId}
+          agentName={agentDisplayName(exporting.agent)}
+          machineId={exporting.on?.machine.machineId ?? null}
+          onClose={() => setExporting(null)}
+        />
+      )}
+
+      {/* The AI path, its own dialog rather than a mode of the form above: the draft plus the
+          fixed tail lands in a new conversation with the Project's default agent, which runs the
+          agent-initialization skill. The list reloads on every mount, so the new agent's card is
+          there when the page is next visited. */}
+      <AiCreateModal
+        open={aiOpen}
+        onClose={() => setAiOpen(false)}
+        title={S.agent.aiCreateTitle}
+        intro={S.agent.aiCreateIntro}
+        placeholder={S.agent.aiCreatePlaceholder}
+        examples={S.agent.aiExamples}
+        tail={S.agent.aiCreateTail}
+        agents={agents}
+      />
 
       {/* Bulk kernel update confirmation. The body is the per-Agent confirm's own wording,
           verbatim — a kernel update is a smart merge that advances the settings tabs the user
@@ -863,6 +1035,7 @@ export function AgentsPage() {
           title={S.todo.agentsConfirmTitle(kernelTodo.count)}
           tone="primary"
           confirmLabel={S.agent.kernelUpdateAction}
+          cancelLabel={S.common.cancel}
           busy={kernelRunning}
           onClose={() => setKernelConfirmOpen(false)}
           onConfirm={() => void runKernelUpdates(kernelTodo.items)}
@@ -896,14 +1069,20 @@ export function AgentsPage() {
           setDeleteError(null);
         }}
         onConfirm={() => void doDelete()}
+        confirmLabel={S.common.delete}
+        cancelLabel={S.common.cancel}
       >
         <p className="text-sm text-gray-600 dark:text-gray-300">
-          {deleting ? S.agent.deleteConfirm(deleting.name) : ""}
+          {deleting === null
+            ? ""
+            : deleting.machine === null
+              ? S.agent.deleteConfirm(deleting.name)
+              : S.agent.deleteConfirmOnMachine(deleting.name, deleting.machine.label)}
         </p>
         {deleteError && (
           <p className="mt-2 text-xs text-red-600 dark:text-red-400">{deleteError}</p>
         )}
       </ConfirmModal>
-    </div>
+    </PageFrame>
   );
 }

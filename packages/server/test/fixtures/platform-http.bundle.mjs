@@ -2,8 +2,9 @@
  * Test fixture: a pushed platform that SERVES HTTP.
  *
  * The point of the seam it exercises: this bundle adds `/api/demo/ping`, replaces the
- * runtime's `/api/version`, and tries (and fails) to claim `/api/hmr/platform` — none of which
- * the runtime knows anything about. It arrives as bytes over one HTTP push, with no rebuild.
+ * runtime's `/api/version` and the host-command surface at `/api/command`, and carries the
+ * upgrade channel a generation must — none of which the runtime knows anything about. It
+ * arrives as bytes over one HTTP push, with no rebuild.
  *
  * Standalone on purpose, like the other fixtures: no kernel or arktype imports, only what an
  * independently built artifact can rely on.
@@ -37,7 +38,7 @@ const iface = {
 };
 
 const impl = {
-  create(_ctx, context) {
+  create(ctx, context) {
     return {
       park: () => context,
       info: () => ({ impl: "http-fixture" }),
@@ -63,13 +64,25 @@ const impl = {
             headers: { "content-type": "application/json" },
           });
         }
+        if (url.pathname === "/api/command") {
+          // The host-command surface belongs to the platform (it used to sit above the
+          // seam, where its shape could never be changed by a push).
+          return new Response(
+            JSON.stringify({ commands: [], offers: [], from: "pushed-platform" }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
         if (url.pathname === "/api/demo/boom") {
           throw new Error("deliberate platform failure");
         }
-        if (url.pathname.startsWith("/api/hmr")) {
-          // Never reached: the runtime keeps its upgrade channel, so a push cannot lock the
-          // installation out of being replaced.
-          return new Response("hijacked", { status: 418 });
+        if (url.pathname.startsWith("/api/hmr/")) {
+          // The upgrade channel is the platform's to serve; a generation without it is
+          // refused before commit (admitsUpgradeRoute). The protocol is the mechanism's,
+          // claimed off the registry — that is how this bundle carries it without a platform.
+          return ctx.resources.claim("platform.hmrControl").endpoint(request);
         }
         return null; // not mine — the runtime's own routes answer
       },

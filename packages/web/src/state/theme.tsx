@@ -1,23 +1,67 @@
 /**
- * Appearance context: light/dark theme (mode = light / dark / system) + font
- * size + theme color (accent).
- * - Theme: html.dark class + Tailwind dark: variant; system mode tracks prefers-color-scheme
- *   live. Dark mode defaults to pure black (styles.css overrides the neutral gray scale).
- * - Font size: scales the root font-size (rem-based text-* utilities scale along with it).
- * - Theme color: html[data-accent] overrides --accent-bg/--accent-fg; defaults to neutral
- *   (gray/white, follows light/dark).
+ * Appearance context: light/dark mode (light / dark / system), theme, text size, font pairing
+ * and accent.
+ * - Mode: html.dark class + Tailwind dark: variant; system mode tracks prefers-color-scheme
+ *   live.
+ * - Theme: html[data-theme] names the theme pack that renders the app, always written, with
+ *   data-theme-base beside it for a pack built on Frost. A built-in pack is in the bundled
+ *   stylesheet; a pack an admin imported on this server is a stylesheet of its own, which
+ *   lib/theme-pack-links.ts installs before the attributes name it, so a switch never paints half
+ *   a theme. A browser that stores no choice, or one this build cannot show, starts in Frost
+ *   (`INITIAL_THEME_ID`). Offered in Settings → Appearance, with the imported packs after the
+ *   built-in ones (lib/account-sync/theme-packs.ts keeps the list).
+ * - Text size: five steps that set the root font-size, so every rem-based type and density
+ *   token scales with it.
+ * - Font pairing: html[data-font-latin] / [data-font-cjk] override the reading and interface
+ *   sans (Latin) and the CJK face; absent = the theme's own. The theme's mono face is untouched.
+ * - Accent: html[data-accent] overrides the theme's accent tokens; "neutral" (no attribute) is
+ *   the theme's own accent. Each theme lists its own presets, and a stored preset the active
+ *   theme does not list paints nothing until a theme that lists it is active again.
+ * - Tool short names: whether a tool-call card names the built-in tools by a short alias
+ *   instead of the name the model calls them by. Display-only, default on.
  * - Terminal theme: its own light/dark/follow-the-app setting, following the app unless
  *   explicitly pinned — see TerminalThemeMode. It drives no class or variable here; the
  *   terminal reads `terminalDark` and paints itself, because Tailwind's dark: variant is
  *   anchored on html.dark and cannot express a light subtree inside a dark app.
- * All preferences persist to localStorage.
+ * - Theme colour: the meta tag follows the canvas the mode and theme paint (lib/theme-color.ts).
+ * All preferences follow the account: each is cached in localStorage for the first frame and
+ * written through lib/account-sync, which carries an edit to the account and, when the account's
+ * copy arrives, has this provider read the cache again. Reading them back, with validation and
+ * the legacy text-size migration, lives in theme-prefs.ts.
+ * The pre-paint script in index.html (the package's BOOT_SCRIPT) applies mode, theme, accent,
+ * text size and font pairing before the first frame; the effects here keep them in sync
+ * afterwards, through the same applyThemeAttributes the package defines.
  */
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
+import type { ThemePackDto } from "@prismshadow/penguin-server/api";
+import {
+  DEFAULT_ACTIVITY_DISPLAY_MODE,
+  type ActivityDisplayMode,
+  type ThemeId,
+} from "@prismshadow/penguin-ui";
+import { applyThemeAttributes, THEME_STORAGE_KEYS } from "@prismshadow/penguin-ui/boot";
+import type { AccentChoice } from "@prismshadow/penguin-ui/boot";
+import {
+  ACTIVITY_DISPLAY_MODE_KEY,
+  activityDisplayModeValue,
+  CURRENCY_KEY,
+  TERMINAL_THEME_KEY,
+  TOOL_ALIASES_KEY,
+  readAccent,
+  readThemeId,
+  readThemePrefs,
+} from "./theme-prefs";
+import { shownTheme, type ThemeEntry } from "./theme-entries";
+import { subscribeAccountApplied, writeCached } from "../lib/account-sync/cache";
+import { useThemePackList } from "../lib/account-sync/theme-packs";
+import { syncThemeColor } from "../lib/theme-color";
+import { createThemeSwitcher, type ThemeTarget } from "../lib/theme-pack-links";
+import type { FontCjk, FontLatin, TextSize } from "./theme-prefs";
 
+export type { FontCjk, FontLatin, TextSize, ThemeEntry, ThemeId, ThemeTarget };
 export type ThemeMode = "light" | "dark" | "system";
-export type FontScale = "sm" | "md" | "lg";
-export type Accent = "neutral" | "blue" | "green" | "violet" | "rose" | "amber";
+export type Accent = AccentChoice;
 /**
  * The terminal's appearance. By default it follows the app ("app"): switching the app
  * between light and dark carries the terminal along. Pinning "light" or "dark" decouples
@@ -31,22 +75,45 @@ export type Currency = "USD" | "CNY";
 /** 1 USD ≈ 7 CNY (fixed conversion rate). */
 export const USD_TO_CNY = 7;
 
-const MODE_KEY = "penguin.theme";
-const FONT_KEY = "penguin.fontScale";
-const ACCENT_KEY = "penguin.accent";
-const CURRENCY_KEY = "penguin.currency";
-const TERMINAL_KEY = "penguin.terminal.theme";
-
-/** Font size tier → root font-size (px): overall slightly larger than the system default for readability. */
-const FONT_PX: Record<FontScale, string> = { sm: "16px", md: "18px", lg: "20px" };
+const MODE_KEY = THEME_STORAGE_KEYS.mode;
+const THEME_ID_KEY = THEME_STORAGE_KEYS.themeId;
+const TEXT_SIZE_KEY = THEME_STORAGE_KEYS.textSize;
+const FONT_LATIN_KEY = THEME_STORAGE_KEYS.fontLatin;
+const FONT_CJK_KEY = THEME_STORAGE_KEYS.fontCjk;
+const ACCENT_KEY = THEME_STORAGE_KEYS.accent;
 
 interface ThemeContextValue {
   mode: ThemeMode;
   /** Resolved effective theme (system mode already resolved against the system preference). */
   dark: boolean;
   setMode: (mode: ThemeMode) => void;
-  fontScale: FontScale;
-  setFontScale: (scale: FontScale) => void;
+  /**
+   * The chosen theme as it reads: a built-in pack's id, or an imported pack's that this browser
+   * has the list entry of (theme-prefs.ts). What the picker marks.
+   */
+  themeId: string;
+  setThemeId: (themeId: string) => void;
+  /** The chosen theme's entry: its names, swatches and accent presets. */
+  theme: ThemeEntry;
+  /**
+   * What <html> shows now. It trails `themeId` while an imported pack's stylesheet loads, and
+   * stays on the theme shown before when that stylesheet fails. A new value each time the root
+   * changes, so a copy of the appearance (a Workbench's frame) knows to copy again.
+   */
+  appliedTheme: ThemeTarget;
+  /** The chosen pack, when its stylesheet failed to load; null otherwise. */
+  themePackFailed: string | null;
+  /** Asks for the chosen pack's stylesheet again. */
+  retryThemePack: () => void;
+  textSize: TextSize;
+  setTextSize: (size: TextSize) => void;
+  /** The Latin sans the theme's own is replaced with ("theme" = keep the theme's). */
+  fontLatin: FontLatin;
+  setFontLatin: (font: FontLatin) => void;
+  /** The CJK face the theme's own is replaced with ("theme" = keep the theme's). */
+  fontCjk: FontCjk;
+  setFontCjk: (font: FontCjk) => void;
+  /** The stored choice, which may name a preset the active theme does not list (see effectiveAccent). */
   accent: Accent;
   setAccent: (accent: Accent) => void;
   /** Display currency for prices (shared by Cost Center and Model Library; always stored as USD). */
@@ -54,6 +121,12 @@ interface ThemeContextValue {
   setCurrency: (currency: Currency) => void;
   terminalMode: TerminalThemeMode;
   setTerminalMode: (mode: TerminalThemeMode) => void;
+  /** How work groups show thinking and tool steps: Standard, Expanded or Compact. */
+  activityDisplayMode: ActivityDisplayMode;
+  setActivityDisplayMode: (mode: ActivityDisplayMode) => void;
+  /** Whether tool-call cards name the built-in tools by their short alias. */
+  toolAliases: boolean;
+  setToolAliases: (on: boolean) => void;
   /** Resolved terminal appearance ("app" already resolved against the app's own). */
   terminalDark: boolean;
 }
@@ -66,31 +139,22 @@ function initialMode(): ThemeMode {
   return "system";
 }
 
-function initialFontScale(): FontScale {
-  const stored = localStorage.getItem(FONT_KEY);
-  if (stored === "sm" || stored === "md" || stored === "lg") return stored;
-  return "md";
-}
-
-function initialAccent(): Accent {
-  const stored = localStorage.getItem(ACCENT_KEY);
-  if (
-    stored === "neutral" ||
-    stored === "blue" ||
-    stored === "green" ||
-    stored === "violet" ||
-    stored === "rose" ||
-    stored === "amber"
-  ) {
-    return stored;
-  }
-  return "neutral";
-}
-
 function initialTerminalMode(): TerminalThemeMode {
-  const stored = localStorage.getItem(TERMINAL_KEY);
+  const stored = localStorage.getItem(TERMINAL_THEME_KEY);
   if (stored === "light" || stored === "dark" || stored === "app") return stored;
   return "app";
+}
+
+/** Default on, so anything but the explicit off value reads as on (an absent value included). */
+function initialToolAliases(): boolean {
+  return localStorage.getItem(TOOL_ALIASES_KEY) !== "0";
+}
+
+function initialActivityDisplayMode(): ActivityDisplayMode {
+  return (
+    activityDisplayModeValue(localStorage.getItem(ACTIVITY_DISPLAY_MODE_KEY)) ??
+    DEFAULT_ACTIVITY_DISPLAY_MODE
+  );
 }
 
 function initialCurrency(): Currency {
@@ -101,30 +165,104 @@ function systemDark(): boolean {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
+/** Nothing imported: the list before this browser has read it. One identity, so effects keep still. */
+const NO_PACKS: readonly ThemePackDto[] = [];
+
+const targetOf = (theme: ThemeEntry): ThemeTarget => ({
+  id: theme.id,
+  base: theme.base,
+  href: theme.href,
+});
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>(initialMode);
   const [sysDark, setSysDark] = useState(systemDark);
-  const [fontScale, setFontScaleState] = useState<FontScale>(initialFontScale);
-  const [accent, setAccentState] = useState<Accent>(initialAccent);
+  // One read for the lot, which also migrates the legacy text-size key.
+  const [initial] = useState(() => readThemePrefs(localStorage));
+  const [themeId, setThemeIdState] = useState<string>(initial.themeId);
+  const [textSize, setTextSizeState] = useState<TextSize>(initial.textSize);
+  const [fontLatin, setFontLatinState] = useState<FontLatin>(initial.fontLatin);
+  const [fontCjk, setFontCjkState] = useState<FontCjk>(initial.fontCjk);
+  const [accent, setAccentState] = useState<Accent>(initial.accent);
   const [currency, setCurrencyState] = useState<Currency>(initialCurrency);
   const [terminalMode, setTerminalModeState] = useState<TerminalThemeMode>(initialTerminalMode);
+  const [activityDisplayMode, setActivityDisplayModeState] = useState(initialActivityDisplayMode);
+  const [toolAliases, setToolAliasesState] = useState<boolean>(initialToolAliases);
+
+  // The account's preferences replaced the cached ones at sign-in:
+  // read every one again. The attribute effects below then repaint from the new state.
+  useEffect(
+    () =>
+      subscribeAccountApplied(() => {
+        const next = readThemePrefs(localStorage);
+        setModeState(initialMode());
+        setThemeIdState(next.themeId);
+        setTextSizeState(next.textSize);
+        setFontLatinState(next.fontLatin);
+        setFontCjkState(next.fontCjk);
+        setAccentState(next.accent);
+        setCurrencyState(initialCurrency());
+        setTerminalModeState(initialTerminalMode());
+        setToolAliasesState(initialToolAliases());
+        setActivityDisplayModeState(initialActivityDisplayMode());
+      }),
+    [],
+  );
+
+  // The server's imported packs, as this browser last read them. A list that changed may name
+  // the stored pack (it arrived) or no longer name it (it was removed, which shows Frost): the
+  // stored theme and accent are read again. Neither is ever rewritten for it.
+  const packs = useThemePackList().value ?? NO_PACKS;
+  useEffect(() => {
+    setThemeIdState(readThemeId(localStorage));
+    setAccentState(readAccent(localStorage));
+  }, [packs]);
+  const theme = useMemo(() => shownTheme(themeId, packs), [themeId, packs]);
+
+  const [appliedTheme, setAppliedTheme] = useState<ThemeTarget>(() => targetOf(theme));
+  const [themePackFailed, setThemePackFailed] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [switcher] = useState(() =>
+    createThemeSwitcher(document, {
+      applied: (target) => {
+        setAppliedTheme(target);
+        setThemePackFailed(null);
+      },
+      failed: (id) => setThemePackFailed(id),
+    }),
+  );
 
   const dark = mode === "system" ? sysDark : mode === "dark";
   const terminalDark = terminalMode === "app" ? dark : terminalMode === "dark";
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
+    applyThemeAttributes(document.documentElement, { dark });
   }, [dark]);
 
+  // Every theme is named on the root; an imported pack only once its stylesheet is in.
+  const { id: shownId, base: shownBase, href: shownHref } = theme;
   useEffect(() => {
-    document.documentElement.style.fontSize = FONT_PX[fontScale];
-  }, [fontScale]);
+    switcher.show({ id: shownId, base: shownBase, href: shownHref });
+  }, [switcher, shownId, shownBase, shownHref, attempt]);
 
   useEffect(() => {
-    // neutral relies on the CSS default (follows light/dark) and sets no data-accent.
-    if (accent === "neutral") delete document.documentElement.dataset.accent;
-    else document.documentElement.dataset.accent = accent;
+    applyThemeAttributes(document.documentElement, { textSize });
+  }, [textSize]);
+
+  useEffect(() => {
+    // "theme" removes the attribute: the theme's own face applies.
+    applyThemeAttributes(document.documentElement, { fontLatin, fontCjk });
+  }, [fontLatin, fontCjk]);
+
+  useEffect(() => {
+    // neutral leaves the theme's own accent (follows light/dark) and sets no data-accent.
+    applyThemeAttributes(document.documentElement, { accent });
   }, [accent]);
+
+  // After the attribute effects above, so the canvas read is the one now painted.
+  useEffect(() => {
+    syncThemeColor(document);
+  }, [dark, appliedTheme]);
 
   // system mode: track system preference changes.
   useEffect(() => {
@@ -137,28 +275,55 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, [mode]);
 
   const setMode = useCallback((next: ThemeMode) => {
-    localStorage.setItem(MODE_KEY, next);
+    writeCached(MODE_KEY, next);
     setModeState(next);
   }, []);
 
-  const setFontScale = useCallback((next: FontScale) => {
-    localStorage.setItem(FONT_KEY, next);
-    setFontScaleState(next);
+  const setThemeId = useCallback((next: string) => {
+    writeCached(THEME_ID_KEY, next);
+    setThemeIdState(next);
+  }, []);
+
+  const retryThemePack = useCallback(() => setAttempt((n) => n + 1), []);
+
+  const setTextSize = useCallback((next: TextSize) => {
+    writeCached(TEXT_SIZE_KEY, next);
+    setTextSizeState(next);
+  }, []);
+
+  const setFontLatin = useCallback((next: FontLatin) => {
+    writeCached(FONT_LATIN_KEY, next);
+    setFontLatinState(next);
+  }, []);
+
+  const setFontCjk = useCallback((next: FontCjk) => {
+    writeCached(FONT_CJK_KEY, next);
+    setFontCjkState(next);
   }, []);
 
   const setAccent = useCallback((next: Accent) => {
-    localStorage.setItem(ACCENT_KEY, next);
+    writeCached(ACCENT_KEY, next);
     setAccentState(next);
   }, []);
 
   const setCurrency = useCallback((next: Currency) => {
-    localStorage.setItem(CURRENCY_KEY, next);
+    writeCached(CURRENCY_KEY, next);
     setCurrencyState(next);
   }, []);
 
   const setTerminalMode = useCallback((next: TerminalThemeMode) => {
-    localStorage.setItem(TERMINAL_KEY, next);
+    writeCached(TERMINAL_THEME_KEY, next);
     setTerminalModeState(next);
+  }, []);
+
+  const setActivityDisplayMode = useCallback((next: ActivityDisplayMode) => {
+    writeCached(ACTIVITY_DISPLAY_MODE_KEY, next);
+    setActivityDisplayModeState(next);
+  }, []);
+
+  const setToolAliases = useCallback((next: boolean) => {
+    writeCached(TOOL_ALIASES_KEY, next ? "1" : "0");
+    setToolAliasesState(next);
   }, []);
 
   return (
@@ -167,8 +332,18 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         mode,
         dark,
         setMode,
-        fontScale,
-        setFontScale,
+        themeId,
+        setThemeId,
+        theme,
+        appliedTheme,
+        themePackFailed: themePackFailed === theme.id ? themePackFailed : null,
+        retryThemePack,
+        textSize,
+        setTextSize,
+        fontLatin,
+        setFontLatin,
+        fontCjk,
+        setFontCjk,
         accent,
         setAccent,
         currency,
@@ -176,11 +351,20 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         terminalMode,
         setTerminalMode,
         terminalDark,
+        activityDisplayMode,
+        setActivityDisplayMode,
+        toolAliases,
+        setToolAliases,
       }}
     >
       {children}
     </ThemeContext.Provider>
   );
+}
+
+/** Embedded read-only transcript views can render without an appearance provider. */
+export function useActivityAppearance() {
+  return useContext(ThemeContext);
 }
 
 export function useTheme(): ThemeContextValue {
@@ -189,12 +373,24 @@ export function useTheme(): ThemeContextValue {
   return ctx;
 }
 
-/** Display swatches for theme color presets (neutral uses a neutral gray). */
-export const ACCENT_SWATCHES: ReadonlyArray<{ value: Accent; color: string }> = [
-  { value: "neutral", color: "#6b7280" },
-  { value: "blue", color: "#2563eb" },
-  { value: "green", color: "#15803d" },
-  { value: "violet", color: "#7c3aed" },
-  { value: "rose", color: "#be123c" },
-  { value: "amber", color: "#b45309" },
-];
+/**
+ * The accent swatches a theme offers: "neutral" first (the theme's own accent, the absence of a
+ * choice), then the theme's own presets in its own order, painted in their light values — save
+ * one: in dark, a preset that is the pack's own light ink (Doodle's `ink`) is painted in the
+ * pack's dark ink, because a near-black dot on a dark row cannot be seen.
+ */
+export function accentSwatches(
+  theme: ThemeEntry,
+  dark = false,
+): ReadonlyArray<{ value: Accent; color: string }> {
+  // "Theme's own" paints the accent that choice resolves to — black (white in dark) in most
+  // built-in themes, the ballpoint blue in Doodle — rather than a stand-in grey.
+  const own = theme.accent.own;
+  const ink = theme.swatches.light.ink.toLowerCase();
+  const paint = (swatch: string) =>
+    dark && swatch.toLowerCase() === ink ? theme.swatches.dark.ink : swatch;
+  return [
+    { value: "neutral", color: dark ? own.dark : own.light },
+    ...theme.accent.presets.map((preset) => ({ value: preset.id, color: paint(preset.swatch) })),
+  ];
+}

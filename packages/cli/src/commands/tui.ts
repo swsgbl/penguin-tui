@@ -14,13 +14,16 @@
  * `penguin run` / `penguin chat`.
  */
 import type { Command } from "commander";
-import type { Messages } from "../i18n.js";
+import { Bind, Component } from "@prismshadow/penguin-core/kernel";
+import type { CliCommandCode, CliCommandProgram } from "@prismshadow/penguin-core/cli";
+import type { Messages } from "@prismshadow/penguin-server/cli";
 import { runTui } from "../tui/app.js";
+
+/** The node the host located for a key, typed with this package's commander. */
+const node = (command: CliCommandProgram): Command => command as Command;
 
 export function registerTuiCommand(program: Command, t: Messages): void {
   program
-    .command("tui")
-    .description(t.tui.desc)
     .option("--model-id <id>", t.common.modelId)
     .option("--provider <group>", t.common.provider)
     .option("--project-id <id>", t.common.projectId)
@@ -44,4 +47,30 @@ export function registerTuiCommand(program: Command, t: Messages): void {
       }
       await runTui(opts, t);
     });
+}
+
+/** `penguin tui`. */
+@Component({
+  contributes: {
+    "CliCommandsModule.commands": [
+      {
+        id: "cli.tui",
+        key: "tui",
+        summary: {
+          en: "Open the full-screen terminal UI",
+          zh: "打开全屏终端界面",
+        },
+      },
+    ],
+  },
+})
+export class TuiCommand {
+  @Bind("cli.tui") command!: CliCommandCode<Messages>;
+  setup() {
+    this.command = {
+      register: (command, ctx) => {
+        registerTuiCommand(node(command), ctx.messages);
+      },
+    };
+  }
 }

@@ -9,9 +9,14 @@
  * evicted; if there's still no room, the tool rejects spawning a new one.
  * Docs: /docs/tools § "Background session caps".
  */
-import type { ApproveFn, BackgroundSubagentInfo } from "../../../interfaces/index.js";
+import type {
+  ApproveFn,
+  BackgroundSubagentInfo,
+  SubagentResolver,
+  SubagentRunner,
+} from "../../../interfaces/index.js";
 import { BackgroundRegistry } from "../background/index.js";
-import type { ManagedSubagentSession } from "./session.js";
+import { ManagedSubagentSession } from "./session.js";
 
 /**
  * Cap on concurrently managed background subagent sessions. This is a **spawn admission cap**,
@@ -71,7 +76,7 @@ export class SubagentSessionManager {
     this.approvalFallback = approve;
     for (const session of [...this.live]) {
       if (session.disposed) {
-        this.live.delete(session);
+        this.dropDisposed(session);
         continue;
       }
       session.setFallbackApprovalSink(approve);
@@ -88,7 +93,7 @@ export class SubagentSessionManager {
     let found: ManagedSubagentSession | undefined;
     for (const session of [...this.live]) {
       if (session.disposed) {
-        this.live.delete(session);
+        this.dropDisposed(session);
         continue;
       }
       if (session.sessionId === sessionId) found = session;
@@ -103,7 +108,7 @@ export class SubagentSessionManager {
     const out: BackgroundSubagentInfo[] = [];
     for (const session of [...this.live]) {
       if (session.disposed) {
-        this.live.delete(session);
+        this.dropDisposed(session);
         continue;
       }
       out.push({
@@ -127,26 +132,32 @@ export class SubagentSessionManager {
    * object nobody holds any more.
    */
   hasRunning(): boolean {
-    return this.registry.list().some(({ task }) => task.running);
+    return this.resuming.size > 0 || this.registry.list().some(({ task }) => task.running);
   }
 
   /**
    * Registers a still-running session as a background session, allocating and returning a
-   * unique `subagent_id`: `subagent-<last 8 hex of child Session id>` (falls back to random on
+   * real Session address: the last eight characters of its child Session id (full Session id on
    * collision), whose suffix aligns with the message origin/frontend nesting label
    * (`agent-<last 3 chars>`) for correlation.
    */
-  register(session: ManagedSubagentSession): string {
+  register(session: ManagedSubagentSession, alias?: string): string {
     // A full yield window has elapsed since the pre-spawn makeRoom check, so the registry may
     // have been filled by parallel calls in the meantime: free up room once more (only evicting
     // completed, idle ones); if still no room, register anyway, tolerating a brief overshoot
     // (see MAX_SESSIONS).
     this.registry.makeRoom(false);
-    const id = this.registry.register(session, session.sessionId.slice(-8));
-    // Tombstone for the revival path: a subagent session is never destroyed the way a process
-    // is — releasing it (idle eviction) only frees the slot, and this record lets a later
-    // input_subagent on the same id resume the child instead of erroring. Parent-session
-    // lifetime, one small record per registration.
+    return this.registry.registerAs(session, this.remember(session, alias));
+  }
+
+  /** Keep just the original identity after a foreground window has already finished. */
+  remember(session: ManagedSubagentSession, alias?: string): string {
+    const previous = this.registered.get(session.sessionId);
+    if (previous) return session.sessionId;
+    const short = session.sessionId.slice(-8);
+    const prior = this.registered.get(short);
+    const id =
+      alias ?? (prior && prior.sessionId !== session.sessionId ? session.sessionId : short);
     this.registered.set(id, {
       sessionId: session.sessionId,
       ...(session.resumeAgentId !== undefined ? { agentId: session.resumeAgentId } : {}),
@@ -162,13 +173,95 @@ export class SubagentSessionManager {
     return this.registered.get(subagentId);
   }
 
+  /** Resolve a real id/suffix against this environment when there is no wider host index. */
+  localTarget(address: string): { sessionId: string; agentId?: string } | undefined {
+    if (address.startsWith("subagent-")) return this.releasedInfo(address);
+    const suffix = address;
+    const ids = new Map<string, { sessionId: string; agentId?: string }>();
+    for (const child of this.live) {
+      if (!child.disposed) ids.set(child.sessionId, { sessionId: child.sessionId });
+    }
+    for (const child of this.registered.values()) ids.set(child.sessionId, child);
+    if (ids.has(suffix)) return ids.get(suffix);
+    if (suffix.length >= 8) {
+      const matches = [...ids.values()].filter((child) => child.sessionId.endsWith(suffix));
+      if (matches.length > 1)
+        throw new Error("Ambiguous Session suffix. Supply more characters or the full Session ID.");
+      if (matches.length) return matches[0];
+    }
+    return this.releasedInfo(address);
+  }
+
+  resolveHistorical?: SubagentResolver;
+  private readonly resuming = new Map<
+    string,
+    { job: Promise<ManagedSubagentSession | null>; callers: Set<AbortSignal | undefined> }
+  >();
+
+  /** One runtime per child, even when the panel and two tool calls reach a released Session together. */
+  async restore(
+    clue: { sessionId: string; agentId?: string },
+    runner: SubagentRunner,
+    alias?: string,
+    signal?: AbortSignal,
+  ): Promise<ManagedSubagentSession | null> {
+    if (signal?.aborted) return null;
+    const existing = this.bySessionId(clue.sessionId);
+    if (existing) return existing;
+    const pending = this.resuming.get(clue.sessionId);
+    if (pending) {
+      pending.callers.add(signal);
+      return pending.job;
+    }
+    if (this.isDisposed || !runner.resume || !this.makeRoom()) return null;
+    const callers = new Set([signal]);
+    const job = runner.resume(clue).then(async (handle) => {
+      if (
+        this.isDisposed ||
+        handle.sessionId !== clue.sessionId ||
+        [...callers].every((caller) => caller?.aborted)
+      ) {
+        await handle.dispose();
+        return null;
+      }
+      const child = new ManagedSubagentSession(
+        handle,
+        clue.agentId !== undefined ? { resumeAgentId: clue.agentId } : {},
+      );
+      this.track(child);
+      this.register(child, alias);
+      return child;
+    });
+    this.resuming.set(clue.sessionId, { job, callers });
+    try {
+      return await job;
+    } finally {
+      this.resuming.delete(clue.sessionId);
+    }
+  }
+
   /** Looks up a session by subagent_id and refreshes its access time; returns undefined if not found. */
   get(subagentId: string): ManagedSubagentSession | undefined {
     return this.registry.get(subagentId);
   }
 
-  /** Disposes: removes the fallback registration and finalizes all sessions (the process 'exit' fallback is hooked by the registry itself). Idempotent. */
-  dispose(): void {
+  /** A killed session leaves the index once its round has wound down: until then dispose still waits for it. */
+  private dropDisposed(session: ManagedSubagentSession): void {
+    if (!session.running) this.live.delete(session);
+  }
+
+  /**
+   * Disposes: removes the fallback registration and kills every session — registered, still in
+   * a foreground window, or killed and still winding down — and resolves once each has finished
+   * writing (the process 'exit' fallback is hooked by the registry itself). Idempotent.
+   */
+  dispose(): Promise<void> {
+    const children = new Set([...this.live, ...this.registry.list().map(({ task }) => task)]);
     this.registry.dispose();
+    for (const child of children) child.kill();
+    return Promise.allSettled([
+      ...[...children].map((child) => child.whenSettled()),
+      ...[...this.resuming.values()].map(({ job }) => job),
+    ]).then(() => {});
   }
 }

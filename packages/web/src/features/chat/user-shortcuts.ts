@@ -22,13 +22,14 @@
  * `test/user-shortcuts.test.ts` fails if the two copies drift apart.
  */
 import type { DraftShortcut } from "@prismshadow/penguin-server/api";
+import { randomHex } from "../../lib/random-id";
 
 /** A saved shortcut, as stored and as rendered. Re-exported from the API type so the two cannot drift. */
 export type UserShortcut = DraftShortcut;
 
 /** Most shortcuts one user may keep. Past this a click-to-pick list is a search problem. */
 export const SHORTCUT_MAX_COUNT = 3;
-/** Longest title, in characters: what one folder row shows without truncating. */
+/** Longest title, in characters: the limit for a shortcut button label. */
 export const SHORTCUT_TITLE_MAX = 40;
 /** Longest prompt body, in characters: about three times the longest built-in example. */
 export const SHORTCUT_PROMPT_MAX = 4000;
@@ -38,7 +39,7 @@ export const SHORTCUT_PROMPT_MAX = 4000;
  * opaque, and never derived from the title — a rename must not change what an edit addresses.
  */
 export function newShortcutId(): string {
-  return `sc-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  return `sc-${randomHex(12)}`;
 }
 
 /** One trimmed, length-capped string field read back out of free-form JSON; null when unusable. */

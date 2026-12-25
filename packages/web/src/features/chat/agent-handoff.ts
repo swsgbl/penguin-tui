@@ -9,25 +9,26 @@
  *   `/model` fork must refuse to go at all).
  *
  * The origin **marker blocks** these flows produce and render — `[handoff_from]`,
- * `[scheduled_task]`, `[model_switch_from]` — are defined in core's marker module
- * (`@prismshadow/penguin-core/markers`) alongside every other message marker, and are
+ * `[scheduled_task]`, `[model_switch_from]` — are defined in the AMSP package's marker module
+ * (`@prismshadow/amsp/markers`) alongside every other message marker, and are
  * re-exported below under this feature's existing names.
  */
-import { buildHandoffMessage, buildModelSwitchMessage } from "@prismshadow/penguin-core/markers";
+import { buildHandoffMessage, buildModelSwitchMessage } from "@prismshadow/amsp/markers";
 import type { AgentSummary } from "@prismshadow/penguin-server/api";
+import { isConversationAgent } from "../../lib/builtin-agents";
 
 export {
   parseBackgroundTaskDoneMessage,
   parseHandoffMessage,
   parseModelSwitchMessage,
   parseScheduledMessage,
-} from "@prismshadow/penguin-core/markers";
+} from "@prismshadow/amsp/markers";
 export type {
   BackgroundTaskDone,
   HandoffOrigin,
   ModelSwitchOrigin,
   ScheduledOrigin,
-} from "@prismshadow/penguin-core/markers";
+} from "@prismshadow/amsp/markers";
 
 /** First message of an `/agent` handoff conversation (core's `[handoff_from]` origin block). */
 export const handoffMessage = buildHandoffMessage;
@@ -38,12 +39,13 @@ export const modelSwitchMessage = buildModelSwitchMessage;
  * Filters the `/agent` picker's candidates by its search box: a case-insensitive **substring**
  * match on the agentId or the display name — the same rule the model picker's search box uses,
  * so a word typed from memory ("creator") still finds the agent wherever it sits in the id. An
- * empty query returns every candidate.
+ * empty query returns every candidate but the system Agent, which takes no conversation.
  */
 export function filterAgents(agents: AgentSummary[], query: string): AgentSummary[] {
   const q = query.trim().toLowerCase();
-  if (!q) return agents;
-  return agents.filter(
+  const candidates = agents.filter(isConversationAgent);
+  if (!q) return candidates;
+  return candidates.filter(
     (a) => a.agentId.toLowerCase().includes(q) || (a.name ?? "").toLowerCase().includes(q),
   );
 }

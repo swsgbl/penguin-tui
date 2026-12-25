@@ -4,6 +4,7 @@
  *   POST     /api/projects/:p/agents/:a/skills/template-placeholder  # insert/migrate the {{SKILLS}} placeholder (any member)
  *   POST     /api/projects/:p/agents/:a/skills/archive    # install one skill from an uploaded zip (any member)
  *   GET      /api/projects/:p/agents/:a/skills/:name/archive  # export one installed skill as a zip (any member)
+ *   GET      /api/projects/:p/agents/:a/skills/:name/icon     # its icon, as an image (any member; http/icon-response.ts)
  *   DELETE   /api/projects/:p/agents/:a/skills/:name      # uninstall (any member)
  * Installing from the library goes through the plugin routes (plugins.ts), which write each
  * of a plugin's skills to agent_state/skills/<name>/. The archive routes are symmetric: POST
@@ -18,43 +19,42 @@ import { strFromU8, zipSync } from "fflate";
 import { Hono } from "hono";
 import {
   listInstalledSkills,
+  readInstalledIcon,
   removeSkill,
   replaceSkillDirectory,
   skillsDir,
   parseSkillFrontmatter,
   PLUGIN_NAME_PATTERN,
+  isWindowsReservedName,
+  WINDOWS_RESERVED_RULE,
 } from "@prismshadow/penguin-core";
 import type { AgentSkillsResponse } from "../../api/types.js";
 import type { AppEnv } from "../../auth/middleware.js";
-import type { AppDeps } from "../../app.js";
+import type { ServerConfig } from "../../config.js";
+
+/** What this route group reaches — bound by its module (src/modules). */
+export interface SkillsRouteDeps {
+  agentConfigService: AgentConfig;
+  config: ServerConfig;
+  access: Access;
+}
 import { HttpError } from "../errors.js";
 import { badRequest, readJson, requireString, requireValidId } from "../validate.js";
-import { toSkillItem } from "../../services/plugin-library.js";
+import { iconResponse } from "../icon-response.js";
+import { agentSkillIconRoute, toSkillItem } from "../../services/plugin-library.js";
 import {
+  MAX_ARCHIVE_BYTES,
   MAX_ARCHIVE_FILES,
   MAX_FILE_BYTES,
   MAX_TOTAL_BYTES,
+  assertSafeEntryPath,
   skillTooLarge,
   unzipBounded,
-} from "../../services/skill-import-limits.js";
-
-/** Decoded zip cap: aligned with the Agent snapshot import (stays within the 20MB body limit after base64). Shared with the hooks archive routes. */
-export const MAX_ARCHIVE_BYTES = 14 * 1024 * 1024;
-
-/**
- * Validates one zip entry path (zip-slip guard): rejects absolute paths (leading "/" or a
- * drive letter), backslashes and any ".." segment — a malicious archive must never write
- * outside the target Skill directory. Shared with the hooks archive routes.
- */
-export function assertSafeEntryPath(name: string): void {
-  if (name.includes("\\")) throw badRequest(`Invalid zip entry path (backslash): ${name}`);
-  if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) {
-    throw badRequest(`Invalid zip entry path (absolute): ${name}`);
-  }
-  if (name.split("/").some((segment) => segment === "..")) {
-    throw badRequest(`Invalid zip entry path (traversal): ${name}`);
-  }
-}
+} from "@prismshadow/penguin-library-http/skill-import-limits";
+import { Bind, Component } from "@prismshadow/penguin-core/kernel";
+import type { ClassCtx } from "@prismshadow/penguin-core/kernel";
+import type { AgentConfig } from "../../mechanisms/agents.js";
+import type { Access } from "@prismshadow/penguin-library-project";
 
 /** A skill decoded from an uploaded zip: name + file bytes keyed by path relative to the skill directory. */
 interface ArchiveSkill {
@@ -168,21 +168,23 @@ function explicitSkillVersion(skillMd: string): string | null {
 }
 
 /** /api/projects/:p/agents/:a/skills: read, import/export and uninstall are all Project-member operations. */
-export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
+export function agentSkillsRoutes(deps: SkillsRouteDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   const listResponse = async (
     projectId: string,
     agentId: string,
   ): Promise<AgentSkillsResponse> => ({
-    skills: (await listInstalledSkills(deps.config.root, projectId, agentId)).map(toSkillItem),
+    skills: (await listInstalledSkills(deps.config.root, projectId, agentId)).map((skill) =>
+      toSkillItem(skill, agentSkillIconRoute(projectId, agentId, skill.name)),
+    ),
   });
 
   app.get("/", async (c) => {
     // Defensive id validation happens before any path construction: prevents path traversal for cross-Project privilege escalation.
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     await deps.agentConfigService.requireExists(projectId, agentId);
     return c.json(await listResponse(projectId, agentId));
   });
@@ -193,7 +195,7 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
   app.post("/template-placeholder", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     const view = await deps.agentConfigService.insertTemplatePlaceholder(
       projectId,
       agentId,
@@ -208,7 +210,7 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
   app.post("/archive", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     await deps.agentConfigService.requireExists(projectId, agentId);
     const body = await readJson(c);
     const dataBase64 = requireString(body, "dataBase64", { minLen: 1, maxLen: 20 * 1024 * 1024 });
@@ -235,6 +237,12 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
         throw new HttpError(409, "skill_exists", `Skill is already installed: ${skill.name}`);
       }
     }
+    // A new Skill takes no name Windows refuses; one already on disk is replaced as it is.
+    if (isWindowsReservedName(skill.name) && (await fs.lstat(dir).catch(() => null)) === null) {
+      throw badRequest(
+        `Invalid skill name ${JSON.stringify(skill.name)}: ${WINDOWS_RESERVED_RULE}.`,
+      );
+    }
     // Replace semantics (same as reinstalling from the library): the archive's files are
     // staged and swapped in, so no stale file survives and an interrupted import leaves no
     // half-written Skill behind (subdirectories kept).
@@ -243,12 +251,12 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
   });
 
   // Export one installed skill as a zip: served verbatim as an attachment (same shape as
-  // the snapshot export / trace download — a direct binary body, not a JSON envelope), so
+  // the Agent export / trace download — a direct binary body, not a JSON envelope), so
   // what's downloaded can be re-imported byte-compatibly via the POST archive route.
   app.get("/:name/archive", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     const name = requireValidId(c, "name");
     const dir = path.join(skillsDir(deps.config.root, projectId, agentId), name);
     // Installed-check uses the same criterion as listInstalledSkills: skills/<name>/SKILL.md exists.
@@ -273,10 +281,21 @@ export function agentSkillsRoutes(deps: AppDeps): Hono<AppEnv> {
     });
   });
 
+  // The icon in the skill's directory, read the way the listing reads it (so an icon.<ext> that
+  // will not do is a 404 here too); `?rev=` is only the listing's cache key.
+  app.get("/:name/icon", async (c) => {
+    const projectId = requireValidId(c, "projectId");
+    const agentId = requireValidId(c, "agentId");
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
+    const name = requireValidId(c, "name");
+    const dir = path.join(skillsDir(deps.config.root, projectId, agentId), name);
+    return iconResponse(await readInstalledIcon(dir));
+  });
+
   app.delete("/:name", async (c) => {
     const projectId = requireValidId(c, "projectId");
     const agentId = requireValidId(c, "agentId");
-    deps.projectService.requireProjectAccess(c.var.user.userId, projectId);
+    deps.access.requireProjectAccess(c.var.user.userId, projectId);
     const name = requireValidId(c, "name");
     // Installed-check uses the same criterion as listInstalledSkills: skills/<name>/SKILL.md exists.
     const file = path.join(skillsDir(deps.config.root, projectId, agentId), name, "SKILL.md");
