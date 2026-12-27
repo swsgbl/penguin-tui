@@ -1,13 +1,13 @@
 diff --git a/packages/cli/package.json b/packages/cli/package.json
-index 99d124f5d..887016138 100644
+index 8471004db..9d7d239e2 100644
 --- a/packages/cli/package.json
 +++ b/packages/cli/package.json
-@@ -45,6 +45,7 @@
+@@ -47,6 +47,7 @@
      "@penguinharness/trace-lookup": "workspace:*",
      "@penguinharness/use-bento-slides": "workspace:*",
      "@prismshadow/a2ui": "workspace:*",
 +    "@prismshadow/amsp": "workspace:*",
-     "@prismshadow/mmsp": "^0.5.12",
+     "@prismshadow/mmsp": "^0.6.1",
      "@prismshadow/penguin-core": "workspace:*",
      "@prismshadow/penguin-server": "workspace:*",
 diff --git a/packages/cli/src/commands/tui.ts b/packages/cli/src/commands/tui.ts
@@ -93,10 +93,10 @@ index 000000000..48d140de2
 +  }
 +}
 diff --git a/packages/cli/src/render.ts b/packages/cli/src/render.ts
-index 09b7ab8c0..7a67aa7b2 100644
+index 9d40b822a..b7ee3334e 100644
 --- a/packages/cli/src/render.ts
 +++ b/packages/cli/src/render.ts
-@@ -208,6 +208,18 @@ export interface RenderOptions {
+@@ -209,6 +209,18 @@ export interface RenderOptions {
     * REPL turns it on unless `--verbose`.
     */
    collapseToolOutput?: boolean;
@@ -115,8 +115,8 @@ index 09b7ab8c0..7a67aa7b2 100644
    /**
     * Print the input a run opens with (`> text`), as history shows it. The chat REPL follows
     * runs it did not start — another surface's, or one under way when it resumed — whose input
-@@ -306,7 +318,7 @@ export function renderHistory(
-         out.write(`\n> ${dim("[image]", c)}\n`);
+@@ -322,7 +334,7 @@ export function renderHistory(
+         if (unnamedImage) out.write(`\n> ${dim("[image]", c)}\n`);
          break;
        case "thinking":
 -        out.write(`${dim(p.thinking ?? "", c)}\n`);
@@ -124,16 +124,16 @@ index 09b7ab8c0..7a67aa7b2 100644
          break;
        case "tool_call": {
          if (p.name) toolNames.set(nameKey(msg, p.tool_call_id ?? ""), p.name);
-@@ -525,6 +537,8 @@ export class StreamRenderer {
-   private pendingRetryCode: string | undefined;
-   /** The pending failure's attempt ordinal (request_end.attempt — the core's authoritative count, printed on the retry line). */
+@@ -545,6 +557,8 @@ export class StreamRenderer {
    private pendingRetryAttempt: number | undefined;
-+  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
-+  private quietTaskStats: boolean;
    /** The Session the stream is of — as its last main-session session_meta named it, or as the follower named it (see `followSession`): what tells a model switch's Trace handoff (it names this Session) from any other origin block. */
    private sessionId: string | undefined;
++  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
++  private quietTaskStats: boolean;
  
-@@ -537,6 +551,7 @@ export class StreamRenderer {
+   constructor(
+     out: NodeJS.WritableStream = process.stdout,
+@@ -555,6 +569,7 @@ export class StreamRenderer {
      this.t = t;
      this.c = paletteFor(out);
      this.collapseToolOutput = opts.collapseToolOutput === true;
@@ -141,7 +141,7 @@ index 09b7ab8c0..7a67aa7b2 100644
      this.echoInput = opts.echoInput === true;
      this.hideInput = opts.hideInput;
    }
-@@ -1445,23 +1460,25 @@ export class StreamRenderer {
+@@ -1465,23 +1480,25 @@ export class StreamRenderer {
      this.sessionElapsedMs += elapsed;
      if (this.hasUsage) {
        const contextDelta = this.contextNow - this.contextAtTaskStart;
@@ -3112,7 +3112,7 @@ index 000000000..099f690df
 +  return lines;
 +}
 diff --git a/packages/cli/test/builtin-commands.test.ts b/packages/cli/test/builtin-commands.test.ts
-index 6f9b2b94f..ff944d1d1 100644
+index 0025595ea..157c69e58 100644
 --- a/packages/cli/test/builtin-commands.test.ts
 +++ b/packages/cli/test/builtin-commands.test.ts
 @@ -38,6 +38,7 @@ const KEYS = [

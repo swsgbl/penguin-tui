@@ -34,6 +34,12 @@ type MessageListener = (e: { data: unknown }) => void;
 
 /** The port as this link uses it: Electron's ParentPort is an EventEmitter, so a listener can come off again. */
 export interface BrowserShellPort extends ShellPort {
+  /**
+   * Whether a desktop app is on the other end right now. The desktop link (a WebSocket the app
+   * opens to whichever server holds its data root) has it; Electron's ParentPort does not, and
+   * counts as always connected.
+   */
+  connected?(): boolean;
   off?(event: "message", listener: MessageListener): void;
   removeListener?(event: "message", listener: MessageListener): void;
 }
@@ -88,6 +94,11 @@ export function parseTab(value: unknown): BuiltinBrowserTab | null {
   if (typeof canGoBack !== "boolean" || typeof canGoForward !== "boolean") return null;
   const favicon = faviconOf(value.favicon);
   const crashed = crashReasonOf(value.crashed);
+  // Only a hub names a tab's Session (the runtime ignores it from any other far side).
+  const sessionId =
+    typeof value.sessionId === "string" && /^[\x21-\x7e]{1,200}$/.test(value.sessionId)
+      ? value.sessionId
+      : undefined;
   return {
     id,
     url,
@@ -97,6 +108,7 @@ export function parseTab(value: unknown): BuiltinBrowserTab | null {
     canGoForward,
     ...(favicon !== undefined ? { favicon } : {}),
     ...(crashed !== undefined ? { crashed } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
   };
 }
 
@@ -166,6 +178,10 @@ export function parseBrowserEvent(data: unknown): DesktopBrowserEvent | null {
         event.reason === "user" || event.reason === "restricted" ? event.reason : "detached";
       return { kind: "tab-released", tabId: event.tabId, reason };
     }
+    case "control":
+      if (typeof event.tabId !== "number" || !Number.isSafeInteger(event.tabId)) return null;
+      if (event.to !== "user" && event.to !== "agent") return null;
+      return { kind: "control", tabId: event.tabId, to: event.to };
     default:
       return null;
   }
@@ -193,6 +209,7 @@ interface Pending {
 export class ShellLink implements BrowserLink {
   readonly backend = "builtin" as const;
   readonly capabilities = BUILTIN_CAPABILITIES;
+  readonly downReason = "shell_unsupported" as const;
   private readonly timing: ShellLinkTiming;
   private readonly pending = new Map<string, Pending>();
   private readonly eventListeners = new Set<(event: DesktopBrowserEvent) => void>();

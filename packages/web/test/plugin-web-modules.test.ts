@@ -18,15 +18,15 @@
  *   panel (a stored tab of its kind reads as unregistered), no Settings page, no link row, no
  *   layer — while the app's own (the terminal panel, the account page), which declare no server
  *   module, are unaffected; a server running other plugins' modules opens nothing for it.
- * - Once the server lists the module, all of it appears at once: the dock panel (leading the
- *   picker), the layer, the link row running the plugin's own action, and the Settings page in
- *   the rail at its order. When the server stops listing it, it goes again.
+ * - Once the server lists the module, all of it appears at once: the dock panel, the layer, the
+ *   link row running the plugin's own action, and the Settings page in the rail at its order.
+ *   When the server stops listing it, it goes again.
  * - What only keeps the plugin's own state in step — the conversation on screen, a full-screen
  *   step, a conversation's new id — reaches it whether or not its server module runs.
- * - Every other drawn slot waits too: the shell's pages leave the table, page renderers, Session
- *   tabs, file renderers, sidebar blocks, rail entries and marks draw nothing, a mode is not
- *   offered and a badge's note falls silent, session-row entries leave the menus and their marks
- *   go quiet — while a module that declares nothing is drawn as before. A gated module's session
+ * - Every other drawn slot waits too: the shell's pages leave the table, sidebar blocks, rail
+ *   entries and marks draw nothing, a mode is not offered and a badge's note falls silent,
+ *   session-row entries leave the menus and their marks go quiet — while a module that declares
+ *   nothing is drawn as before. A gated module's session
  *   provider and sidebar scope, which wrap everything below them, are never mounted.
  * - Two contributors naming one Settings key, or offering a link row with one label: the first
  *   keeps it, the later one is dropped.
@@ -58,32 +58,35 @@ import table from "./ifaces.json";
 import type { PluginWebEntry } from "../src/plugin-web.gen";
 import { webRootDef } from "../src/web-root";
 import { WebAppModule } from "../src/web-app/module";
-import {
-  gatedPagesOf,
-  gatesOf,
-  layersOf,
-  pageRenderersOf,
-  sessionProvidersOf,
-} from "../src/web-app/gated-slots";
-import { gatedChatContributions } from "../src/features/chat/deps";
+import { gatedPagesOf, gatesOf, layersOf, sessionProvidersOf } from "../src/web-app/gated-slots";
 import { gatedBadges, gatedModes, gatedSections } from "../src/web-app/sidebar/gated";
 import {
   gatedRowActions,
   rowExtensionsOf,
   shownRows,
-} from "../src/features/session-list/row-actions";
+} from "@prismshadow/penguin-library-session/web/session-list/row-actions";
 import { pageTableOf } from "../src/web-app/page-table";
 import { setRunningServerModules } from "../src/lib/module-gate";
 import { visibleSettingsSections } from "../src/lib/settings-sections";
-import { dockPanelDefinition, dockPanels } from "../src/features/dock/panel-registry";
-import { announceDockLayout, announceDockScope } from "../src/features/dock/dock-listeners";
+import {
+  dockPanelDefinition,
+  dockPanels,
+} from "@prismshadow/penguin-library-session/web/dock/panel-registry";
+import {
+  announceDockLayout,
+  announceDockScope,
+} from "@prismshadow/penguin-library-session/web/dock/dock-listeners";
 import {
   contributedSections,
   setContributedSections,
   shownSections,
-} from "../src/features/settings/contributed-sections";
-import { linkActionRows, setLinkActions } from "../src/features/chat/link-actions";
-import { handOverSession } from "../src/features/chat/session-handover";
+} from "@prismshadow/penguin-library-setting/web/contributed-sections";
+import {
+  linkActionRows,
+  openLinkByContributor,
+  setLinkActions,
+} from "@prismshadow/penguin-library-session/web/chat/link-actions";
+import { handOverSession } from "@prismshadow/penguin-library-session/web/chat/session-handover";
 import { seen } from "./fixtures/web-plugin/src/web/module";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/web-plugin", import.meta.url));
@@ -219,7 +222,7 @@ function fixtureLayer(): string {
 /** The rail a signed-in non-admin gets, with the contributed pages drawn now. */
 function railKeys(): string[] {
   return visibleSettingsSections(
-    { isAdmin: false, desktopMode: false, sessionVia: "password" },
+    { isAdmin: false, sessionVia: "password" },
     shownSections().map((c) => c.data),
   ).map((section) => section.key);
 }
@@ -273,18 +276,23 @@ describe("a plugin's web half in the booted tree", () => {
     setRunningServerModules(["SomeOtherModule"]);
     expect(dockPanelDefinition("fixture.board")).toBeUndefined();
     expect(linkActionRows(HREF)).toEqual([]);
+    // Nor is it asked to open a clicked link.
+    expect(openLinkByContributor(HREF)).toBe(false);
+    expect(seen.opened).toEqual([]);
   });
 
   it("draws all of it once the server lists the module, and takes it away when it stops", () => {
     setRunningServerModules(["FixtureServerModule"]);
-    const panel = dockPanelDefinition("fixture.board");
-    expect(panel?.lead).toBe(true);
+    expect(dockPanelDefinition("fixture.board")).toBeDefined();
     expect(dockPanels().map((d) => d.id)).toContain("fixture.board");
     expect(fixtureLayer()).toBe("<p>fixture layer</p>");
     const rows = linkActionRows(HREF);
     expect(rows.map((r) => r.label)).toEqual(["Pin to board"]);
     rows[0]!.onSelect();
     expect(seen.pinned).toEqual([HREF]);
+    // A plain click on the link goes to it first, and it opened the link.
+    expect(openLinkByContributor(HREF)).toBe(true);
+    expect(seen.opened).toEqual([HREF]);
     // By its order (75): after the account page (60).
     const keys = railKeys();
     expect(keys.slice(keys.indexOf("account"))).toEqual(["account", "fixtureBoard"]);
@@ -316,7 +324,7 @@ describe("every drawn slot of a gated module", () => {
   const draw = (Component: ComponentType<object>, props: object = {}) =>
     renderToStaticMarkup(createElement(Component, props));
 
-  it("leaves the shell's page out of the table, and blanks its page renderer", () => {
+  it("leaves the shell's page out of the table", () => {
     const pages = [
       contributed(GATED, "board.page", { key: "board", path: "/board", order: 1 }, Part),
       contributed(PLAIN, "plain.page", { key: "plain", path: "/plain", order: 2 }, Part),
@@ -327,14 +335,6 @@ describe("every drawn slot of a gated module", () => {
       ["board", GATED],
       ["plain", undefined],
     ]);
-    const renderers = pageRenderersOf(
-      [contributed(GATED, "board.renderer", { name: "Board" }, Part)],
-      gates,
-    );
-    setRunningServerModules(null);
-    expect(draw(renderers.get("Board")!)).toBe("");
-    setRunningServerModules(["FixtureServerModule"]);
-    expect(draw(renderers.get("Board")!)).toBe("<p>part</p>");
   });
 
   it("never mounts a gated module's session provider", () => {
@@ -351,32 +351,22 @@ describe("every drawn slot of a gated module", () => {
     warn.mockRestore();
   });
 
-  it("blanks Session tabs and file renderers, sidebar blocks and marks, and leaves others drawn", () => {
-    const [tab, plainTab] = gatedChatContributions([
-      contributed(GATED, "board.tab", { order: 1 }, Part),
-      contributed(PLAIN, "plain.tab", { order: 2 }, Part),
-    ]);
-    const [section] = gatedSections([
+  it("blanks sidebar blocks and marks, and leaves others drawn", () => {
+    const [section, plainSection] = gatedSections([
       contributed(GATED, "board.section", {}, { Full: Part, Rail: Part, Scope: Part }),
+      contributed(PLAIN, "plain.section", {}, { Full: Part }),
     ]);
     const [badge] = gatedBadges([
       contributed(GATED, "board.badge", {}, { Mark: Part, useNote: () => "new" }),
     ]);
     const full = (section!.code as { Full: ComponentType<object> }).Full;
+    const plainFull = (plainSection!.code as { Full: ComponentType<object> }).Full;
     const mark = (badge!.code as { Mark: ComponentType<object> }).Mark;
     setRunningServerModules(null);
-    expect([draw(tab!.code as ComponentType<object>), draw(full), draw(mark)]).toEqual([
-      "",
-      "",
-      "",
-    ]);
-    expect(draw(plainTab!.code as ComponentType<object>)).toBe("<p>part</p>");
+    expect([draw(full), draw(mark)]).toEqual(["", ""]);
+    expect(draw(plainFull)).toBe("<p>part</p>");
     setRunningServerModules(["FixtureServerModule"]);
-    expect([draw(tab!.code as ComponentType<object>), draw(full), draw(mark)]).toEqual([
-      "<p>part</p>",
-      "<p>part</p>",
-      "<p>part</p>",
-    ]);
+    expect([draw(full), draw(mark)]).toEqual(["<p>part</p>", "<p>part</p>"]);
   });
 
   it("renders a gated section's children without its scope, whatever runs", () => {
@@ -475,5 +465,29 @@ describe("contributions that collide", () => {
     expect(first).toHaveBeenCalledOnce();
     expect(warn).toHaveBeenCalledTimes(2);
     warn.mockRestore();
+  });
+});
+
+describe("a plain click on a web link", () => {
+  it("goes to the first contributor that takes it, in order, and to none when all decline", () => {
+    const asked: string[] = [];
+    const action = (name: string, takes: boolean) => ({
+      row: () => null,
+      subscribe: () => () => {},
+      open: (href: string) => {
+        asked.push(`${name} ${href}`);
+        return takes;
+      },
+    });
+    setLinkActions([
+      { action: { row: () => null, subscribe: () => () => {} }, from: "RowsOnlyModule" },
+      { action: action("declines", false), from: "DecliningModule" },
+      { action: action("takes", true), from: "TakingModule" },
+      { action: action("later", true), from: "LaterModule" },
+    ]);
+    expect(openLinkByContributor(HREF)).toBe(true);
+    expect(asked).toEqual([`declines ${HREF}`, `takes ${HREF}`]);
+    setLinkActions([{ action: action("declines", false), from: "DecliningModule" }]);
+    expect(openLinkByContributor(HREF)).toBe(false);
   });
 });

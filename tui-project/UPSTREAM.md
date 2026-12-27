@@ -4,12 +4,14 @@ The same TUI work is offered to [Prism-Shadow/penguin-harness](https://github.co
 as a patch. This branch (`open-source`) exists for the standalone derivative; the
 upstream contribution uses the clean `feat/tui` branch plus these artifacts:
 
-- `penguin-tui-feature.patch` — the TUI overlay against upstream **v0.2.19**
-  (3757 lines, 16 files: 11 `src/tui/` modules incl. the CLI-side `messages.ts`,
-  `commands/tui.ts` as a `@Component`, `test/tui.test.ts`, plus the `index.ts` /
+- `penguin-tui-feature.patch` — the TUI overlay against upstream **v0.2.23**
+  (3760 lines, 16 files: 11 `src/tui/` modules incl. the CLI-side `messages.ts`,
+  `commands/tui.ts` as a `@Component`, `test/tui.test.ts`, plus the
   `render.ts` / `package.json` integration hunks); generated with
-  `git diff dfb44e819..feat/tui --output=<file> -- packages/cli` and verified with
-  `git apply --check` in a scratch worktree of the upstream tag.
+  `git diff 548102bc9..feat/tui --output=<file> -- packages/cli` (the upstream
+  v0.2.23 tag; locally materialized as a synthetic commit whose tree SHA matches
+  the tag's bit-for-bit) and verified with `git apply --check` in a scratch
+  worktree of that baseline.
 - `penguin-tui-pr-description.md` — the PR description: what, why this shape (zero new
   dependencies; renderer inheritance; chat-identical semantics), files, verification
   evidence, reviewer notes.

@@ -44,6 +44,7 @@ Requirement IDs are stable (`R#`); each row links its verification. Status legen
 | R25 | TUI message group carried on the CLI side (server package is external at runtime) | ✅ | tui.test.ts (52) + e2e boot/lang switch |
 | R26 | Marker builders via `@prismshadow/amsp` (handoff / model-switch / skills) | ✅ | typecheck + e2e round trip |
 | R27 | Rebase onto v0.2.19 (App Center, plugin market, amsp, kernel CLI) | ✅ | typecheck + 706 tests + e2e 8/8 on the deployed CLI |
+| R28 | Rebase onto v0.2.23 (plugin CLI subcommands, render image/handoff additions; frozen-lockfile discipline) | ✅ | typecheck + 776 tests + e2e 8/8 on the deployed CLI |
 
 ## Backlog
 
@@ -60,10 +61,10 @@ Requirement IDs are stable (`R#`); each row links its verification. Status legen
 | B9 | Session sidebar / `/sessions` picker to resume past sessions | resume currently via `--resume` |
 | B10 | Fuzz the input pipeline | random byte streams through SgrMouseFilter/PasteFilter/editor |
 
-## Progress snapshot (2026-09-14)
+## Progress snapshot (2026-12-26)
 
-23 shipped requirements (18 from tui-v0.1.0/v0.2.x, 5 from the server-transport era),
-10 backlog items. Verification standing: workspace typecheck green; CLI suite 31 files
-/ 436 tests green (`PENGUIN_LANG=en` on zh-CN machines); TUI PTY e2e 8/8 on the
-deployed v0.2.11 CLI including a real model round trip; upstream patch
-`git apply --check`-verified against a pristine v0.2.11 tree.
+25 shipped requirements, 10 backlog items. Verification standing: workspace
+typecheck green; CLI suite 44 files / 776 tests green (`PENGUIN_LANG=en` on
+zh-CN machines); TUI PTY e2e 8/8 on the deployed v0.2.23 CLI including a real
+model round trip through the desktop-held server; upstream patch
+`git apply --check`-verified against a bit-exact v0.2.23 baseline.

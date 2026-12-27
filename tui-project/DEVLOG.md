@@ -3,6 +3,60 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-12-26 — rebased onto upstream v0.2.23 (unreleased; tui-v0.4.1 candidate)
+
+- Four upstream releases in one hop (v0.2.20–23: fix release, browser relay +
+  rsi-workbench plugin, plugin-market one-run installs + `penguin plugin
+  build/link` + `agent plugin add`, agent-browser control + download resume).
+  None of the three v0.2.19 architecture breaks repeated — the port was an
+  overlay replay:
+  - Trees-API sync v0.2.19→v0.2.23: 1420 changed + 2787 added files fetched from
+    raw.githubusercontent (blob-SHA-verified, 0 failures), 1473 upstream-removed
+    files deleted (no TUI file touched — `fix-snap-s2s5.py` was the only root-level
+    removal). The overlay integration files arrived upstream-pristine and were
+    re-edited by hand: `render.ts` (4 spots — RenderOptions docs + history
+    thinking guard + StreamRenderer field/init + endTask stats guard),
+    `package.json` (`@prismshadow/amsp` direct dep re-added; upstream dropped it
+    from their own cli deps since their code no longer imports it), and the
+    `builtin-commands.test.ts` KEYS list (`tui` between `session` and `update`;
+    the new v0.2.22 commands are subcommands, the top-level set is unchanged).
+  - Upstream's render additions (image placeholders deduping `[image]` echoes,
+    in-place model-switch handoff lines, sessionId-aware history) coexist with
+    the overlay without conflicts — the thinking guard and stats guard were the
+    only overlaps.
+  - New upstream `src/messages/index.ts` is a re-export facade; `Messages` still
+    lives in `@prismshadow/penguin-server/cli`, so the CLI-side `withTuiGroup`
+    approach stands unchanged.
+- **Lockfile discipline (new lesson)**: a plain `pnpm install` after the sync
+  re-resolved `@types/hast` to a second copy (3.0.4 + 3.0.5), and
+  `packages/ui`'s declaration-closure check fails on any duplicated name —
+  the build died there. Fix: restore the pristine upstream lockfile, hand-add
+  the single `@prismshadow/amsp` importer entry for `packages/cli`, and install
+  with `--frozen-lockfile`. That reproduces upstream's layout exactly.
+- `packages/desktop`'s build fetches from github.com (blocked transport) —
+  excluded alongside `agent-state-git`; neither is needed for the CLI/TUI.
+- Baseline materialization: the Trees-API sync carries file content but no git
+  objects, so the patch kit's base commit was synthesized — every upstream blob
+  was already in the object store (0 fetched), `update-index --index-info` +
+  `write-tree` reproduced the tag's tree SHA bit-for-bit
+  (`2d430477`), and the patch was `git apply --check`-verified in a worktree of
+  that baseline.
+- Deploy note: the desktop app had self-updated to 0.2.23 in the interim and
+  rebuilt `~/.penguin` under its own layout (`bin/penguin.cmd` entry, flat
+  `lib/node_modules`) — the manual TUI dist overlay rides on top again
+  (copy `packages/cli/dist/*` over `lib/dist`, keep the runtime `hmr/` dir;
+  `@prismshadow/amsp@0.2.23` is already among the desktop's server deps, so no
+  node_modules edit). The desktop's own server was holding the data root
+  (port 57073); the scheduled web task correctly yields, and the TUI rides
+  that live server.
+- Verification: frozen install green; topological build green (minus the two
+  excluded packages); `typecheck` green; CLI suite **776 passed / 8 skipped
+  (784)** in `PENGUIN_LANG=en`; PTY e2e **8/8** on the deployed CLI (`penguin
+  version` → `v0.2.23-gtui-…`), including a real model round trip through the
+  desktop-held server.
+- Commits: `feat/tui` `0c1076b` (sync + overlay), open-source merge `9cedb5c`;
+  patch kit regenerated (3760 lines, 16 files) + apply-check verified.
+
 ## 2026-11-26/27 — rebased onto upstream v0.2.19 (unreleased; tui-v0.4.0 candidate)
 
 - Eight upstream releases in one hop (914 commits: App Center, plugin market, theme
