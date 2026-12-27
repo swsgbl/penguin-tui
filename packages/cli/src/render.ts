@@ -81,6 +81,7 @@ import { toFallbackMarkdown } from "@prismshadow/a2ui";
 import { A2uiStreamFilter } from "./a2ui-stream.js";
 import { renderFileToolApprovalPayload, renderPartialToolCall } from "./tool-render.js";
 import { ToolOutputCollapser, collapseLines } from "./output-collapse.js";
+import { ImagePlaceholders } from "./image-placeholders.js";
 import type { Messages } from "@prismshadow/penguin-server/cli";
 import { defaultMessages, humanizeTokens } from "@prismshadow/penguin-server/cli";
 
@@ -241,10 +242,11 @@ export function renderHistory(
   messages: AmspRecord[],
   out: NodeJS.WritableStream,
   t: Messages = defaultMessages(),
-  opts: RenderOptions & { tail?: number } = {},
+  opts: RenderOptions & { tail?: number; sessionId?: string } = {},
 ): void {
   const c = paletteFor(out);
   const first = opts.tail === undefined ? 0 : Math.max(0, messages.length - opts.tail);
+  let sessionId = opts.sessionId;
   // tool_call_id -> tool name (keyed with the origin chain: parent/child ids may collide),
   // so output lines can be labeled with the tool name of their preceding call.
   const toolNames = new Map<string, string>();
@@ -254,9 +256,12 @@ export function renderHistory(
   // events and the generated opening, before the first real input. Read boundaries even
   // before --tail's display cutoff, so a tail beginning inside a span inherits its state.
   const compactions = new Map<string, "active" | "rotating" | "opening">();
+  // Per conversation (the parent's, each subagent's): an image its user text names by a line.
+  const placeholders = new Map<string, ImagePlaceholders>();
   for (const [index, msg] of messages.entries()) {
     const origin = originKey(msg);
     if (msg.type === "session_meta") {
+      if (origin === "") sessionId = (msg.payload as SessionMetaPayload).session_id;
       if (compactions.get(origin) === "rotating") compactions.set(origin, "opening");
       else compactions.delete(origin);
       continue;
@@ -276,6 +281,9 @@ export function renderHistory(
       continue;
     }
     if (!isModelMessage(msg) || compactions.get(origin) === "active") continue;
+    let images = placeholders.get(origin);
+    if (images === undefined) placeholders.set(origin, (images = new ImagePlaceholders()));
+    const unnamedImage = images.next(msg);
     const opening = compactions.get(origin) === "opening";
     if (opening) compactions.delete(origin);
     if (index < first) continue;
@@ -301,6 +309,13 @@ export function renderHistory(
               (text.startsWith("<context_summary>") && text.endsWith("</context_summary>")))
           )
             break;
+          // In-place model switch Trace handoff: render the same single line as streaming,
+          // rather than echoing the raw [model_switch_from] prompt block.
+          const handover = origin === "" ? parseInPlaceModelSwitch(text, sessionId) : null;
+          if (handover !== null) {
+            out.write(`${dim(t.switchModelHandedOver(handover.tracePath), c)}\n`);
+            break;
+          }
           // Mid-run steering ([user_steering]-wrapped user text delivered between turns):
           // rendered as distinct user-speech lines instead of a raw marker block or a prompt.
           const steering = parseUserSteeringText(text);
@@ -315,7 +330,8 @@ export function renderHistory(
         }
         break;
       case "image_url":
-        out.write(`\n> ${dim("[image]", c)}\n`);
+        // An image its text names by an `[attached image: …]` line is shown by that line.
+        if (unnamedImage) out.write(`\n> ${dim("[image]", c)}\n`);
         break;
       case "thinking":
         if (!opts.hideThinking) out.write(`${dim(p.thinking ?? "", c)}\n`);
@@ -402,6 +418,8 @@ export class StreamRenderer {
   private readonly hideInput?: () => (() => void) | undefined;
   /** The message this screen just sent, whose echoed input is not printed again (expectInput). */
   private expectedInput: string | null = null;
+  /** The parent conversation's images its user text already names (see image-placeholders.ts). */
+  private readonly imagePlaceholders = new ImagePlaceholders();
   /** Per-stream collapse state (keyed by tool_call_id), created lazily on the first output delta; settled and dropped at the stream's stop (endTask settles leftovers of aborted streams). */
   private readonly toolOutCollapsers = new Map<string, ToolOutputCollapser>();
 
@@ -537,10 +555,10 @@ export class StreamRenderer {
   private pendingRetryCode: string | undefined;
   /** The pending failure's attempt ordinal (request_end.attempt — the core's authoritative count, printed on the retry line). */
   private pendingRetryAttempt: number | undefined;
-  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
-  private quietTaskStats: boolean;
   /** The Session the stream is of — as its last main-session session_meta named it, or as the follower named it (see `followSession`): what tells a model switch's Trace handoff (it names this Session) from any other origin block. */
   private sessionId: string | undefined;
+  /** See RenderOptions.quietTaskStats: skip the end-of-task stats write, keep accounting. */
+  private quietTaskStats: boolean;
 
   constructor(
     out: NodeJS.WritableStream = process.stdout,
@@ -847,6 +865,7 @@ export class StreamRenderer {
     }
     if (isModelMessage(msg)) {
       const payload = msg.payload;
+      const unnamedImage = this.imagePlaceholders.next(msg);
       switch (payload.type) {
         case "partial_text":
           this.handlePartialText(payload as PartialTextPayload);
@@ -901,7 +920,8 @@ export class StreamRenderer {
           return;
         }
         case "image_url":
-          if (this.echoInput && (payload as { role?: string }).role === "user") {
+          // An image its text names by an `[attached image: …]` line is shown by that line.
+          if (this.echoInput && unnamedImage) {
             this.finishLine();
             this.out.write(`\n> ${dim("[image]", this.c)}\n`);
             this.lastLineKey = null;

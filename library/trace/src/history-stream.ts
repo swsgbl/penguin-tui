@@ -37,17 +37,39 @@ import type {
   MessagesPageRequest,
   MessagesResponse,
 } from "./trace.js";
-import { MESSAGES_PAGE_MAX_BYTES } from "./trace-service.js";
+import { Interface } from "@prismshadow/penguin-core/kernel";
+import {
+  HISTORY_RESPONSE_MAX_BYTES,
+  MESSAGES_PAGE_MAX_BYTES,
+  historyTooLarge,
+} from "./trace-service.js";
 import { messagesPageQuery } from "./session-history.js";
 
 /**
  * What an HTTP stream is held against (packages/server `http/sse.ts`): the sign-in behind the
- * connection. The library only carries it — the registry is the server's (its `LiveStreams`).
+ * connection. The library declares the mechanism; the registry is the server's (its
+ * `LiveStreamRegistry`). The pinned key keeps the table entry the server already published —
+ * a hot update from an earlier build compares revocations under the same name.
  */
-export interface SseRevocation {
-  userId: string;
-  streams: { add(userId: string, end: () => void): () => void };
-  sessionIsLive(): boolean;
+@Interface("@prismshadow/penguin-server#LiveStreams")
+export abstract class LiveStreams {
+  /**
+   * Track a live stream for `userId`. The returned call removes it again and must run on
+   * every exit path of the connection — an entry left behind names a stream nobody can
+   * close, and its `end` would be called on a connection that is already gone.
+   */
+  abstract add(userId: string, end: () => void): () => void;
+  /** End every stream this user is holding open; returns how many were ended. */
+  abstract endForUser(userId: string): number;
+  /** How many streams this user is holding open. */
+  abstract countFor(userId: string): number;
+}
+
+@Interface("@prismshadow/penguin-server#SseRevocation")
+export abstract class SseRevocation {
+  abstract userId: string;
+  abstract streams: LiveStreams;
+  abstract sessionIsLive(): boolean;
 }
 
 /**
@@ -274,7 +296,12 @@ export function serializeWindow(
   response.messages.forEach((message, i) => {
     const source = sourceOf(message, i);
     const record = source === null ? message : elideHistoryRecord(message, source).record;
-    text += `${JSON.stringify(record)}\n`;
+    const line = `${JSON.stringify(record)}\n`;
+    // The reads bound what reaches here; the window is still never built past the answer cap.
+    if (text.length + line.length > HISTORY_RESPONSE_MAX_BYTES) {
+      throw historyTooLarge(HISTORY_RESPONSE_MAX_BYTES);
+    }
+    text += line;
   });
   const windowId = newWindowId();
   return {
