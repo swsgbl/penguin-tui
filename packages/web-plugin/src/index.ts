@@ -22,20 +22,31 @@ export {
   formatRelativeShort,
   isOpenPageDrag,
   isTabShown,
+  navigate,
   openPanel,
   requestSettings,
+  retryDownload,
+  revealDownload,
+  startDownload,
+  subscribeUserEvents,
   toastApiError,
   toneDot,
   toneInk,
   toneSurface,
+  useDownload,
+  useFormatMoney,
 } from "./bridge";
 export type {
   ApiErrorClass,
   ApiErrorShape,
   ApiFetchOptions,
   DockPosition,
+  DownloadRequest,
+  DownloadState,
+  DownloadView,
   FailureContext,
   Tone,
+  UserChannelEvent,
 } from "./bridge";
 export { defineStrings, webLocale } from "./strings";
 export type { WebLocale } from "./strings";

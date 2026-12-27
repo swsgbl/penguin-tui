@@ -39,8 +39,8 @@ export interface DockPanelData {
   /** Its place in the docks' menus, ascending. */
   order: number;
   /**
-   * Listed first in an empty dock's picker, before every other offered panel (both runs by
-   * `order`). A `mainDefinitions` entry that does not say it itself takes its contribution's.
+   * @deprecated Read by nothing: an empty dock's start page lists its panels in the "+" menu's
+   * order, by `order`. Kept so a contribution that still sets it type-checks.
    */
   lead?: boolean;
 }
@@ -69,7 +69,7 @@ export interface DockPanelDefinition {
   /** Its glyph's path (an `ICONS` value). */
   glyph: string;
   order: number;
-  /** As `DockPanelData.lead`. */
+  /** @deprecated As `DockPanelData.lead`: read by nothing. */
   lead?: boolean;
   /** Whether it is offered here; always when absent. */
   offered?: () => boolean;
@@ -167,10 +167,15 @@ export interface LinkRow {
  * `ChatModule.linkActions`, code half: the row a contributor offers for a web link in the stream,
  * or null when it offers none right now; `subscribe` is the feed of that answer's changes.
  * Contributed rows come before the Web App's own (open outside the app, copy the address).
+ *
+ * `open`, when given, is asked about a plain click on a web link in the stream (contributors in
+ * `order`): true means it opened the link its own way and the app opens nothing; false leaves the
+ * click to the next one, and in the end to the link's own new tab.
  */
 export interface LinkAction {
   row(href: string): LinkRow | null;
   subscribe(listener: () => void): () => void;
+  open?(href: string): boolean;
 }
 
 // ------------------------------------------------------------------ SessionsModule

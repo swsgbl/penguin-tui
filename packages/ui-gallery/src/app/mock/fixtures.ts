@@ -2,61 +2,64 @@
  * The demo world the mocked API answers from, built for one language at a time: a signed-in
  * admin, one Project with two Agents and its built-in General Agent, their conversations (the
  * General Agent's is a self-evolution round on the docs Agent, rsi-transcript.ts), the model
- * table, the plugin library and what is installed, thirty days of usage, the docs Agent's
- * Benchmark, a draft and the built-in Benchmarks, schedules, the machines, the memory and vault
- * of the docs Agent, a small Workspace and the server's settings. Every row is typed by the server's own DTOs, so the compiler is what keeps this
- * data in step with the app that reads it.
+ * table, the plugin library and what is installed, thirty days of usage, the default Agent's
+ * Self-Evolution Workbench data (the docs Agent's Benchmark, a draft, the seeded Benchmarks and
+ * the tasks the page started), schedules, the machines, the memory and vault of the docs Agent, a
+ * small Workspace and the server's settings. Every row is typed by the server's own DTOs, and the
+ * workbench's by its handler's (the pinned package's `lib/api.ts`), so the compiler is what keeps
+ * this data in step with the app and the page that read it.
  */
 import type {
   AgentApiSettings,
   AppCenterResponse,
-  WorkbenchInfo,
-  AppCenterShortcut,
-  AgentConfigResponse,
   AgentSummary,
-  BenchmarkCaseSummary,
-  BenchmarkEvaluation,
-  BenchmarkSummary,
-  CaseMaterial,
   ChatDefaultsDto,
   CommandPolicyDto,
-  DirListResponse,
-  HookItem,
-  InstalledPluginsResponse,
-  PluginModuleRequest,
-  PluginModuleStatus,
-  MachinesResponse,
   MeResponse,
   MemberInfo,
-  MemoryFileResponse,
-  MemoryFolderFile,
-  MemoryOverviewResponse,
   ModelEffectiveConnection,
   ModelInfo,
-  MarketPopularity,
   ModelsResponse,
-  PluginArt,
-  PluginConfigEntry,
-  PluginIndexResponse,
-  PluginItem,
-  PluginLibraryResponse,
-  PluginMarketResponse,
-  ProjectScheduleItem,
   ProviderConnectionDto,
   ProjectSummary,
   ProxyProbeTargetsResponse,
   ServerSettings,
   SessionContextResponse,
   SessionInfo,
-  SkillMetadataItem,
   UiPrefs,
   UpdateCheckResponse,
   UsageErrorItem,
   UserInfo,
-  VaultResponse,
   VersionResponse,
-  WorkspaceFileEntry,
 } from "@prismshadow/penguin-server/api";
+import type {
+  AgentConfigResponse,
+  MemoryFileResponse,
+  MemoryFolderFile,
+  MemoryOverviewResponse,
+  VaultResponse,
+} from "@prismshadow/penguin-library-agent/types";
+import type {
+  DirListResponse,
+  InstalledPluginsResponse,
+  MachinesResponse,
+} from "@prismshadow/penguin-library-machine/contract";
+import type {
+  HookItem,
+  PluginModuleRequest,
+  PluginModuleStatus,
+  MarketPopularity,
+  PluginArt,
+  PluginConfigEntry,
+  PluginIndexResponse,
+  PluginItem,
+  PluginLibraryResponse,
+  PluginMarketResponse,
+  SkillMetadataItem,
+} from "@prismshadow/penguin-library-plugin/types";
+import type { ProjectScheduleItem } from "@prismshadow/penguin-library-session/schedules";
+import type { WorkbenchInfo, AppCenterShortcut } from "@prismshadow/penguin-library-workbench";
+import type { WorkspaceFileEntry } from "@prismshadow/penguin-library-workspace/types";
 // The built-in catalog, as the app reads it (the same built module the app imports): the model
 // table and the group tables are what it seeds a Project with, so the app's "add new models"
 // badge stays quiet, and each row's effective connection is resolved by the same function the
@@ -69,22 +72,30 @@ import {
   presetProviderTable,
 } from "../../../../server/dist/model-catalog.js";
 import { effectiveConnection } from "../../../../core/dist/state/model-connection.js";
-// The Benchmark files fetched for this build, shared with Project provisioning.
-import bundledBenchmarks from "../../../../../node_modules/.cache/penguin-benchmarks/catalog.json";
+import { pricingRatesOf } from "../../../../core/dist/state/pricing-table.js";
+import type {
+  BenchmarkCaseSummary,
+  BenchmarkEvaluation,
+  BenchmarkSummary,
+  CaseMaterial,
+  TaskRecord,
+} from "./rsi-workbench-contract";
+import { EXAMPLE_BENCHMARK_ID, SEED_BENCHMARKS } from "./benchmark-seeds";
+import type { SeedBenchmark } from "./benchmark-seeds";
 // The AMSP wire types, by path: the gallery reads them as types only and takes no dependency.
 import type { AmspRecord } from "../../../../amsp/src/types";
 import { harnessTimeline, orgDeskTimeline, SWITCHED_MODEL } from "./harness-transcript";
 import { IDS } from "./ids";
 import {
-  agentEvaluationPlugin,
   goalPlugin,
   marketPlugins,
   penguinSupportPlugin,
   rsiToolkitPlugins,
+  rsiWorkbenchPlugin,
   shippedIcon,
 } from "./library-plugins";
 // The market's curation as this build embeds it: its paths are the gallery's static files.
-import builtinMarket from "../../../../server/src/plugin/builtin-market.json";
+import builtinMarket from "../../../../../library/plugin/src/builtin-market.json";
 import {
   docsAgentsMd,
   RSI_ROUND,
@@ -105,14 +116,8 @@ import type { ModelRef } from "./transcripts";
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/** The package metadata and README texts prepared for the browser at build time. */
-type BuiltinBenchmark = Pick<
-  BenchmarkSummary,
-  "id" | "title" | "description" | "descriptionZh" | "version"
-> & {
-  cases: Array<{ id: string; title: string; statement: string; rubric: string }>;
-};
-const BUILTIN_BENCHMARKS = bundledBenchmarks as BuiltinBenchmark[];
+/** The seeded Benchmarks but the Example, whose history the demo keeps in example-benchmark.json. */
+const BUILTIN_BENCHMARKS = SEED_BENCHMARKS.filter((seed) => seed.id !== EXAMPLE_BENCHMARK_ID);
 
 /** The curation document's shape (plugin/builtin-market.json): paths relative to its folder. */
 interface MarketDocument {
@@ -122,22 +127,17 @@ interface MarketDocument {
   plugins: Record<
     string,
     {
-      cover?: { src: string; thumb?: string; tone?: string };
       icon?: string;
       screenshots?: Array<{ src: string; thumb?: string; caption?: string; captionZh?: string }>;
+      coverShot?: string;
     }
   >;
 }
 
-/** The covers this build ships beside its curation (server/src/plugin/market-covers/<dir>/). */
-const BUNDLED_PICTURES = import.meta.glob<string>(
-  "../../../../server/src/plugin/market-covers/**/*.{webp,png,jpg}",
-  { eager: true, query: "?url", import: "default" },
-);
 /**
  * A local copy of the community repository's `assets/plugins/` (packages/ui-gallery/market-assets/,
- * never committed): the screenshots and anything else the build does not ship, for whoever wants
- * the gallery's market with every picture.
+ * never committed): the screenshots and icons, for whoever wants the gallery's market with every
+ * picture. The build ships none.
  */
 const LOCAL_PICTURES = import.meta.glob<string>("../../../market-assets/**/*.{webp,png,jpg}", {
   eager: true,
@@ -147,25 +147,19 @@ const LOCAL_PICTURES = import.meta.glob<string>("../../../market-assets/**/*.{we
 
 /** A path of the document as a URL the gallery serves, or undefined when it has no such picture. */
 function pictureUrl(path: string): string | undefined {
-  return (
-    BUNDLED_PICTURES[`../../../../server/src/plugin/market-covers/${path}`] ??
-    LOCAL_PICTURES[`../../../market-assets/${path}`]
-  );
+  return LOCAL_PICTURES[`../../../market-assets/${path}`];
 }
 
 /**
  * GET /api/plugins/market as the server answers from the document this build embeds, with its
  * popularity figures (placeholders, as the document's are for now). The server serves each
- * picture from its own route; the gallery has none, so a picture is the cover this build ships,
- * else the local copy of the community assets, and a picture it has neither of is left out — a
- * cover then falls back to the generated one, as on a server that could not fetch it.
+ * picture from its own route; the gallery has none, so a picture is the local copy of the
+ * community assets, and one it lacks is left out, as on a server that could not fetch it.
  */
 function marketFixture(): PluginMarketResponse {
   const doc = builtinMarket as MarketDocument;
   const art: Record<string, PluginArt> = {};
   for (const [name, entry] of Object.entries(doc.plugins)) {
-    const cover = entry.cover === undefined ? undefined : pictureUrl(entry.cover.src);
-    const thumb = entry.cover?.thumb === undefined ? undefined : pictureUrl(entry.cover.thumb);
     const icon = entry.icon === undefined ? undefined : pictureUrl(entry.icon);
     const screenshots = (entry.screenshots ?? []).flatMap((shot) => {
       const url = pictureUrl(shot.src);
@@ -180,13 +174,15 @@ function marketFixture(): PluginMarketResponse {
         },
       ];
     });
+    const shot = entry.screenshots?.find((s) => s.src === entry.coverShot);
+    const coverUrl = shot === undefined ? undefined : pictureUrl(shot.src);
+    const coverThumb = shot?.thumb === undefined ? undefined : pictureUrl(shot.thumb);
     art[name] = {
-      ...(cover !== undefined
+      ...(coverUrl !== undefined
         ? {
-            cover: {
-              url: cover,
-              ...(thumb !== undefined ? { thumbUrl: thumb } : {}),
-              ...(entry.cover?.tone !== undefined ? { tone: entry.cover.tone } : {}),
+            coverShot: {
+              url: coverUrl,
+              ...(coverThumb !== undefined ? { thumbUrl: coverThumb } : {}),
             },
           }
         : {}),
@@ -318,9 +314,12 @@ export interface DemoFixtures {
   /** The market's curation: the selected plugins, which may lead, and their art. */
   market: PluginMarketResponse;
   readmes: Record<string, string>;
+  /** The default Agent's Self-Evolution Workbench: its Benchmarks, their cases and files. */
   benchmarks: BenchmarkSummary[];
   benchmarkCases: Record<string, BenchmarkCaseSummary[]>;
   caseFiles: Record<string, Record<CaseMaterial, Record<string, string>>>;
+  /** The tasks its page started, as its handler records them; oldest first. */
+  benchmarkTasks: TaskRecord[];
   machines: MachinesResponse;
   version: VersionResponse;
   update: UpdateCheckResponse;
@@ -509,7 +508,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
   };
   const agentConfig = (agent: AgentSummary, full: boolean): AgentConfigResponse => ({
     agentsMd: agentsMdOf(agent),
-    systemConfigYaml: `version: ${agent.version}\nkernel_version: "2026-09-11"\nname: ${agent.name}\nmodel:\n  thinking_level: medium\n  max_tokens: 32000\ncompaction:\n  max_context_length: 800000\n  mode: summarize\n`,
+    systemConfigYaml: `version: ${agent.version}\nkernel_version: "2026-09-11"\nname: ${agent.name}\nmodel:\n  thinking_level: medium\n  max_tokens: 128000\ncompaction:\n  max_context_length: 800000\n  mode: summarize\n`,
     config: {
       name: agent.name,
       description: agent.description,
@@ -520,7 +519,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       kernelOutdated: agent.kernelOutdated,
       systemPrompt,
       maxTurns: 40,
-      model: { maxTokens: 32_000, thinkingLevel: "medium", timeoutMs: 120_000 },
+      model: { maxTokens: 128_000, thinkingLevel: "medium", timeoutMs: 120_000 },
       compaction: {
         maxContextLength: 800_000,
         maxSessionTurns: 60,
@@ -627,7 +626,8 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
   });
 
   // Every preset the catalog seeds a Project with, in catalog order, each row exactly as the
-  // server serves a fresh table — name, context window, vision, list price and the running
+  // server serves a fresh table — name, context window, vision, list price (modality and
+  // per-call prices included) and the running
   // promotion, and a protocol or endpoint only where it differs from its group's table (an
   // OpenCode Go Messages row, Penguin Go's pins, Atria in custom) — beside the group tables a new
   // Project writes, so every gateway row follows its group and the app's catalog check finds
@@ -655,6 +655,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
   const rows: Array<Omit<ModelInfo, "effective">> = presetModelEntries().map((entry) => {
     const catalog = catalogEntryFor(entry.provider, entry.model_id);
     const discount = promotions.get(`${entry.provider}\0${entry.model_id}`);
+    const pricing = entry.pricing ? pricingRatesOf(entry.pricing) : undefined;
     return {
       provider: entry.provider,
       modelId: entry.model_id,
@@ -663,15 +664,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       ...(entry.client_type !== undefined ? { clientType: entry.client_type } : {}),
       ...(entry.base_url !== undefined ? { credential: { baseUrl: entry.base_url } } : {}),
       ...(entry.vision === false ? { vision: false } : {}),
-      ...(entry.pricing
-        ? {
-            pricing: {
-              cacheRead: entry.pricing.cache_read,
-              cacheWrite: entry.pricing.cache_write,
-              output: entry.pricing.output,
-            },
-          }
-        : {}),
+      ...(pricing ? { pricing } : {}),
       ...(discount !== undefined && entry.provider !== PENGUIN_GO_PROVIDER_ID ? { discount } : {}),
       ...(envKeys[entry.provider] ?? {}),
       isDefault:
@@ -966,18 +959,23 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
     shortDescriptionZh: zh,
     version,
   });
-  // The self-evolution toolkits, the evaluator and the market's plugins are the shipped
-  // packages' own listings, in their cards' categories; the demo adds a few of its own, and the
-  // server's order holds: categories in the library's order, plugins by name within each.
+  // The self-evolution toolkits, the Self-Evolution Workbench and the market's plugins are the
+  // shipped packages' own listings, in their cards' categories; the demo adds a few of its own,
+  // and the server's order holds: categories in the library's order, plugins by name within each.
   const toolkits = rsiToolkitPlugins();
-  const evaluationPlugin = agentEvaluationPlugin();
+  const workbenchPlugin = rsiWorkbenchPlugin();
   const supportPlugin = penguinSupportPlugin();
   const market = marketPlugins();
   const byName = (plugins: PluginItem[]) =>
     [...plugins].sort((a, b) => a.name.localeCompare(b.name));
   const library: PluginLibraryResponse = {
     groups: [
-      { id: "rsi", title: "Agent Self-Evolution", titleZh: "Agent 自进化", plugins: toolkits },
+      {
+        id: "rsi",
+        title: "Agent Self-Evolution",
+        titleZh: "Agent 自进化",
+        plugins: byName([...toolkits, workbenchPlugin]),
+      },
       {
         id: "office-productivity",
         title: "Office Productivity",
@@ -1053,7 +1051,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
         id: "ai-app-development",
         title: "AI App Development",
         titleZh: "AI 应用开发",
-        plugins: byName([...market.aiApp, evaluationPlugin]),
+        plugins: byName(market.aiApp),
       },
     ],
   };
@@ -1123,18 +1121,19 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       ],
       hooks: [],
     },
-    // The default Agent carries one toolkit and its evaluator. Support belongs to its own Agent.
+    // The default Agent carries one toolkit and the Self-Evolution Workbench with its Skills.
+    // Support belongs to its own Agent.
     [IDS.agents.general]: {
       skills: [
         ...toolkits.filter((plugin) => plugin.name === "default-rsi-toolkit"),
-        evaluationPlugin,
+        workbenchPlugin,
       ].flatMap((plugin) =>
         plugin.skills.map((s) => ({ ...s, ...(plugin.icon ? { icon: plugin.icon } : {}) })),
       ),
       hooks: [],
-      pluginWorkbenches: (evaluationPlugin.workbenches ?? []).map((w) => ({
+      pluginWorkbenches: (workbenchPlugin.workbenches ?? []).map((w) => ({
         ...w,
-        plugin: evaluationPlugin.name,
+        plugin: workbenchPlugin.name,
       })),
     },
     penguin_support: {
@@ -1442,7 +1441,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
    * The one built-in Benchmark the docs Agent has been through: one Harbor trial per case, the
    * verifier passing three of them. A run's Session id names its trial (`harbor:<trial>`).
    */
-  const harborBaseline = (bench: BuiltinBenchmark): BenchmarkEvaluation => {
+  const harborBaseline = (bench: SeedBenchmark): BenchmarkEvaluation => {
     const rnd = seeded(4040);
     const cases = bench.cases.map((item, i) => {
       const score = i === 0 || i === 3 || i === 7 ? 100 : 0;
@@ -1503,15 +1502,16 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       evaluations: [],
       agentIds: [],
     },
-    // Built in, as a new Project gets them: English titles in either locale, like the product's.
+    // Seeded, as the workbench's first load writes them into its data folder.
     ...BUILTIN_BENCHMARKS.map((bench): BenchmarkSummary => ({
       id: bench.id,
       title: bench.title,
-      description: bench.description,
-      descriptionZh: bench.descriptionZh,
-      runs: 1,
-      status: "published",
-      version: bench.version,
+      ...(bench.titleZh !== undefined ? { titleZh: bench.titleZh } : {}),
+      ...(bench.description !== undefined ? { description: bench.description } : {}),
+      ...(bench.descriptionZh !== undefined ? { descriptionZh: bench.descriptionZh } : {}),
+      runs: bench.runs ?? 1,
+      status: bench.status,
+      ...(bench.version !== undefined ? { version: bench.version } : {}),
       origin: { kind: "builtin" },
       caseCount: bench.cases.length,
       evaluations: bench.id === IDS.benchmarks.builtin ? [harborBaseline(bench)] : [],
@@ -1528,7 +1528,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       { id: "CASE-002-breaking", title: L("列出破坏性变更", "List the breaking changes") },
     ],
   };
-  for (const bench of BUILTIN_BENCHMARKS) {
+  for (const bench of SEED_BENCHMARKS) {
     benchmarkCases[bench.id] = bench.cases.map((item) => ({
       id: item.id,
       title: item.title,
@@ -1548,8 +1548,8 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       };
     }
   }
-  // A Harbor case is text only: what the task is, where its folder is, and how it is launched.
-  for (const bench of BUILTIN_BENCHMARKS) {
+  // A seeded case is text only: what the task is, where its folder is, and how it is launched.
+  for (const bench of SEED_BENCHMARKS) {
     bench.cases.forEach((item) => {
       caseFiles[`${bench.id}/${item.id}`] = {
         statement: { "README.md": item.statement },
@@ -1557,6 +1557,18 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
       };
     });
   }
+  // The self-evolution round was started from the workbench: Optimize on the docs Agent's
+  // Benchmark, as the page records the conversation it opened (rsi-transcript.ts).
+  const benchmarkTasks: TaskRecord[] = [
+    {
+      sessionId: IDS.sessions.optimize,
+      kind: "optimize",
+      benchmarkId: RSI_ROUND.benchmarkId,
+      agentId: IDS.agents.general,
+      approvalMode: "allow-all",
+      createdAt: iso(rsi.startedAt),
+    },
+  ];
 
   const machines: MachinesResponse = {
     machines: [
@@ -2122,6 +2134,25 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
         purpose: "@penguinharness/multimodal-tools:search",
       });
     }
+    // Dictation: a short clip transcribed every third day (MMSP counts 25 prompt tokens a
+    // second), each well under a tenth of a cent. Fixed figures: no draw from rnd, so the
+    // sequence every other fixture reads stays as it was.
+    if (day % 3 === 2) {
+      usage.push({
+        date,
+        agentId: IDS.agents.docs,
+        sessionId: IDS.sessions.older[day % 4]!,
+        provider: "deepseek",
+        modelId: "deepseek-asr",
+        cacheRead: 0,
+        cacheWrite: 2 * 25 * 12,
+        output: 0,
+        requests: 2,
+        completed: 2,
+        aborted: 0,
+        purpose: "@penguinharness/multimodal-tools:s2t",
+      });
+    }
   }
   const usageErrors: UsageErrorItem[] = [
     {
@@ -2184,9 +2215,24 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
         "src/index.ts:12:7 TS2322 Type 'string' is not assignable to type 'number'.",
       ),
     );
+  // A third party's full-colour icon, as its App Center declaration names one (`colorIcon`).
+  const corpusColorIcon = {
+    url: `data:image/svg+xml,${encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
+        '<rect width="64" height="64" fill="#0f766e"/>' +
+        '<rect x="14" y="12" width="26" height="34" rx="3" fill="#ccfbf1"/>' +
+        '<path d="M19 20h16M19 26h16M19 32h10" stroke="#0f766e" stroke-width="3"/>' +
+        '<circle cx="40" cy="40" r="9" fill="none" stroke="#fbbf24" stroke-width="4"/>' +
+        '<path d="M46 46l7 7" stroke="#fbbf24" stroke-width="5" stroke-linecap="round"/></svg>',
+    )}`,
+    tint: false,
+  };
   const appCenter: AppCenterResponse = {
     shortcuts: [
-      shortcut(docsAgent, "corpus-search", "Corpus search", "语料检索"),
+      {
+        ...shortcut(docsAgent, "corpus-search", "Corpus search", "语料检索"),
+        colorIcon: corpusColorIcon,
+      },
       shortcut(docsAgent, "citation-check", "Citation check", "引用核对", "building"),
       ...releaseApps,
       shortcut(generalAgent, "daily-todos", "Daily to-dos", "每日待办"),
@@ -2216,13 +2262,13 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
     users: [user, member],
     me: {
       previewIsolated: true,
-      desktopMode: false,
       sessionVia: "password",
       uploadLimits: {
         attachmentMaxMb: 100,
         attachmentTotalMb: 120,
         attachmentMaxCount: 20,
         imageMaxMb: 20,
+        imageMaxCount: 20,
         attachmentLimitMinMb: 1,
         attachmentLimitMaxMb: 200,
       },
@@ -2273,6 +2319,7 @@ export function buildFixtures(lang: Lang, now: number, embedded = false): DemoFi
     benchmarks,
     benchmarkCases,
     caseFiles,
+    benchmarkTasks,
     machines,
     version,
     update,

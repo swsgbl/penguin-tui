@@ -64,7 +64,7 @@ type PageSdk = typeof Amsp & {
   abortSession(sessionId: string): Promise<boolean>;
   chooseChatModel(current?: unknown): Promise<unknown>;
   getChatModel(current?: unknown): Promise<unknown>;
-  getChatThinkingOptions(): Promise<unknown>;
+  getChatThinkingOptions(model?: unknown): Promise<unknown>;
   openModelSettings(): Promise<void>;
 };
 
@@ -226,6 +226,12 @@ describe("the workbench page SDK", () => {
       reply({ thinking });
       await expect(levels).resolves.toEqual(thinking);
 
+      // Naming a model asks for that model's levels.
+      const modelLevels = sdk.getChatThinkingOptions(review);
+      expect(posted.at(-1)).toMatchObject({ op: "thinking", current: review });
+      reply({ thinking });
+      await expect(modelLevels).resolves.toEqual(thinking);
+
       const settings = sdk.openModelSettings();
       expect(posted.at(-1)).toMatchObject({ type: "penguin:open-model-settings" });
       reply({ opened: true });
@@ -308,7 +314,7 @@ describe("the page SDK in a bundled server", () => {
       ...options,
       stdin: {
         contents: [
-          `import { pageSdkFile } from ${JSON.stringify(path.join(SERVER, "src", "workbenches", "page-sdk.ts"))};`,
+          `import { pageSdkFile } from ${JSON.stringify(path.join(SERVER, "..", "..", "library", "workbench", "src", "page-sdk.ts"))};`,
           'import { createHash } from "node:crypto";',
           'const { body } = await pageSdkFile("amsp.js");',
           'console.log(createHash("sha256").update(body).digest("hex"));',

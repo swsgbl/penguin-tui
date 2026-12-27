@@ -32,13 +32,14 @@ import type {
   ServerEvent,
   SessionInfo,
   SessionsBatchRequest,
+  UiPrefs,
 } from "@prismshadow/penguin-server/api";
 import { AuthProvider } from "../../src/state/auth";
 import { LocaleProvider } from "../../src/state/locale";
 import { ProjectProvider, useProject } from "../../src/state/project";
 import { MachinesProvider } from "../../src/state/machines";
 import { SessionsProvider, useSessions } from "../../src/state/sessions";
-import { DraftView } from "../../src/features/chat/body/draft-view";
+import { DraftView } from "@prismshadow/penguin-library-session/web/chat/body/draft-view";
 import { ADMIN_ME } from "./admin-settings";
 import { socketWorld } from "./api-socket-world";
 import { mount } from "./dom";
@@ -127,8 +128,9 @@ let projectModels: ModelsResponse = MODELS;
  * default), or what each server answers (null for this one: a block, a refusal, or a promise
  * the test settles); `models` its model table ({@link MODELS} by default); `role` the signed-in
  * user's role in it (owner by default). `plugins` is the plugin library and the hook packages the
- * Agent starts with; without it the plugin routes are not there. `extra` answers what this world
- * does not (another surface's routes, on any server), or passes with undefined.
+ * Agent starts with; without it the plugin routes are not there. `account` is the signed-in
+ * user's preferences as GET /api/me/prefs answers them (none by default). `extra` answers what
+ * this world does not (another surface's routes, on any server), or passes with undefined.
  */
 export function draftWorld(
   options: {
@@ -138,6 +140,7 @@ export function draftWorld(
     models?: ModelsResponse;
     role?: ProjectRole;
     plugins?: { library: PluginItem[]; hooks: string[] };
+    account?: UiPrefs;
     extra?: (request: FetchRequest) => Response | Promise<Response> | undefined;
   } = {},
 ): DraftWorld {
@@ -198,7 +201,7 @@ export function draftWorld(
   const answer = async (request: FetchRequest): Promise<Response> => {
     const { method, path, machine } = request;
     if (path === "/api/me") return json(ADMIN_ME);
-    if (path === "/api/me/prefs") return json({ prefs: {} });
+    if (path === "/api/me/prefs") return json({ prefs: options.account ?? {} });
     if (path === "/api/projects") {
       return json({
         projects: [

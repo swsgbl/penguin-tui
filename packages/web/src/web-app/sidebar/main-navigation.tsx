@@ -14,8 +14,9 @@ import { APP_CENTER_PATH } from "../../lib/app-center-path";
 import { glyphOf } from "../../lib/nav-icons";
 import { pageTitle } from "../index";
 import { UserMenu } from "./user-menu";
+import { SidebarUpdate } from "./update-button";
 import { isCurrentPath, renderRouterLink } from "./router-link";
-import type { MainSidebarState } from "../../features/session-list";
+import type { MainSidebarState } from "@prismshadow/penguin-library-session/web";
 
 /** One page entry as the nav draws it, in either mode. */
 interface NavEntryView {
@@ -35,13 +36,19 @@ interface NavEntryView {
 /**
  * The nav as the sidebar draws it. `onSystemApp`: the page on screen is a system app or lies under
  * one (lib/system-apps.ts), where the App Center's row is lit, since that is where those open.
+ * `appRowLit`: an app's own row in the Apps list is the current page (an app window is open under
+ * `/apps?app=…`, or a system app is on screen), so the App Center's row is not: it is lit only
+ * while its grid is what shows.
  */
-export function createMainSidebarNavigation(scope: MainSidebarState, onSystemApp = false) {
+export function createMainSidebarNavigation(
+  scope: MainSidebarState,
+  onSystemApp = false,
+  appRowLit = false,
+) {
   const {
     location,
     locale,
     user,
-    badges,
     slotBadges,
     modeStates,
     currentMode,
@@ -114,7 +121,11 @@ export function createMainSidebarNavigation(scope: MainSidebarState, onSystemApp
         label={label}
         glyph={glyph}
         href={to}
-        active={isCurrentPath(to, location.pathname) || (to === APP_CENTER_PATH && onSystemApp)}
+        active={
+          to === APP_CENTER_PATH
+            ? !appRowLit && (isCurrentPath(to, location.pathname) || onSystemApp)
+            : isCurrentPath(to, location.pathname)
+        }
         renderLink={renderRouterLink}
         onClick={() => onNavigate?.()}
         {...(note !== null
@@ -153,7 +164,9 @@ export function createMainSidebarNavigation(scope: MainSidebarState, onSystemApp
 
   /**
    * The account row at the column's foot: the trigger for the account menu both this sidebar and
-   * the collapsed rail open (user-menu.tsx).
+   * the collapsed rail open (user-menu.tsx), and at its right the update button, shown only while
+   * the software update has something to do or something moving. The button is the update's one
+   * prompt: the avatar carries no dot for it.
    */
   const accountRow = (
     <UserMenu
@@ -162,25 +175,15 @@ export function createMainSidebarNavigation(scope: MainSidebarState, onSystemApp
         <SidebarAccountButton
           expanded={open}
           onClick={toggle}
-          // The dot alone is mysterious: name what is waiting on the trigger (hover tooltip +
-          // accessible name), in the App info row's own wording.
+          // A note contributed for the account (a plugin's) names itself on the trigger: hover
+          // tooltip + accessible name.
           {...((notes.get("account") ?? null) !== null
             ? {
                 hint: notes.get("account") ?? undefined,
                 label: `${user?.displayName ?? user?.userId ?? ""} · ${notes.get("account") ?? null}`,
               }
             : {})}
-          avatar={
-            <UserAvatar
-              userId={user?.userId ?? "?"}
-              {...(user?.displayName !== undefined ? { displayName: user.displayName } : {})}
-              {...(user?.avatar !== undefined ? { avatar: user.avatar } : {})}
-            >
-              {/* Update reminder: the menu behind this trigger holds the row that acts on it,
-                  and the trigger's tooltip/label above say what it is. */}
-              {badges.software !== null && <UpdateDot />}
-            </UserAvatar>
-          }
+          avatar={<UserAvatar {...(user?.avatar !== undefined ? { avatar: user.avatar } : {})} />}
           name={user?.displayName ?? user?.userId}
           trailing={
             <>
@@ -190,6 +193,8 @@ export function createMainSidebarNavigation(scope: MainSidebarState, onSystemApp
             </>
           }
           {...(user?.isAdmin ? { role: S.auth.admin } : {})}
+          // Its own control beside the trigger; an open account menu closes as the dialog opens.
+          aside={<SidebarUpdate beforeOpen={() => open && toggle()} />}
         />
       )}
     />

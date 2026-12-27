@@ -352,7 +352,8 @@
    ink — `[ OK ]`, `[WARN]`, `[FAIL]` — in the mono face at the start, the message beside it
    in the reading face, nothing round it and nothing painted under it (the tone tints are
    clear here), so it lies on the page or on a custom background alike; a toast takes the
-   page's own colour where it floats over content. The tag stands out of the flow —
+   page's own colour where it floats over content, and so does a floating notice (a card laid over
+   a page). The tag stands out of the flow —
    absolutely at the row's inset, the host padded for it — because a host lays its body and
    actions out as a flex row, and a tag in the flow would be a third item pushing the body to
    the middle. Every tag is six characters, so in the mono face all five are one width, and
@@ -368,7 +369,8 @@
   color: var(--ui-fg);
   font-family: var(--ui-font-sans);
 }
-:root[data-theme="geek"] button.ui-notice {
+:root[data-theme="geek"] button.ui-notice,
+:root[data-theme="geek"] .ui-notice[data-floating] {
   border: var(--ui-border-w) solid var(--ui-line-emphasis);
   background-color: var(--ui-canvas);
 }
@@ -376,7 +378,8 @@
 :root[data-theme="geek"] .ui-notice [data-slot="icon"] {
   display: none;
 }
-:root[data-theme="geek"] .ui-notice::before {
+:root[data-theme="geek"] .ui-notice::before,
+:root[data-theme="geek"] .ui-notice [data-slot="lead"]::before {
   content: "[INFO]";
   position: absolute;
   inset-inline-start: var(--ui-row-px);
@@ -388,16 +391,41 @@
   font-size: var(--ui-text-small-size);
   font-weight: var(--ui-weight-strong);
 }
-:root[data-theme="geek"] .ui-notice[data-tone="success"]::before {
+/* A `Notice`'s tag rides its leading block's first line (the block is `data-slot="lead"`, centred
+   against taller actions, so a one-line notice keeps the tag where it was); the block starts at
+   the host's padding, so the tag reaches back out to the row's inset. A banner's rides its
+   first line under the strip's padding. */
+:root[data-theme="geek"] .ui-notice:has(> [data-slot="lead"])::before {
+  display: none;
+}
+:root[data-theme="geek"] .ui-notice [data-slot="lead"] {
+  position: relative;
+}
+:root[data-theme="geek"] .ui-notice [data-slot="lead"]::before {
+  inset-inline-start: calc(-4rem);
+  inset-block: auto;
+  top: 0;
+  height: 1lh;
+}
+:root[data-theme="geek"] .ui-notice[data-banner]::before {
+  inset-block: auto;
+  top: 0.375rem;
+  height: 1lh;
+}
+:root[data-theme="geek"] .ui-notice[data-tone="success"]::before,
+:root[data-theme="geek"] .ui-notice[data-tone="success"] [data-slot="lead"]::before {
   content: "[ OK ]";
 }
-:root[data-theme="geek"] .ui-notice[data-tone="warning"]::before {
+:root[data-theme="geek"] .ui-notice[data-tone="warning"]::before,
+:root[data-theme="geek"] .ui-notice[data-tone="warning"] [data-slot="lead"]::before {
   content: "[WARN]";
 }
-:root[data-theme="geek"] .ui-notice[data-tone="danger"]::before {
+:root[data-theme="geek"] .ui-notice[data-tone="danger"]::before,
+:root[data-theme="geek"] .ui-notice[data-tone="danger"] [data-slot="lead"]::before {
   content: "[FAIL]";
 }
-:root[data-theme="geek"] .ui-notice[data-tone="neutral"]::before {
+:root[data-theme="geek"] .ui-notice[data-tone="neutral"]::before,
+:root[data-theme="geek"] .ui-notice[data-tone="neutral"] [data-slot="lead"]::before {
   content: "[NOTE]";
 }
 

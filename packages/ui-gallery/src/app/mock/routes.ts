@@ -1,7 +1,8 @@
 /**
  * Every endpoint the Web App calls (`packages/web/src/api/endpoints.ts`, the wrappers its
  * features keep beside them, and those a plugin web half exports, such as the agent browser's
- * `plugins/browser-automation/src/web/api.ts`), answered from the demo store. Reads answer the
+ * `plugins/browser-automation/src/web/api.ts`), and those a workbench page calls on its handler
+ * (the Self-Evolution Workbench's, benchmark-workbench.ts), answered from the demo store. Reads answer the
  * fixtures; writes mutate them where the app shows the result
  * (a renamed Session, a saved model table, a new schedule) and answer `demo_read_only` where
  * the operation would need a machine, a registry or a provider behind it. Each handler's
@@ -17,73 +18,41 @@ import type {
   AgentApiKeyInfo,
   AgentApiResponse,
   AgentApiSettings,
-  AgentConfigResponse,
   AgentCreateResponse,
-  AgentDeleteResponse,
-  AgentDeletionInfo,
   AgentHooksResponse,
-  AgentMcpServerItem,
   AgentMcpServersResponse,
-  AgentKernelUpdateResponse,
-  AgentPluginsInstallResponse,
-  PluginUninstallResponse,
-  AgentSchedulesConfigDto,
-  AgentSkillsConfigDto,
   AgentSkillsResponse,
   AgentsResponse,
-  AgentVaultConfigDto,
-  AppCenterLayout,
   AppCenterLayoutResponse,
   AppCenterResponse,
-  AppCenterShortcut,
   ApprovalMode,
   ArchivedSessionGroup,
   ArchivedSessionGroupsResponse,
   ArchivedSessionsBatchResponse,
   ArchivedSessionsResponse,
   AuthResponse,
-  BenchmarkCasesResponse,
   BrowserBackendResponse,
   BrowserExtensionPairingResponse,
   BrowserExtensionsResponse,
+  BrowserUserInputResponse,
   BuiltinBrowserHistoryResponse,
   BuiltinBrowserImportSourcesResponse,
   BuiltinBrowserSettings,
   BuiltinBrowserStatus,
-  BenchmarkCreateResponse,
-  BenchmarksResponse,
-  CaseMaterial,
   ChatDefaultsDto,
   ContributionsResponse,
   CommandPolicyDto,
   DefaultModelResponse,
-  DesktopTrayStatusResponse,
-  DesktopUpdateStatusResponse,
-  HostCommandsResponse,
   DirectorySkillsResponse,
-  DirListResponse,
   EndpointModelListResponse,
-  FilesStatResponse,
   GoalResponse,
   InstallResponse,
-  InstalledPluginsResponse,
-  PluginModuleAskResponse,
-  PluginModuleRequestsResponse,
-  PluginHoldersResponse,
-  MachinesResponse,
-  MachinesUseResponse,
   McpServerTestResponse,
   MemberAddResponse,
   MembersResponse,
-  MemoryFileResponse,
-  MemoryFilesResponse,
-  MemoryImportResponse,
-  MemoryOverviewResponse,
   MeResponse,
   LanguageIndexResponse,
   MessagesResponse,
-  MessagingAccountHoldersResponse,
-  MessagingBindingsResponse,
   ModelBalanceResponse,
   ModelProtocolDetectResponse,
   ModelsResponse,
@@ -92,28 +61,17 @@ import type {
   ProviderConnectionUpdate,
   ModelTestResponse,
   ModelVisionDetectResponse,
-  OrganizationsResponse,
-  PluginConfigActionResponse,
   PluginConfigResponse,
-  PluginFilesResponse,
-  PluginIndexResponse,
-  PluginLibraryResponse,
-  PluginMarketResponse,
-  PluginReadmeResponse,
   PrefsResponse,
   BackgroundImagePutResponse,
   BackgroundImageResponse,
   DraftsResponse,
-  ProjectSchedulesResponse,
   ProjectsResponse,
   ProjectUpdateResponse,
   ProxyProbeResponse,
   ProxyProbeTargetsResponse,
   RestartResponse,
   RetryNowResponse,
-  ScheduleItem,
-  SchedulesResponse,
-  SemanticIdSuggestResponse,
   ServerSettingsResponse,
   SessionBatchResult,
   SessionCategory,
@@ -128,12 +86,8 @@ import type {
   SessionsBatchResponse,
   SessionsResponse,
   SessionTracesResponse,
-  SshHostResponse,
-  SshHostsResponse,
   SubagentMessageResponse,
   TaskCreateResponse,
-  ThemePackDto,
-  ThemePacksResponse,
   TraceAnalysisResponse,
   TraceEventsResponse,
   TraceImportResponse,
@@ -145,21 +99,84 @@ import type {
   UsageGranularity,
   UsageGroupBy,
   UsageModelTotals,
+  UsageSessionResponse,
   UsageResponse,
   UserInfo,
-  VaultResponse,
   VersionHistoryResponse,
   VersionResponse,
   WorkbenchesResponse,
   WorkbenchSidebarResponse,
+} from "@prismshadow/penguin-server/api";
+import type {
+  AgentConfigResponse,
+  AgentDeleteResponse,
+  AgentDeletionInfo,
+  AgentKernelUpdateResponse,
+  AgentSchedulesConfigDto,
+  AgentSkillsConfigDto,
+  AgentVaultConfigDto,
+  MemoryFileResponse,
+  MemoryFilesResponse,
+  MemoryImportResponse,
+  MemoryOverviewResponse,
+  VaultResponse,
+} from "@prismshadow/penguin-library-agent/types";
+import type {
+  DirListResponse,
+  InstalledPluginsResponse,
+  MachinesResponse,
+  MachinesUseResponse,
+  SshHostResponse,
+  SshHostsResponse,
+} from "@prismshadow/penguin-library-machine/contract";
+import type {
+  MessagingAccountHoldersResponse,
+  MessagingBindingsResponse,
+} from "@prismshadow/penguin-library-messaging/vocabulary";
+import type {
+  OrganizationsResponse,
+  SemanticIdSuggestResponse,
+} from "@prismshadow/penguin-library-organization/types";
+import type {
+  AgentMcpServerItem,
+  AgentPluginsInstallResponse,
+  PluginUninstallResponse,
+  PluginDataResponse,
+  PluginModuleAskResponse,
+  PluginModuleRequestsResponse,
+  PluginHoldersResponse,
+  PluginConfigActionResponse,
+  PluginFilesResponse,
+  PluginIndexResponse,
+  PluginLibraryResponse,
+  PluginMarketResponse,
+  PluginReadmeResponse,
+} from "@prismshadow/penguin-library-plugin/types";
+import type {
+  ProjectSchedulesResponse,
+  ScheduleItem,
+  SchedulesResponse,
+} from "@prismshadow/penguin-library-session/schedules";
+import type {
+  DesktopTrayStatusResponse,
+  DesktopUpdateStatusResponse,
+  HostCommandsResponse,
+  ThemePackDto,
+  ThemePacksResponse,
+} from "@prismshadow/penguin-library-setting/types";
+import type { AppCenterLayout, AppCenterShortcut } from "@prismshadow/penguin-library-workbench";
+import type {
+  FilesStatResponse,
   WorkspaceFilesResponse,
   WorkspaceSearchResponse,
-} from "@prismshadow/penguin-server/api";
+} from "@prismshadow/penguin-library-workspace/types";
 import { isThemeId } from "@prismshadow/penguin-ui";
 // The catalog decides which groups publish a balance, as it does on the server.
 import { catalogEntryFor, providerInfo } from "../../../../server/dist/model-catalog.js";
-import { agentPluginGroups } from "../../../../web/src/features/plugins/agent-plugin-groups";
+import { agentPluginGroups } from "@prismshadow/penguin-library-plugin/web/agent-plugin-groups";
 import { declaredServerModules } from "../../../../web/src/lib/module-gate";
+import { benchmarkWorkbenchRoutes } from "./benchmark-workbench";
+import { MESSAGING_CHANNELS } from "@prismshadow/penguin-library-messaging/web/channels/channel-ids";
 import { READ_ONLY } from "./errors";
 import { amspTryStream, dayKey, effectiveOf } from "./fixtures";
 // The AMSP wire types, by path: the gallery reads them as types only and takes no dependency.
@@ -187,6 +204,9 @@ import type {
   VoicePolishUpdate,
 } from "../../../../web/src/api/tool-types";
 import { payloadOf } from "./types";
+import { taskTree } from "./tasks-demo";
+import type { TaskTreeResponse } from "@penguinharness/task-manager/types";
+import { restorePlan, restoredAgent, restoredProject, restoredTraces } from "./backup-demo";
 import type {
   StorageCleanupResult,
   StorageCleanupReview,
@@ -196,9 +216,6 @@ import type {
 import type { AmspRecord } from "./types";
 
 type Ctx = RequestContext;
-
-/** Where the demo Project keeps its Benchmarks: the Evaluation Center's data folder, as a server names it. */
-const GALLERY_BENCHMARKS_DIR = `/home/demo/.penguin/data/projects/${IDS.project}/agents/system_agent/app/data/benchmark`;
 
 const record = (body: unknown): Record<string, unknown> =>
   typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
@@ -231,13 +248,12 @@ function costOf(day: Pick<UsageDay, "cacheRead" | "cacheWrite" | "output" | "pro
 
 export const router = new Router();
 
-// The demo boots its own page table and has no server-side plugin contributions: no pages,
-// no file renderers and nothing removed. It stands in for every plugin's server half, so it
-// answers as running every server module a booted web module declared: a plugin's web half is
-// drawn in the gallery as it is on a server that runs its module.
+// The demo boots its own page table and has no server-side plugin contributions: no pages and
+// nothing removed. It stands in for every plugin's server half, so it answers as running every
+// server module a booted web module declared: a plugin's web half is drawn in the gallery as it
+// is on a server that runs its module.
 router.get("/api/contributions", (): ContributionsResponse => ({
   pages: [],
-  fileRenderers: [],
   pageRemovals: [],
   agentTabs: [],
   sessionTabs: [],
@@ -332,6 +348,8 @@ router
         projectName: store.f.project.name ?? IDS.project,
         agentId: a.agentId,
         agentName: a.name ?? a.agentId,
+        // The demo's plugins keep no workbench data.
+        data: [],
       }));
     return {
       package: pkg,
@@ -796,6 +814,14 @@ const memoryOf = (ctx: Ctx) => {
   return memory;
 };
 
+const memoryFiles = (ctx: Ctx, scopeKey: string): MemoryFilesResponse => ({
+  scopeKey,
+  files: memoryOf(ctx)
+    .files.filter((f) => f.scopeKey === scopeKey)
+    .map((f) => f.file),
+  orphanFiles: [],
+});
+
 router
   .get(
     "/api/projects/:projectId/agents/:agentId/memory",
@@ -809,15 +835,21 @@ router
       return memory.overview;
     },
   )
-  .get(
-    "/api/projects/:projectId/agents/:agentId/memory/scopes/:scopeKey/files",
-    (ctx): MemoryFilesResponse => ({
-      scopeKey: ctx.params.scopeKey!,
-      files: memoryOf(ctx)
-        .files.filter((f) => f.scopeKey === ctx.params.scopeKey)
-        .map((f) => f.file),
-      orphanFiles: [],
-    }),
+  .get("/api/projects/:projectId/agents/:agentId/memory/sessions/:sessionId", (ctx) => {
+    const session = ctx.store.session(ctx.params.sessionId!);
+    if (!session || session.agentId !== ctx.params.agentId) notFound("Session");
+    const changed = ctx.query.getAll("scope");
+    return memoryOf(ctx)
+      .overview.scopes.filter(
+        (info) =>
+          info.kind === "user" ||
+          info.workspacePath === session.workspace ||
+          changed.includes(info.scopeKey),
+      )
+      .map((info) => ({ info, ...memoryFiles(ctx, info.scopeKey) }));
+  })
+  .get("/api/projects/:projectId/agents/:agentId/memory/scopes/:scopeKey/files", (ctx) =>
+    memoryFiles(ctx, ctx.params.scopeKey!),
   )
   .get(
     "/api/projects/:projectId/agents/:agentId/memory/scopes/:scopeKey/files/:name",
@@ -1329,10 +1361,21 @@ router
       ],
     };
   })
-  .get("/api/projects/:projectId/machines/:machineId/dirs", ({ store, query }): DirListResponse => {
-    const path = query.get("path") || "/home/demo";
-    return store.f.dirs[path] ?? { path, parent: "/home/demo", entries: [] };
-  })
+  .get(
+    "/api/projects/:projectId/machines/:machineId/dirs",
+    ({ store, params, query }): DirListResponse => {
+      // Listed over ssh, as the server does: a machine ssh cannot reach answers as its route does.
+      if (store.sshDown(params.machineId!)) {
+        fail(
+          404,
+          "dir_not_found",
+          "That machine could not be reached, or that directory does not exist on it.",
+        );
+      }
+      const path = query.get("path") || "/home/demo";
+      return store.f.dirs[path] ?? { path, parent: "/home/demo", entries: [] };
+    },
+  )
   // Only the desktop app's own window may ask macOS for a folder, and the gallery is not one.
   .post("/api/projects/:projectId/dirs/access", () =>
     fail(
@@ -1510,13 +1553,36 @@ router
   );
 
 // ---------------------------------------------------------------------------------------------
+// Backup & move (Settings › Server): a restore's plan and calls against the demo's store, all
+// under the backup plugin's `/api/admin/backup` (backup-demo.ts); a backup's download needs a data
+// root, which the demo does not have
+// ---------------------------------------------------------------------------------------------
+
+router
+  .get("/api/admin/backup/:part", () => notFound("Backup file"))
+  .post("/api/admin/backup/restore/plan", ({ store, body }) => restorePlan(store, record(body)))
+  .post("/api/admin/backup/restore/projects", ({ body }) => restoredProject(record(body)))
+  .post("/api/admin/backup/restore/agent-state", ({ body }) => restoredAgent(record(body)))
+  .post("/api/admin/backup/restore/traces", ({ body }) => restoredTraces(record(body)));
+
+// ---------------------------------------------------------------------------------------------
+// Task Manager (a plugin's page, `GET /api/me/tasks`): the tree of what runs right now, as the
+// demo's demonstration of it (tasks-demo.ts) — the demo store records no page sources
+// ---------------------------------------------------------------------------------------------
+
+router
+  .get("/api/me/tasks", ({ store }): TaskTreeResponse => taskTree(store))
+  .post("/api/me/tasks/sessions/:sessionId/kill", () => empty())
+  .post("/api/me/tasks/sessions/:sessionId/processes/:processId/signal", () => empty());
+
+// ---------------------------------------------------------------------------------------------
 // Messaging bindings: nothing bound in the demo; every write needs a platform behind it
 // ---------------------------------------------------------------------------------------------
 
 router.get("/api/sessions/:sessionId/messaging", (): MessagingBindingsResponse => ({
   bindings: [],
 }));
-for (const channel of ["feishu", "telegram", "qq", "wechat"]) {
+for (const channel of MESSAGING_CHANNELS) {
   router
     .put(`/api/sessions/:sessionId/messaging/${channel}`, () =>
       readOnly("save a messaging binding"),
@@ -2092,6 +2158,33 @@ router
     }
     return { totals: [...totals.values()] };
   })
+  .get(
+    "/api/projects/:projectId/usage/sessions/:sessionId",
+    ({ store, params }): UsageSessionResponse => {
+      const sessionId = params.sessionId ?? "";
+      const days = store.f.usage.filter((day) => day.sessionId === sessionId);
+      if (days.length === 0) return { usage: null };
+      const usage: NonNullable<UsageSessionResponse["usage"]> = {
+        key: sessionId,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+        total: 0,
+        requests: 0,
+        cost: 0,
+        hasUncosted: false,
+      };
+      for (const d of days) {
+        usage.cacheRead += d.cacheRead;
+        usage.cacheWrite += d.cacheWrite;
+        usage.output += d.output;
+        usage.total += d.cacheRead + d.cacheWrite + d.output;
+        usage.requests += d.requests;
+        usage.cost = (usage.cost ?? 0) + costOf(d);
+      }
+      return { usage };
+    },
+  )
   .get("/api/projects/:projectId/usage", ({ store, query }): UsageResponse => {
     const groupBy = (query.get("groupBy") ?? "date") as UsageGroupBy;
     const granularity = (query.get("granularity") ?? "day") as UsageGranularity;
@@ -2664,6 +2757,10 @@ router
       "content-disposition": `attachment; filename="${params.name}.zip"`,
     }),
   )
+  // The data a plugin's workbenches keep on the Agent: none in the demo, which has no workbenches.
+  .get("/api/projects/:projectId/agents/:agentId/plugins/:name/data", (): PluginDataResponse => ({
+    folders: [],
+  }))
   // A whole plugin at once, as the server does it: the Skills its library entry contributes, its
   // hook package and the MCP entries it installed (the demo has no workbenches).
   .delete(
@@ -2773,120 +2870,10 @@ router
   });
 
 // ---------------------------------------------------------------------------------------------
-// Benchmarks
+// The Self-Evolution Workbench's handler (benchmark-workbench.ts)
 // ---------------------------------------------------------------------------------------------
 
-const benchmarkOf = ({ store, params }: Ctx) => {
-  const benchmark = store.f.benchmarks.find((b) => b.id === params.benchmarkId);
-  if (!benchmark) notFound("Benchmark");
-  return benchmark;
-};
-
-const caseFilesOf = (ctx: Ctx, material: CaseMaterial): Record<string, string> => {
-  const benchmark = benchmarkOf(ctx);
-  const files = ctx.store.f.caseFiles[`${benchmark.id}/${ctx.params.caseId}`];
-  if (!files) notFound("Case");
-  return files[material];
-};
-
-const listCaseFiles = (ctx: Ctx, material: CaseMaterial): WorkspaceFilesResponse => {
-  const files = caseFilesOf(ctx, material);
-  const path = normalizePath(ctx.query.get("path") ?? "");
-  const seen = new Set<string>();
-  const entries: WorkspaceFilesResponse["entries"] = [];
-  for (const [filePath, content] of Object.entries(files)) {
-    if (path !== "" && !filePath.startsWith(`${path}/`)) continue;
-    const rest = path === "" ? filePath : filePath.slice(path.length + 1);
-    const name = rest.split("/")[0]!;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const isDir = rest.includes("/");
-    entries.push({
-      name,
-      kind: isDir ? "dir" : "file",
-      sizeBytes: isDir ? 0 : content.length,
-      mtime: new Date(ctx.store.f.now).toISOString(),
-    });
-  }
-  return { path, entries };
-};
-
-const caseFileContent = (ctx: Ctx, material: CaseMaterial) => {
-  const files = caseFilesOf(ctx, material);
-  const path = normalizePath(ctx.query.get("path") ?? "");
-  const content = files[path];
-  if (content === undefined) notFound("File");
-  return raw(content, { "content-type": "text/plain; charset=utf-8", etag: `"${content.length}"` });
-};
-
-router
-  .get("/api/projects/:projectId/benchmarks", ({ store }): BenchmarksResponse => ({
-    benchmarks: store.f.benchmarks.map((b) => ({ ...b, dir: `${GALLERY_BENCHMARKS_DIR}/${b.id}` })),
-    dir: GALLERY_BENCHMARKS_DIR,
-  }))
-  .get("/api/projects/:projectId/benchmarks/:benchmarkId/cases", (ctx): BenchmarkCasesResponse => ({
-    cases: ctx.store.f.benchmarkCases[benchmarkOf(ctx).id] ?? [],
-  }))
-  .post("/api/projects/:projectId/benchmarks", ({ store, body }): unknown => {
-    const { id, title, description, runs, cases } = record(body);
-    const benchmarkId = str(id, `benchmark-${store.f.benchmarks.length + 1}`);
-    if (store.f.benchmarks.some((b) => b.id === benchmarkId))
-      fail(409, "benchmark_exists", "That id is taken.");
-    const list = Array.isArray(cases) ? (cases as Array<Record<string, unknown>>) : [];
-    // The server writes the day's first version, on the local calendar.
-    const day = new Date();
-    const two = (n: number) => String(n).padStart(2, "0");
-    const benchmark: BenchmarksResponse["benchmarks"][number] = {
-      id: benchmarkId,
-      title: str(title, benchmarkId),
-      ...(typeof description === "string" ? { description } : {}),
-      runs: typeof runs === "number" ? runs : 1,
-      status: "published",
-      version: `${day.getFullYear()}.${two(day.getMonth() + 1)}.${two(day.getDate())}.1`,
-      origin: { kind: "manual" },
-      caseCount: list.length,
-      evaluations: [],
-      agentIds: [],
-    };
-    store.f.benchmarks.push(benchmark);
-    store.f.benchmarkCases[benchmarkId] = list.map((c) => ({
-      id: str(c.id),
-      title: str(c.title, str(c.id)),
-    }));
-    for (const c of list) {
-      store.f.caseFiles[`${benchmarkId}/${str(c.id)}`] = {
-        statement: { "README.md": `# ${str(c.title)}\n\n${str(c.statement)}\n` },
-        rubric: { "README.md": str(c.rubric) },
-      };
-    }
-    return json({ benchmark } satisfies BenchmarkCreateResponse, 201);
-  })
-  .delete("/api/projects/:projectId/benchmarks/:benchmarkId", (ctx) => {
-    const benchmark = benchmarkOf(ctx);
-    ctx.store.f.benchmarks = ctx.store.f.benchmarks.filter((b) => b.id !== benchmark.id);
-    return empty();
-  })
-  .post("/api/projects/:projectId/benchmarks/archive", () => readOnly("import a Benchmark package"))
-  .get("/api/projects/:projectId/benchmarks/:benchmarkId/archive", (ctx) => {
-    const benchmark = benchmarkOf(ctx);
-    return raw("PK\u0003\u0004 demo archive", {
-      "content-type": "application/zip",
-      "content-disposition": `attachment; filename="${benchmark.id}-v${benchmark.version ?? "0"}.zip"`,
-    });
-  })
-  .get("/api/projects/:projectId/benchmarks/:benchmarkId/cases/:caseId/files", (ctx) =>
-    listCaseFiles(ctx, "statement"),
-  )
-  .get("/api/projects/:projectId/benchmarks/:benchmarkId/cases/:caseId/rubric/files", (ctx) =>
-    listCaseFiles(ctx, "rubric"),
-  )
-  .get("/api/projects/:projectId/benchmarks/:benchmarkId/cases/:caseId/files/content", (ctx) =>
-    caseFileContent(ctx, "statement"),
-  )
-  .get(
-    "/api/projects/:projectId/benchmarks/:benchmarkId/cases/:caseId/rubric/files/content",
-    (ctx) => caseFileContent(ctx, "rubric"),
-  );
+benchmarkWorkbenchRoutes(router);
 
 // ---------------------------------------------------------------------------------------------
 // Agent zip export / import
@@ -2912,7 +2899,9 @@ router
 // Machines (admin)
 // ---------------------------------------------------------------------------------------------
 
-const machinesResponse = (store: DemoStore): MachinesResponse => store.f.machines;
+// A copy, as the wire hands one: the app keeps the list as its state, and the store moving a
+// machine's link must reach it as a new answer rather than as a mutation of the one it holds.
+const machinesResponse = (store: DemoStore): MachinesResponse => structuredClone(store.f.machines);
 
 router
   .get("/api/projects/:projectId/machines", ({ store }) => machinesResponse(store))
@@ -2978,13 +2967,16 @@ router
   )
   .post("/api/projects/:projectId/machines/:machineId/connect", () => readOnly("connect a machine"))
   // Nothing in the fixtures is being brought back: a Retry or a Stop retrying finds nothing to
-  // do, as the server answers for a machine that is up.
-  .post("/api/projects/:projectId/machines/:machineId/reconnect", ({ store }) =>
-    machinesResponse(store),
-  )
-  .post("/api/projects/:projectId/machines/:machineId/stop-reconnecting", ({ store }) =>
-    machinesResponse(store),
-  )
+  // do, as the server answers for a machine that is up — unless a frame took the remote
+  // conversation's machine down (remote-machine.ts), where a Retry brings it back.
+  .post("/api/projects/:projectId/machines/:machineId/reconnect", ({ store, params }) => {
+    store.reconnectMachine(params.machineId!);
+    return machinesResponse(store);
+  })
+  .post("/api/projects/:projectId/machines/:machineId/stop-reconnecting", ({ store, params }) => {
+    store.stopReconnectingMachine(params.machineId!);
+    return machinesResponse(store);
+  })
   .post("/api/projects/:projectId/machines/:machineId/restart", () => readOnly("restart a machine"))
   .post("/api/projects/:projectId/machines/:machineId/sync", () =>
     readOnly("sync a machine's config"),
@@ -3069,6 +3061,13 @@ router
     choices: ["chrome"],
   }))
   .put("/api/builtin-browser/backend", () => readOnly("switch the agent browser"))
+  .get("/api/builtin-browser/user-input", (): BrowserUserInputResponse => ({
+    allowWhileDriving: false,
+  }))
+  .put("/api/builtin-browser/user-input", () =>
+    readOnly("change whether you may use the browser while an agent drives"),
+  )
+  .put("/api/builtin-browser/links", () => readOnly("choose where links open"))
   .post("/api/builtin-browser/extension/pairings", (): BrowserExtensionPairingResponse => ({
     code: DEMO_PAIRING_CODE.slice(0, 43),
     expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
@@ -3089,6 +3088,8 @@ router
   .post("/api/builtin-browser/tabs/claim", browserUnavailable)
   .post("/api/builtin-browser/tabs/on-screen", browserUnavailable)
   .post("/api/builtin-browser/tabs/:tab/activate", browserUnavailable)
+  .post("/api/builtin-browser/tabs/:tab/control", browserUnavailable)
+  .post("/api/builtin-browser/tabs/:tab/viewport", browserUnavailable)
   .delete("/api/builtin-browser/tabs/:tab", browserUnavailable)
   .get("/api/builtin-browser/import/sources", (): BuiltinBrowserImportSourcesResponse => ({
     sources: [],
@@ -3098,6 +3099,10 @@ router
   .put("/api/builtin-browser/settings", () => readOnly("change the built-in browser's settings"))
   .get("/api/builtin-browser/history", (): BuiltinBrowserHistoryResponse => ({ entries: [] }))
   .delete("/api/builtin-browser/history", () => empty())
+  // The demo reaches no site, so no start page icon: the page draws each site's glyph instead.
+  .get("/api/builtin-browser/site-icons/:site", () =>
+    fail(404, "no_icon", "The demo does not fetch site icons."),
+  )
   .post("/api/builtin-browser/clear-data", browserUnavailable);
 
 // ---------------------------------------------------------------------------------------------
@@ -3136,6 +3141,7 @@ router
   .post("/api/projects/:projectId/organizations/:orgId/employees/:agentId/desk", companyOff)
   .get("/api/projects/:projectId/organizations/:orgId/handbook", companyOff)
   .put("/api/projects/:projectId/organizations/:orgId/handbook", companyOff)
+  .get("/api/projects/:projectId/organizations/:orgId/file", companyOff)
   .get("/api/projects/:projectId/organizations/:orgId/handbook/files", companyOff)
   .get("/api/projects/:projectId/organizations/:orgId/handbook/files/*", companyOff)
   .put("/api/projects/:projectId/organizations/:orgId/handbook/files/*", companyOff)
@@ -3337,6 +3343,10 @@ router
   )
   .post("/api/projects/:projectId/plugins/installed/archive", () =>
     readOnly("install a plugin archive"),
+  )
+  // The demo's installs answer at once, so there is never one under way to cancel.
+  .delete("/api/projects/:projectId/plugins/installed/runs/:run", () =>
+    fail(404, "install_not_found", "No install is under way in the gallery's demo."),
   )
   .delete(
     "/api/projects/:projectId/plugins/installed",
