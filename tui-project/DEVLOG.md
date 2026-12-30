@@ -3,6 +3,17 @@
 Reverse-chronological. Each entry lists the commits it produced (`git show` for detail);
 the honest account, including mistakes that user testing caught.
 
+## 2026-12-30 — open-source repo: upstream CI removed (workflow failure emails)
+
+- The v0.2.19/v0.2.23 pushes carried upstream's `.github/workflows/` (14 files) into
+  the standalone repo, so GitHub Actions began running upstream's CI on it —
+  Nightly and Deploy Site on schedule, CI/Docker/Computer-Use-smoke on every push.
+  All 41 runs failed (the standalone repo has none of upstream's runner context),
+  and GitHub emailed a failure notice per run. Fix: this branch (`open-source`) now
+  deletes `.github/workflows/` entirely — the standalone repo runs no CI.
+  `feat/tui` keeps the workflows untouched (upstream-clean); every future merge
+  from it must re-apply this deletion (same as the README/docs resolution).
+
 ## 2026-12-26 — rebased onto upstream v0.2.23 (unreleased; tui-v0.4.1 candidate)
 
 - Four upstream releases in one hop (v0.2.20–23: fix release, browser relay +
